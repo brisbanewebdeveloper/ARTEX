@@ -1,0 +1,147 @@
+"""Offline Compose and filesystem tests. Never build or launch the application."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SOCKET = "/var/run/docker.sock"
+
+
+class HostMountTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.model = self.render("docker-compose.yml")
+        self.panel = self.model["services"]["artex"]["volumes"]
+        self.runner = self.model["services"]["artex-runner"]["volumes"]
+
+    def render(self, *files):
+        command = ["docker", "compose", "--project-directory", str(self.base),
+                   "--profile", "*", "--env-file", os.devnull]
+        for file in files:
+            command.extend(["-f", str(ROOT / file)])
+        command.extend(["config", "--format", "json"])
+        env = dict(os.environ, POSTGRES_PASSWORD="test", ARTEX_RUNNER_TOKEN="test",
+                   ARTEX_DOCKER_SOCK=SOCKET)
+        return json.loads(subprocess.check_output(command, cwd=self.base, env=env))
+
+    def check(self, ok=True):
+        result = subprocess.run(["python3", "-I", ROOT / "scripts/check-host-mounts.py", SOCKET],
+                                input=json.dumps(self.model), text=True, cwd=self.base,
+                                capture_output=True)
+        if ok:
+            self.assertEqual(result.returncode, 0, result.stderr)
+        else:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Host storage check failed", result.stderr)
+
+    def test_variants(self):
+        for files in [("docker-compose.yml",), ("docker-compose.ghcr.yml",),
+                      ("docker-compose.yml", "docker-compose.sandbox.yml"),
+                      ("docker-compose.yml", "docker-compose.desktop.yml"),
+                      ("docker-compose.yml", "docker-compose.egress.yml"),
+                      ("docker-compose.yml", "docker-compose.ghidra.yml"),
+                      ("docker-compose.yml", "docker-compose.selinux.yml")]:
+            with self.subTest(files=files):
+                self.model = self.render(*files)
+                self.check()
+
+    def test_private_creation(self):
+        self.check()
+        for name in ("keys", "data"):
+            self.assertEqual((self.base / name).stat().st_mode & 0o777, 0o700)
+        self.check()
+
+    def test_socket(self):
+        mount = next(m for m in self.runner if m["target"] == SOCKET)
+        mount["read_only"] = False
+        self.check(False)
+        mount["read_only"] = True
+        mount["source"] = "/other.sock"
+        self.check(False)
+        mount["source"] = SOCKET
+        self.panel.append(mount)
+        self.check(False)
+
+    def test_escape(self):
+        (self.base / "data").mkdir()
+        (self.base / "data/tasks").symlink_to(self.base.parent)
+        self.check(False)
+
+    def test_permissions(self):
+        keys = self.base / "keys"
+        keys.mkdir(mode=0o700)
+        self.check()
+        keys.chmod(0o777)
+        self.check(False)
+
+    def test_override(self):
+        self.panel[0]["source"] = "/"
+        self.check(False)
+
+    def test_runner_override(self):
+        self.model["services"]["artex-runner"]["environment"]["ARTEX_HOST_AUDIT_ROOT"] = "/"
+        self.check(False)
+
+    def test_isolation(self):
+        runner = self.model["services"]["artex-runner"]
+        for key, value in [("cap_add", ["CHOWN", "SYS_ADMIN"]), ("cap_drop", []),
+                           ("read_only", False), ("security_opt", []), ("privileged", True),
+                           ("ports", [8789]), ("use_api_socket", True), ("pid", "host")]:
+            with self.subTest(key=key):
+                old = runner.get(key)
+                runner[key] = value
+                self.check(False)
+                runner[key] = old
+        self.model["networks"]["runner-net"]["internal"] = False
+        self.check(False)
+
+    def test_extra_storage(self):
+        env = self.model["services"]["artex-runner"]["environment"]
+        for name, ok in [("kb", True), ("keys", False)]:
+            path = self.base / name
+            path.mkdir(exist_ok=True)
+            env["ARTEX_WORKER_EXTRA_BIND_ROOTS"] = str(path)
+            self.check(False)
+            self.runner.append(dict(type="bind", source=str(path), target=str(path), read_only=True))
+            self.check(ok)
+            self.runner[-1]["read_only"] = False
+            self.check(False)
+            self.runner.pop()
+
+    def test_missing_runner_mount(self):
+        self.runner[:] = [m for m in self.runner if m["target"] != "/app/data/tasks"]
+        self.check(False)
+
+    def test_invalid_socket_options(self):
+        mount = next(m for m in self.runner if m["target"] == SOCKET)
+        for key, value in [("create_host_path", True), ("selinux", "Z"), ("propagation", "shared")]:
+            mount["bind"] = {key: value}
+            self.check(False)
+
+    def test_noninteractive_engine(self):
+        for file in ("install.sh", "update.sh"):
+            source = (ROOT / file).read_text().split('echo "====')[0]
+            (self.base / "functions").write_text(source)
+            for security, mounted, ok in [("name=rootless", "name=rootless", True),
+                                          ("name=rootless", "name=seccomp", False),
+                                          ("name=seccomp", "name=rootless", False), ("", "", False)]:
+                with self.subTest(file=file, security=security):
+                    result = subprocess.run(["bash", "-c", """
+                        source ./functions
+                        resolve_docker_sock(){ DOCKER_CLIENT_SOCKET=$PWD/functions; DOCKER_SOCK_RESOLVED=$PWD/functions; }
+                        docker(){
+                            if [[ $1 == --host ]]; then echo "$MOUNTED"; else echo "$SECURITY"; fi
+                        }
+                        ensure_docker_engine
+                    """], cwd=self.base, stdin=subprocess.DEVNULL, capture_output=True,
+                        env=dict(os.environ, SECURITY=security, MOUNTED=mounted, DOCKER_HOST="", DOCKER_CONTEXT=""))
+                    self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

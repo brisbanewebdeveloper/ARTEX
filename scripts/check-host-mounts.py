@@ -1,0 +1,143 @@
+"""Check resolved Compose storage before allowing a build or service restart.
+
+Read JSON from a pipe. Never print the model, which contains credentials.
+"""
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+
+
+SOCKET = "/var/run/docker.sock"
+ROOTS = {
+    "artex": {"data", "keys", "skills"},
+    "artex-runner": {"data/tasks", "data/egress-audit"},
+}
+
+
+def refuse(message):
+    raise SystemExit("Host storage check failed. " + message)
+
+
+def check_directory(base, relative):
+    path = base
+    for part in ("", *Path(relative).parts):
+        path /= part
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            # A clean installation has no runtime directories yet.
+            return
+        if not stat.S_ISDIR(info.st_mode) or (part and path.is_mount()):
+            refuse(f"Expected an ordinary directory at {path}")
+        if info.st_uid not in (0, os.geteuid()) or info.st_mode & 0o022:
+            refuse(f"Untrusted owner or group/other write access at {path}")
+
+
+def check(model, socket, base):
+    runner = model["services"]["artex-runner"]
+    env = runner.get("environment", {})
+    if (env.get("DOCKER_SOCK") != SOCKET or not runner.get("read_only")
+            or set(runner.get("cap_add", [])) != {"CHOWN"}
+            or set(runner.get("cap_drop", [])) != {"ALL"}
+            or runner.get("ports") or runner.get("network_mode")
+            or set(runner.get("networks", {})) != {"runner-net"}
+            or not model["networks"]["runner-net"].get("internal")):
+        refuse("Runner isolation changed")
+    for name in ROOTS:
+        service = model["services"][name]
+        if ("no-new-privileges:true" not in service.get("security_opt", [])
+                or service.get("pid") or service.get("devices")
+                or service.get("userns_mode") or service.get("use_api_socket")):
+            refuse(f"Unexpected privilege settings on {name}")
+    extras = {s.strip() for s in (env.get("ARTEX_WORKER_EXTRA_BIND_ROOTS") or "").split(",")}
+    extras.discard("")
+    required = {"/app/" + path for path in ROOTS["artex-runner"]}
+    found = False
+    private = set()
+    for name, service in model["services"].items():
+        if service.get("privileged") or service.get("volumes_from") or service.get("use_api_socket"):
+            refuse(f"Unexpected privileges or inherited volumes on {name}")
+        if name == "artex" and service.get("cap_add"):
+            refuse("Unexpected panel capabilities")
+        for mount in service.get("volumes", []):
+            source = mount.get("source")
+            target = mount["target"]
+            kind = mount["type"]
+            if mount.get("bind", {}).get("propagation", "rprivate") not in ("private", "rprivate"):
+                refuse("Shared mount propagation is not allowed")
+            if target == SOCKET:
+                if (name != "artex-runner" or kind != "bind" or source != socket
+                        or not mount.get("read_only") or found
+                        or mount.get("bind", {}).get("create_host_path")
+                        or mount.get("bind", {}).get("selinux")):
+                    refuse("Unexpected engine socket mapping")
+                found = True
+                continue
+            if kind == "volume":
+                volume = model.get("volumes", {}).get(source) or {}
+                if volume.get("external") or volume.get("driver_opts") or volume.get("driver", "local") != "local":
+                    refuse("Custom volume drivers and host-backed volume options require review")
+                continue
+            if kind == "tmpfs":
+                continue
+            if kind != "bind" or not source:
+                refuse(f"Unknown storage on {name}")
+            if Path(source).resolve() == Path(socket).resolve():
+                refuse("Engine socket exposed outside its designated mount")
+            if name == "egress-guard" and target in ("/etc/egress-guard", "/var/log/egress"):
+                lists = target == "/etc/egress-guard"
+                relative = "egress-guard/lists" if lists else "egress-guard/logs"
+                if source != str(base / relative) or (lists and not mount.get("read_only")):
+                    refuse("Unexpected firewall storage")
+                check_directory(base, relative)
+                continue
+            if mount.get("read_only"):
+                # Read-only directory mounts may still expose Unix sockets.
+                if name == "artex-runner" and target == source and source in extras:
+                    path = Path(source)
+                    if (not path.is_dir() or path.resolve() != path or path == Path("/")
+                            or path in Path(socket).resolve().parents or path in Path(socket).parents):
+                        refuse("Unsafe extra storage root")
+                    keys = base / "keys"
+                    if path == keys or keys in path.parents or path in keys.parents:
+                        refuse("Extra storage overlaps private keys")
+                    check_directory(path, "")
+                    extras.remove(source)
+                    continue
+            allowed = ROOTS.get(name, set())
+            relative = next((p for p in allowed if target == "/app/" + p), None)
+            if not relative or source != str(base / relative):
+                refuse(f"Unexpected bind mount on {name} at {target}")
+            if name == "artex-runner":
+                if mount.get("read_only") or target not in required:
+                    refuse("Expected writable task and audit storage")
+                required.remove(target)
+            check_directory(base, relative)
+            if relative in ("data", "keys"):
+                private.add(base / relative)
+    if required:
+        refuse("Missing runner storage")
+    if extras:
+        refuse("Extra storage must have a matching read-only directory mount")
+    if not found:
+        refuse("Missing runner socket")
+    for key, path in (("ARTEX_HOST_WORKSPACE_ROOT", "data/tasks"),
+                      ("ARTEX_HOST_AUDIT_ROOT", "data/egress-audit"),
+                      ("ARTEX_HOST_KEYS_ROOT", "keys")):
+        if env.get(key) and Path(env[key]) not in (Path(path), base / path):
+            refuse(f"{key} points outside the expected location")
+
+    # Avoid Docker's default world-traversable directory mode on first install.
+    # Leave existing storage and permissions intact.
+    for path in sorted(private):
+        if not path.exists():
+            path.mkdir(mode=0o700)
+
+
+if __name__ == "__main__":
+    try:
+        check(json.load(sys.stdin), sys.argv[1], Path.cwd())
+    except (KeyError, ValueError, OSError, TypeError, RuntimeError, AttributeError):
+        refuse("Cannot validate Compose configuration or host paths")

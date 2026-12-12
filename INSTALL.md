@@ -12,6 +12,32 @@ add it later in the UI.
 
 ## Requirements
 
+The Docker paths in `install.sh` and `update.sh` require Python 3.8+ and
+Compose v2 with JSON configuration output. The scripts check the resolved
+mounts before building and again before starting services. Direct Compose
+commands bypass these checks. Keep the checkout and its parent directories
+under trusted ownership. The scripts reject symlinks, unexpected writable
+bind sources and group or public write access at the checked mount roots.
+Fresh data and key directories start with owner-only permissions. Existing
+directories retain their permissions. Review any rejected custom storage
+layouts before proceeding.
+
+Use a dedicated account on an isolated VM. Run the rootless engine,
+checkout, installer and updater under that same account. A rootless socket
+owned by another account stops installation or update. Do not loosen
+directory permissions to work around ownership errors. The runner has
+a read-only root filesystem and retains writable task and audit mounts.
+Extra worker roots must also have matching read-only identity mounts.
+Use only dedicated directories without secrets, devices or other sockets.
+The optional egress overlay can still modify the host firewall.
+
+When Docker cannot confirm rootless mode, unattended runs stop and interactive
+runs require explicit acceptance of the host risk. Even a read-only socket
+mount allows API requests that control the daemon. Anyone controlling the
+runner can affect other workloads on that engine and files the daemon can
+access. These checks cannot contain a compromised daemon or prevent concurrent
+changes to the host filesystem.
+
 - Docker Engine with the Compose v2 plugin and the buildx plugin. Docker Desktop includes both.
   The checkout build stops at `failed to parse platform` when buildx is missing.
 - Rootless Podman works for the container engine when its API socket is reachable as a Unix socket.

@@ -276,6 +276,7 @@ def scan(base, phase):
             json.loads(p.read_bytes())
     # Protect the trusted entry points and existing host safety test coverage.
     protected = ("merge.sh", "scripts/merge_guard.py", "scripts/test-merge.sh",
+                 "scripts/check-host-mounts.py", "scripts/test-host-mounts.py",
                  "scripts/test-host-safety.sh", "scripts/test-merge-secrets.py")
     if git("diff", "--name-only", base, head, "--", *protected):
         raise ValueError("Manual review required for guard changes")

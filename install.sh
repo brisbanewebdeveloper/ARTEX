@@ -216,7 +216,10 @@ resolve_docker_sock(){
   if find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null | grep -q .; then
     die "the Docker API socket $sock is world-writable; run 'chmod o-w $sock' and rerun"
   fi
+  # The persisted path is parsed by both dotenv and Compose.
+  [[ "$mount" =~ ^/[a-zA-Z0-9_./+-]+$ ]] || die "Unsupported Docker socket path"
   DOCKER_SOCK_RESOLVED="$mount"
+  DOCKER_CLIENT_SOCKET="$sock"
   if [ "$DOCKER_ENGINE_PODMAN" = 1 ]; then
     warn "Podman detected: the API socket is supported, but task networking, cgroup limits and port publishing are not verified yet (#742); run one task and report what breaks"
   fi
@@ -245,6 +248,30 @@ ensure_docker_engine(){
     die "ask the host administrator to check Docker availability and permissions"
   fi
   resolve_docker_sock
+  command -v python3 >/dev/null || die "Python 3 is required to verify host mounts"
+  [ -z "${DOCKER_CONTEXT:-}" ] || [ -z "${DOCKER_HOST:-}" ] || die "Conflicting Docker endpoint settings"
+  local security
+  security="$(docker info --format '{{range .SecurityOptions}}{{println .}}{{end}}')" || die "Cannot verify Docker security options"
+  # Require the mounted endpoint itself to confirm rootless operation.
+  local mounted_security=""
+  if [ "$DOCKER_CLIENT_SOCKET" = "$DOCKER_SOCK_RESOLVED" ]; then
+    mounted_security="$(DOCKER_CONTEXT= docker --host "unix://$DOCKER_SOCK_RESOLVED" info \
+      --format '{{range .SecurityOptions}}{{println .}}{{end}}' 2>/dev/null)" || mounted_security=""
+  fi
+  if grep -Fxq 'name=rootless' <<< "$security" && grep -Fxq 'name=rootless' <<< "$mounted_security"; then
+    # Root in a rootless container normally maps to the daemon account.
+    [ -O "$DOCKER_CLIENT_SOCKET" ] ||
+      die "Rootless socket owner differs from the installer. Run from the dedicated engine account with its own checkout."
+  else
+    warn "Rootless mode unconfirmed. Runner access may grant full control of this host."
+    [ -t 0 ] && [ "$(ask 'Accept this risk on an isolated machine? (y/n)' n)" = y ] || die "Unsafe engine access declined"
+  fi
+}
+
+check_host_mounts(){
+  "${COMPOSE_CMD[@]}" --profile '*' config --format json |
+    python3 -I scripts/check-host-mounts.py "$DOCKER_SOCK_RESOLVED" ||
+    die "Refusing to continue with unverified Compose storage"
 }
 
 # ── 1) All-Docker ───────────────────────────────
@@ -269,11 +296,13 @@ install_docker(){
   stamp_version
   ensure_runner_token
   persist_docker_sock
+  check_host_mounts
   info "building the panel and the sandbox images from this checkout..."
   umask "$original_umask"
   "${COMPOSE_CMD[@]}" build artex artex-runner
   "${COMPOSE_CMD[@]}" --profile build-only build artex-worker artex-egress-proxy
   info "starting..."
+  check_host_mounts
   "${COMPOSE_CMD[@]}" up -d
   ok "started → http://localhost:8787"
   info "view logs: ${COMPOSE_CMD[*]} logs -f artex"

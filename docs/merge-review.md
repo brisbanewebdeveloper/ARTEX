@@ -114,12 +114,18 @@ open until the relevant isolation and permission checks pass.
   firewall permissions and cleanup in a disposable VM before changing its
   user. Review the host networking requirement separately.
 
-The earlier mount guard in `deb137cd` checked rendered Compose mounts and
-host directory permissions in installer and updater paths. It is absent
-from this branch. Direct Compose launches can bypass those checks. For
-host isolation, use a dedicated disposable VM without access to the primary
-host daemon or sensitive directories. Validate all launch paths, including
-overrides and upgrades, before relying on any restored mount checks.
+The installer and updater check the resolved Compose model across profiles
+before build and before startup. They reject unverified runner privileges,
+unexpected host mounts and conflicting Docker endpoints. The merge workflow
+requires separate review for changes to the mount checker and its tests.
+Direct Compose launches bypass the installer and updater checks. The
+runner's read-only filesystem and socket mount still allow API operations.
+Use a dedicated rootless daemon on an isolated VM with no sensitive files
+or unrelated workloads. See [installation requirements](../INSTALL.md).
+
+Run `python3 scripts/test-host-mounts.py` with Docker Compose v2 to check
+the rendered configurations and simulated storage and privilege changes.
+Run `bash scripts/test-docker-sock.sh` for socket resolution tests.
 
 Run `bash scripts/test-merge.sh` for isolated workflow tests with simulated
 GitHub, Codex and scanner responses.

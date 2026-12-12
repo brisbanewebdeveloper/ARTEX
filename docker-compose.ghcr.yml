@@ -118,6 +118,8 @@ services:
     # and chowns each task's workspace and audit directories to the worker
     # (sandbox/docker.go), so it keeps CHOWN only, as the Helm runner does,
     # and must never gain privileges.
+    # Runtime writes belong in the task and audit mounts only.
+    read_only: true
     security_opt:
       - "no-new-privileges:true"
     cap_drop:
@@ -130,7 +132,13 @@ services:
       # Only the host side of the engine socket is configurable (rootless Podman
       # exposes it under XDG_RUNTIME_DIR, issue #742). The in-container path stays
       # fixed so every deployment dials the same socket from inside the runner.
-      - ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      # Read-only protects the mount, not API calls through the socket.
+      - type: bind
+        source: ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
       - ./data/tasks:/app/data/tasks
       - ./data/egress-audit:/app/data/egress-audit
       # The key dir is deliberately NOT mounted here. The runner only needs the key
