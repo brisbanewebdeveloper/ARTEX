@@ -1,5 +1,7 @@
 """Trusted side of merge.sh. Never import or execute modules from the candidate."""
 import ast
+from datetime import datetime
+import zipfile
 import hashlib
 import json
 import os
@@ -49,6 +51,7 @@ def supervise(args):
             proc.wait()
             print("Merge timed out or interrupted", file=sys.stderr)
     record("complete", result="passed" if code == 0 else "stopped", exit_code=code)
+    export_reports(path)
     return code
 
 
@@ -315,15 +318,15 @@ def scan(base, phase):
     if bool(code) != bool(count):
         raise ValueError("Inconsistent OSV result")
 
-    # Only the disposable reviewer receives file locations. Never persist raw
-    # scanner output, code excerpts, model replies, environment values or paths.
+    # Retain only known Dockerfile names in scanner summaries.
     Path("scanner.json").write_text(json.dumps(findings))
     summary = []
     for item in findings:
         location = item["location"].replace(str(Path.cwd()), ".")
         rule = item["rule"]
         key = fingerprint(json.dumps([item["tool"], rule, location]))
-        summary.append(dict(id=key, tool=item["tool"], location=fingerprint(location),
+        public = {"Dockerfile", "Dockerfile.runner", "egress-guard/Dockerfile"}
+        summary.append(dict(id=key, tool=item["tool"], location=location if location in public else fingerprint(location),
                             rule=rule if re.fullmatch(r"(?:[A-Z]{1,12}-)?[0-9]{1,10}(?:-[0-9]{1,10})?|GHSA-[a-z0-9-]{14}", rule) else "redacted",
                             severity=item["severity"] if item["severity"] in ("ERROR", "HIGH", "CRITICAL") else "UNRATED"))
     ids = {item["id"] for item in summary}
@@ -336,17 +339,162 @@ def scan(base, phase):
     print(len(ids))
 
 
+# Only controlled vocabulary is retained. Free-form notes stay in the
+# disposable directory for remediation and never enter durable reports.
+REASONS = {
+    "root_image": "The container defaults to root.",
+    "docker_socket": "Docker API access can affect the host.",
+    "host_mount": "A writable mount exposes host files.",
+    "host_network": "Network administration can alter host firewall rules.",
+    "privilege_boundary": "A change could weaken process isolation.",
+    "untrusted_code": "Untrusted code may execute on the host.",
+    "secret_exposure": "Credentials could be exposed.",
+    "dependency": "A dependency requires security review.",
+    "malicious_change": "A potentially malicious change requires investigation.",
+    "verification": "The verification policy could be bypassed.",
+    "regression": "The proposed change could break existing behaviour.",
+    "incomplete": "Evidence is insufficient to approve the revision.",
+    "other": "Manual investigation is required.",
+}
+CHOICES = {
+    "reason": list(REASONS),
+    "severity": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "UNKNOWN"],
+    "impact": ["host_control", "file_access", "data_disclosure", "network_changes",
+               "service_failure", "isolation_loss", "unknown"],
+    "functionality": ["preserved", "at_risk", "unknown"],
+    "action": ["repair", "human_review", "reject"],
+}
+
+
+def object_schema(fields):
+    return dict(type="object", properties=fields, additionalProperties=False, required=list(fields))
+
+
+def schema():
+    fields = {k: dict(type="string", enum=v) for k, v in CHOICES.items()}
+    fields.update(file=dict(type="string"), line=dict(type="integer"), note=dict(type="string"))
+    return object_schema(dict(commit=dict(type="string"),
+                              decision=dict(type="string", enum=["APPROVE", "BLOCK", "FIX"]),
+                              findings=dict(type="array", items=object_schema(fields))))
+
+
+def unique_fields(pairs):
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("Duplicate fields")
+    return dict(pairs)
+
+
+def verdict(path, commit, phase, count):
+    reply = json.loads(Path(path).read_bytes(), object_pairs_hook=unique_fields)
+    if set(reply) != set(schema()["required"]) or reply["commit"] != commit:
+        raise ValueError("Invalid review or wrong commit")
+    decision = reply["decision"]
+    items = array(reply["findings"])
+    if decision not in ("APPROVE", "BLOCK", "FIX") or (decision == "APPROVE") == bool(items):
+        raise ValueError("Contradictory review")
+    tracked = set(git("ls-files", "-z").decode().split("\0"))
+    safe = []
+    for item in items:
+        if set(item) != set(CHOICES) | {"file", "line", "note"} or not isinstance(item["note"], str):
+            raise ValueError("Invalid finding")
+        if any(item[key] not in options for key, options in CHOICES.items()):
+            raise ValueError("Invalid classification")
+        file, line = item["file"], item["line"]
+        if not isinstance(file, str) or type(line) is not int or not 0 <= line <= 10000000:
+            raise ValueError("Invalid location")
+        location = file if file in tracked and re.fullmatch(r"[a-zA-Z0-9_./-]{1,160}", file) else "unverified"
+        entry = {key: item[key] for key in CHOICES}
+        key = fingerprint(json.dumps([file, line, item["reason"]]))
+        entry.update(id=key, file=location, line=line, explanation=REASONS[item["reason"]])
+        safe.append(entry)
+    effective = decision
+    reason = "model_verdict"
+    if decision == "APPROVE" and int(count):
+        effective, reason = "BLOCK", "scanner_disagreement"
+    if decision == "FIX" and (phase != "review" or any(
+            f["action"] != "repair" or f["functionality"] != "preserved"
+            or f["reason"] in ("malicious_change", "secret_exposure", "incomplete", "regression", "other")
+            or f["file"] == "unverified" for f in safe)):
+        effective, reason = "BLOCK", "unsafe_or_final_repair"
+    record("codex", commit=commit, phase=phase, decision=decision, effective=effective,
+           reason=reason, findings=safe)
+    print(effective, fingerprint(json.dumps(sorted(f["id"] for f in safe))))
+
+
+def preflight():
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    policy = Path(os.environ.get("TRIVY_CACHE_DIR") or cache / "trivy") / "policy"
+    for ecosystem in ("Go", "npm", "PyPI"):
+        record("checking-cache", database=ecosystem)
+        db = cache / "osv-scalibr" / ecosystem / "all.zip"
+        with zipfile.ZipFile(db) as archive:
+            if not archive.namelist() or not 0 <= time.time() - db.stat().st_mtime <= 7 * 86400:
+                raise ValueError("Empty or stale OSV cache")
+    record("checking-cache", database="trivy")
+    metadata = json.loads((policy / "metadata.json").read_bytes())
+    downloaded = metadata["DownloadedAt"]
+    if not isinstance(downloaded, str):
+        raise ValueError("Invalid Trivy download time")
+    stamp = datetime.fromisoformat(downloaded.replace("Z", "+00:00"))
+    if stamp.tzinfo is None:
+        raise ValueError("Missing Trivy time zone")
+    age = time.time() - stamp.timestamp()
+    if not 0 <= age <= 7 * 86400 or not any((policy / "content").rglob("*.rego")):
+        raise ValueError("Missing or stale Trivy checks")
+    record("cache", result="passed")
+    Path("review-schema.json").write_text(json.dumps(schema()))
+
+
+def export_reports(path):
+    directory = Path(path).with_suffix("")
+    directory.mkdir(mode=0o700)
+    events = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    groups = {"findings": ["codex", "scanners", "gitleaks"],
+              "remediation": ["repair", "conflict", "snapshot", "applied", "pushed", "repair-result"],
+              "regression": ["static-regression", "check-failed", "snapshot"],
+              "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
+                               "phase", "complete", "running", "check-failed", "failure"]}
+    for name, types in groups.items():
+        (directory / (name + ".json")).write_text(json.dumps(
+            [e for e in events if e["event"] in types], indent=2) + "\n")
+    lines = ["# ARTEX merge review", "", "Result **" + events[-1]["result"] + "**", ""]
+    for event in events:
+        kind = event["event"]
+        if kind == "codex":
+            lines.append("")
+            lines.append(f"### {event['phase']} — {event['decision']} → {event['effective']} ({event['reason']})")
+            for f in event["findings"]:
+                lines.append(f"- **{f['severity']}** `{f['file']}:{f['line']}` {f['explanation']} "
+                             f"Impact {f['impact']}. Functionality {f['functionality']}. Action {f['action']}.")
+        elif kind == "scanners":
+            lines.append(f"- Scanner findings still open — {len(event['outstanding'])}")
+            for f in event["findings"]:
+                lines.append(f"  - {f['tool']} {f['rule']} ({f['severity']}) at `{f['location']}`")
+        elif kind in ("mode", "base", "incoming", "phase", "failure", "preflight", "repair",
+                      "repair-result", "approved", "blocked", "applied", "pushed"):
+            lines.append(f"- {kind} — {event['value']}")
+        elif kind in ("gitleaks", "static-regression", "cache", "check-failed", "checking-cache", "running"):
+            lines.append(f"- {kind} — " + str(event.get("result") or event.get("database")
+                                               or event.get("tool") or event.get("stage")))
+    (directory / "summary.md").write_text("\n".join(lines) + "\n")
+    print("Review summary", directory / "summary.md", file=sys.stderr)
+
+
 if __name__ == "__main__":
     task, *params = sys.argv[1:]
     if task == "run":
         sys.exit(supervise(params))
     try:
-        if task == "secrets":
+        if task == "preflight":
+            preflight()
+        elif task == "verdict":
+            verdict(*params)
+        elif task == "secrets":
             secrets()
         elif task == "scan":
             scan(*params)
         else:
             raise ValueError("Unknown task")
-    except (ValueError, KeyError, TypeError, OSError, SyntaxError, subprocess.SubprocessError) as error:
+    except (zipfile.BadZipFile, ValueError, KeyError, TypeError, OSError, SyntaxError, subprocess.SubprocessError) as error:
         record("check-failed", stage=task, error=type(error).__name__)
         sys.exit("Security or regression check failed. Verify the tools, reports and offline databases.")

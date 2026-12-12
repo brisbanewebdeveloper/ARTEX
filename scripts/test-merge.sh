@@ -11,6 +11,21 @@ python3 -I scripts/test-merge-secrets.py
 cp merge.sh scripts/merge_guard.py "$temp"
 cd "$temp"
 export PATH="$temp:$PATH" TMPDIR="$temp"
+export XDG_CACHE_HOME="$temp/cache" TRIVY_CACHE_DIR="$temp/cache/trivy"
+python3 -I - <<'CACHE'
+from pathlib import Path
+from datetime import datetime, timezone
+import json, zipfile
+for eco in ("Go", "npm", "PyPI"):
+    folder = Path("cache/osv-scalibr", eco)
+    folder.mkdir(parents=True)
+    with zipfile.ZipFile(folder / "all.zip", "w") as archive:
+        archive.writestr("fixture", "ok")
+p = Path("cache/trivy/policy")
+(p / "content").mkdir(parents=True)
+(p / "content/test.rego").touch()
+(p / "metadata.json").write_text(json.dumps({"DownloadedAt":datetime.now(timezone.utc).isoformat()}))
+CACHE
 cat > scanner <<'MOCK'
 #!/bin/bash
 set -eu
@@ -37,10 +52,15 @@ cat > codex <<'MOCK'
 set -eu
 [[ $* == *"--sandbox read-only"* ]]
 prompt=$(cat)
+if [[ $prompt == Perform* ]]; then [[ $* == *"--output-schema"* ]]; fi
 while [[ $1 != --output-last-message ]]; do shift; done
 exec > "$2"
 echo "${prompt%%$'\n'*}" >> "$TMPDIR/calls"
 case "$prompt" in
+  'Reply exactly READY'*)
+    [[ $RESULT != auth_fail ]] || exit 1
+    echo READY
+    exit 0 ;;
   'Task: conflicts'*)
     [[ $RESULT != uncertain ]] || { echo 'BLOCK ambiguous'; exit; }
     printf 'local\nconflicting\n' > resolution
@@ -52,7 +72,7 @@ case "$prompt" in
     fi
     exit 0 ;;
   'Task: remediation'*)
-    grep -q '^FIX file' findings
+    grep -q 'FIX' findings
     case "$RESULT" in
       cycle)
         if [[ $(cat candidate/file) == incoming ]]; then target=changed; else target=incoming; fi
@@ -66,41 +86,35 @@ case "$prompt" in
     esac
     exit 0 ;;
 esac
+decision=APPROVE
+commit=$(git -C candidate rev-parse HEAD)
 case "$RESULT" in
-  combined)
-    if [[ $(cat candidate/feature) == custom ]]; then
-      echo 'FIX file feature - simulated host issue'
-    else
-      echo "APPROVE $(git -C candidate rev-parse HEAD)"
-    fi ;;
+  combined) if [[ $(cat candidate/feature) == custom ]]; then decision=FIX; fi ;;
   timeout) sleep 10 ;;
-  final_block)
-    if [[ $prompt == *"the final pass"* ]]; then echo 'BLOCK SENSITIVE_CANARY'; else echo "APPROVE $(git -C candidate rev-parse HEAD)"; fi ;;
-  block) echo "BLOCK SENSITIVE_CANARY" ;;
-  wrong) echo "APPROVE another-commit" ;;
-  missing) ;;
+  final_block) if [[ $prompt == *"the final pass"* ]]; then decision=BLOCK; fi ;;
+  block) decision=BLOCK ;;
+  wrong) commit=another-commit ;;
+  bad_json) echo 'SENSITIVE_CANARY'; exit 0 ;;
+  missing) exit 0 ;;
   error) exit 3 ;;
-  invalid|deletion|repeat|cycle) echo 'FIX file - test issue' ;;
-  unchanged)
-    if [[ $(cat candidate/file) == fixed-incoming ]]; then
-      echo 'FIX file - existing finding'
-    else
-      echo "APPROVE $(git -C candidate rev-parse HEAD)"
-    fi ;;
+  invalid|deletion|repeat|cycle|unsafe) decision=FIX ;;
+  unchanged) if [[ $(cat candidate/file) == fixed-incoming ]]; then decision=FIX; fi ;;
   repair|reject_repair)
-    if [[ $(cat candidate/file) == incoming ]]; then
-      echo 'FIX file - test issue'
-    elif [[ $RESULT == reject_repair ]]; then
-      echo 'BLOCK still unsafe'
-    else
-      echo "APPROVE $(git -C candidate rev-parse HEAD)"
-    fi ;;
-  *) echo "APPROVE $(git -C candidate rev-parse HEAD)" ;;
+    if [[ $(cat candidate/file) == incoming ]]; then decision=FIX
+    elif [[ $RESULT == reject_repair ]]; then decision=BLOCK; fi ;;
 esac
+items='[]'
+if [[ $decision != APPROVE ]]; then
+  action=repair
+  if [[ $decision == BLOCK || $RESULT == unsafe ]]; then action=human_review; fi
+  items=$(printf '[{"file":"file","line":1,"reason":"host_mount","action":"%s","impact":"file_access","severity":"HIGH","functionality":"preserved","note":"SENSITIVE_CANARY"}]' "$action")
+fi
+printf '{"commit":"%s","decision":"%s","findings":%s}\n' "$commit" "$decision" "$items"
 MOCK
 cat > gh <<'MOCK'
 #!/bin/bash
 set -eu
+if [[ $1 == auth ]]; then [[ $RESULT != github_fail ]]; exit; fi
 [[ $* == 'api --hostname github.com --method POST repos/brisbanewebdeveloper/ARTEX/merge-upstream -f branch=main' ]]
 [[ ${SYNC_FAIL:-no} == no ]] || exit 1
 git -C ../upstream push -q ../fork main:main
@@ -174,14 +188,19 @@ if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
 grep -q 'Security or regression check failed' ../log
 test "$refs" = "$(git show-ref)"
 git -C ../upstream revert --no-edit HEAD >/dev/null
+RESULT=auth_fail reject 'Codex preflight failed'
+RESULT=github_fail reject 'GitHub authentication failed'
+touch -t 200101010101 "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
+reject 'Security or regression check failed'
+touch "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
 SYNC_FAIL=yes reject 'GitHub fork sync failed'
 test "$(remote main)" = "$original"
 test "$(git rev-parse main)" = "$original"
-for RESULT in block wrong; do reject 'Review blocked'; done
+for RESULT in block wrong bad_json; do reject 'Review blocked'; done
 test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
 test "$(git rev-parse main)" = "$(remote main)"
 for RESULT in leak unavailable malformed; do reject 'Security or regression check failed'; done
-for RESULT in misconfig final_block; do reject 'No approved merge'; done
+for RESULT in misconfig final_block unsafe; do reject 'No approved merge'; done
 RESULT=missing reject 'Missing Codex verdict'
 RESULT=error reject 'Codex review failed'
 RESULT=cycle reject 'Repeated candidate tree'
@@ -247,12 +266,19 @@ import json
 from pathlib import Path
 reports = list(Path(".git/merge-reports").glob("*.jsonl"))
 assert reports
+reasons = set()
 for report in reports:
+    bundle = report.with_suffix("")
+    assert (bundle/"summary.md").is_file()
+    for name in ("findings", "remediation", "regression", "verification"):
+        json.loads((bundle/(name+".json")).read_text())
     assert report.stat().st_mode & 0o077 == 0
     events = [json.loads(line) for line in report.read_text().splitlines()]
+    reasons.update(e["reason"] for e in events if e["event"] == "codex")
     assert events[-1]["event"] == "complete"
     if events[-1]["result"] == "passed":
         approvals = [x["value"] for x in events if x["event"] == "approved"]
         assert len(approvals) == 2 and approvals[0] == approvals[1]
+assert {"model_verdict", "unsafe_or_final_repair", "scanner_disagreement"} <= reasons
 CHECK
 echo 'Merge checks passed'

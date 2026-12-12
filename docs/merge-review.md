@@ -21,7 +21,7 @@ authorise a later run. Each run checks its own candidate.
 ## Requirements
 
 Use a trusted Bash, Git, Python 3.9+, and a signed-in Codex CLI with a model
-supporting `xhigh` reasoning. Normal mode also requires authenticated GitHub
+supporting `xhigh` reasoning and `--output-schema`. Normal mode also requires authenticated GitHub
 CLI access to sync the fork. Configure a Git name and email for creating
 candidate commits. Codex can receive source code during review, including
 in the preview modes. Use an account authorised for that code.
@@ -32,7 +32,19 @@ OSV-Scanner 2.7.1. The script never downloads tools or updates scanner databases
 Keep Trivy's checks and OSV's offline databases current separately. Prepare
 the OSV cache from trusted manifests covering all ecosystems in the checkout
 using `osv-scanner scan source --offline-vulnerabilities --download-offline-databases --x-plugins lockfile --recursive PATH`.
-Missing databases, unavailable tools or invalid reports stop approval.
+Preflight requires nonempty Go, npm and PyPI ZIP archives under
+`$XDG_CACHE_HOME/osv-scalibr/<ecosystem>/all.zip` and Trivy policy metadata
+and Rego checks under `$TRIVY_CACHE_DIR/policy`. Defaults use `~/.cache`
+and its `trivy` directory. The maximum local age is seven days. File
+modification times for OSV and the Trivy download timestamp indicate cache
+age only. They cannot prove upstream freshness, authenticity or coverage of
+every manifest. Refresh from trusted sources, including any new ecosystems.
+
+Each run requests a short live response from Codex before cloning. Normal
+mode also checks GitHub CLI authentication and runs scanners against the
+trusted base before syncing. Tool errors and unreviewed secrets stop sync.
+Ordinary scanner findings can still enter candidate review. The preflight
+cannot guarantee later API availability or permission to sync.
 
 ## Decisions and limits
 
@@ -71,11 +83,43 @@ Every run creates a private JSON Lines file under the Git directory in
 `merge-reports/`. The script prints its location. Reports include the commit
 and tree IDs, fingerprints of changed paths, scanner rule IDs where safe,
 severity, outstanding and resolved finding IDs, repair attempts, approvals
-and the exit status. Reports omit raw patches, source, filenames, credentials
-and model text. Use the last recorded phase or tool to narrow down failures.
-Run the relevant trusted scanner separately for precise locations. Keep
-reports private. Exit 124 indicates a timeout. A failed push can leave a
-reviewed local commit in place. Check Git status before retrying.
+and the exit status. Each completed run, including a blocked review, writes
+a sibling directory with `summary.md`, `findings.json`, `remediation.json`,
+`regression.json` and `verification.json`. Exit 124 indicates a timeout.
+A failed push can leave a reviewed local commit in place.
+
+Codex must return a structured verdict for the exact candidate. The report
+distinguishes the requested decision from the decision enforced by the
+script. Open scanner findings override approval. Only a repair request with
+verified tracked paths, eligible categories and preserved functionality
+can advance to patch generation. The next pass checks the resulting tree.
+The reports keep classifications, standard explanations, validated relative
+paths, line numbers (zero means unknown) and three known Dockerfile names
+for scanner results. Other scanner paths are hashed. Raw replies, notes,
+patches and source excerpts stay out of the reports. Keep reports private.
+
+## Docker review
+
+The three DS-0002 findings require separate compatibility checks. Keep them
+open until the relevant isolation and permission checks pass.
+
+- The panel uses root to switch child processes to a separate account in
+  `server/execpriv.go`. Verify that children still run under a distinct UID
+  and cannot access panel secrets before changing the image default.
+- The runner drops capabilities and adds CHOWN. Verify storage ownership
+  and daemon isolation separately. A read-only socket mount still permits
+  Docker API requests. A non-root process with socket access can retain
+  control over resources managed by that daemon.
+- The optional egress guard uses host networking and NET_ADMIN. Validate
+  firewall permissions and cleanup in a disposable VM before changing its
+  user. Review the host networking requirement separately.
+
+The earlier mount guard in `deb137cd` checked rendered Compose mounts and
+host directory permissions in installer and updater paths. It is absent
+from this branch. Direct Compose launches can bypass those checks. For
+host isolation, use a dedicated disposable VM without access to the primary
+host daemon or sensitive directories. Validate all launch paths, including
+overrides and upgrades, before relying on any restored mount checks.
 
 Run `bash scripts/test-merge.sh` for isolated workflow tests with simulated
 GitHub, Codex and scanner responses.
