@@ -22,13 +22,24 @@ const approval = "ARTEX dedicated isolated VM v1\n"
 // Mounted services have no access to the guest's virtualization detector.
 // Require a separate read-only file mount, never a file baked into the image.
 func readOnlyMount(info []byte) bool {
+	found := false
 	for _, line := range strings.Split(string(info), "\n") {
 		fields := strings.Fields(line)
-		if len(fields) > 6 && fields[4] == marker && strings.Contains(","+fields[5]+",", ",ro,") {
-			return true
+		if len(fields) < 5 || fields[4] != marker {
+			continue
 		}
+		// Stacked mounts can hide a read-only approval beneath a writable one.
+		// Mountinfo ordering does not establish which file is visible.
+		if found || len(fields) < 10 || fields[len(fields)-4] != "-" {
+			return false
+		}
+		options := "," + fields[5] + ","
+		if !strings.Contains(options, ",ro,") || strings.Contains(options, ",rw,") {
+			return false
+		}
+		found = true
 	}
-	return false
+	return found
 }
 
 func RequireVM() error {

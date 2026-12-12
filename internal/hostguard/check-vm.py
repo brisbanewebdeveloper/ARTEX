@@ -8,7 +8,8 @@ import sys
 APPROVAL = Path("/etc/artex/isolated-vm")
 CONTENT = b"ARTEX dedicated isolated VM v1\n"
 SHARED = {"9p", "virtiofs", "vboxsf", "fuse.vmhgfs-fuse", "vmhgfs", "prl_fs",
-          "cifs", "smb3", "nfs", "nfs4", "fuse.sshfs"}
+          "cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "ceph", "fuse.ceph",
+          "fuse.glusterfs", "fuse.rclone", "fuse.s3fs", "fuse.davfs", "fuse.vmhgfs"}
 
 
 def require_vm():
@@ -22,8 +23,18 @@ def require_vm():
         if probe.returncode != expected or not probe.stdout.strip() or (
                 (probe.stdout.strip() == b"none") != (expected == 1)):
             raise ValueError("Requires a Linux virtual machine outside containers")
-    for line in Path("/proc/self/mountinfo").read_text(errors="replace").splitlines():
-        if line.partition(" - ")[2].split(" ", 1)[0] in SHARED:
+    check_mounts(Path("/proc/self/mountinfo").read_text(errors="replace"))
+
+
+def check_mounts(table):
+    if not table:
+        raise ValueError("Missing mount information")
+    for line in table.rstrip("\n").split("\n"):
+        mount, _, backing = line.partition(" - ")
+        fields = backing.split(" ", 2)
+        if len(mount.split(" ")) < 6 or len(fields) != 3 or not all(fields):
+            raise ValueError("Incomplete mount information")
+        if fields[0] in SHARED:
             raise ValueError("Disconnect shared folders and network filesystems")
 
 

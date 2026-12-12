@@ -32,6 +32,16 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.platform(**values)
 
+    def test_mount_table(self):
+        root = "1 2 3:4 / / rw shared:1 - ext4 /dev/root rw"
+        policy.check_mounts(root + "\n2 1 0:1 / /run rw - tmpfs tmpfs rw\n")
+        for line in ("", "invalid", root + "\n2 1 0:1 / /run rw - tmpfs"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                policy.check_mounts(line)
+        for filesystem in ("ceph", "fuse.rclone", "fuse.s3fs", "fuse.glusterfs", "fuse.sshfs"):
+            with self.subTest(filesystem=filesystem), self.assertRaises(ValueError):
+                policy.check_mounts(root + f"\n2 1 0:1 / /mnt rw - {filesystem} remote rw")
+
     def test_marker(self):
         with tempfile.TemporaryDirectory() as d:
             marker = Path(d) / "isolated-vm"
