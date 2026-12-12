@@ -1,5 +1,7 @@
 # Offline evidence review
 
+The [offline viewer](offline-viewer.md) now implements local report viewing and JSON summary export. This assessment records the original design review.
+
 **Decision — separate the evidence verifier first.** It can check an existing
 ARTEX Markdown ZIP without a server, database, Docker daemon or cloud credentials.
 It does not create reports or run tasks. Keep the [deployment hold](host-security-review.md)

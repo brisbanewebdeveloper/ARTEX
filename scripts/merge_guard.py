@@ -313,7 +313,8 @@ def scan(base, phase):
     # Compare both ends of moves. A rename out of a trusted directory
     # removes a control even when its new name is outside these pathspecs.
     protected = (".github", "deploy", "hardening", "docs/examples", "scripts",
-                 "internal/hostguard", "cmd/artex/main.go", "cmd/artex-runner/main.go",
+                 "internal/hostguard", "cmd/artex-review", "evidence/exportverify",
+                 "cmd/artex/main.go", "cmd/artex-runner/main.go",
                  "server/update_check.go", "db/secrets.go", "db/task_credentials.go",
                  "server/secrets_api.go", "server/task_credentials.go",
                  "server/llm_credential_route.go", "server/tools_secrets_api.go")

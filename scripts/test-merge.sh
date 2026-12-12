@@ -256,7 +256,7 @@ if RESULT=repeat ./merge.sh --dry-run --max-iterations 1 >../log 2>&1; then exit
 grep -q 'Repair limit reached' ../log
 test "$refs" = "$(git show-ref)"
 # Each independent host-sensitive change must stop the disposable merge.
-for sensitive in scripts/test-host-safety.sh deploy/helm/example.yaml .github/workflows/example.yml web/package.json nested/host.sh server/update_check.go; do
+for sensitive in scripts/test-host-safety.sh deploy/helm/example.yaml .github/workflows/example.yml web/package.json nested/host.sh server/update_check.go cmd/artex-review/viewer.html evidence/exportverify/verify.go; do
   mkdir -p "../upstream/$(dirname "$sensitive")"
   echo '{}' > "../upstream/$sensitive"
   git -C ../upstream add "$sensitive"

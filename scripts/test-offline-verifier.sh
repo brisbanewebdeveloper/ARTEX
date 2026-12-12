@@ -6,6 +6,8 @@ umask 077
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/cmd/artex-evidence-verify" "$work/evidence/exportverify"
+mkdir -p "$work/cmd/artex-review"
+cp cmd/artex-review/{main.go,main_test.go,viewer.html} "$work/cmd/artex-review/"
 cp cmd/artex-evidence-verify/main{,_test}.go "$work/cmd/artex-evidence-verify/"
 cp evidence/exportverify/verify{,_test}.go "$work/evidence/exportverify/"
 cd "$work"
@@ -13,6 +15,7 @@ printf 'module github.com/Autumn-27/artex\n\ngo 1.26.11\n' > go.mod
 export GOWORK=off GOPROXY=off GOTOOLCHAIN=local CGO_ENABLED=0 GOENV=off GOFLAGS=
 go test -count=1 ./...
 go build -buildvcs=false -trimpath -o verify ./cmd/artex-evidence-verify
+go build -buildvcs=false -trimpath -o viewer ./cmd/artex-review
 python3 -I - <<'PY'
 import hashlib
 import json
@@ -40,6 +43,18 @@ for expected, outcome, pin, args in [
     if (run.returncode, result.get("outcome"), result.get("pin")) != (expected, outcome, pin):
         raise SystemExit(f"Unexpected verifier result for {args[0]} (exit {run.returncode})")
     print(f"{args[0]} returned expected exit {expected}")
+# The viewer needs only stdin. No archive path is visible inside the sandbox.
+viewer = sandbox[:sandbox.index("--ro-bind")] + [
+    "--ro-bind", "./viewer", "/viewer", "--chdir", "/", "--remount-ro", "/", "/viewer"]
+for args in [[], ["-summary"]]:
+    result = subprocess.run(viewer + args, input=sample.read_bytes(), stdout=subprocess.PIPE,
+                            check=True, timeout=10)
+    if args:
+        if json.loads(result.stdout)["outcome"] != "no-bound-traffic" or b"Synthetic" in result.stdout:
+            raise SystemExit("Unexpected viewer summary")
+    elif b"# Synthetic report" not in result.stdout or b"No traffic bindings" not in result.stdout:
+        raise SystemExit("Unexpected viewer document")
+print("Isolated viewer HTML and JSON passed")
 if hashlib.sha256(sample.read_bytes()).hexdigest() != digest:
     raise SystemExit("Fixture changed")
 PY

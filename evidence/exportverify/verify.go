@@ -225,6 +225,34 @@ func VerifyFile(path, expected string, limits Limits) Result {
 		return refuse("archive is %d bytes, over the %d byte limit", info.Size(), limits.MaxArchiveBytes)
 	}
 
+	return verifyReader(f, pin, limits)
+}
+
+// VerifyBytes checks an in-memory archive. Keep data unchanged throughout
+// verification and subsequent use of the verified snapshot.
+func VerifyBytes(data []byte, expected string, limits Limits) Result {
+	refusal := Result{Outcome: OutcomeRefused, Pin: PinAbsent, Failures: []Failure{}}
+	if err := limits.validate(); err != nil {
+		refusal.Refusal = err.Error()
+		return refusal
+	}
+	pin, err := ParsePin(expected)
+	if err != nil {
+		refusal.Refusal = err.Error()
+		return refusal
+	}
+	return verifyReader(bytes.NewReader(data), pin, limits)
+}
+
+func verifyReader(f interface {
+	io.Reader
+	io.ReaderAt
+}, pin string, limits Limits) Result {
+	res := Result{Outcome: OutcomeRefused, Pin: PinAbsent, Failures: []Failure{}}
+	refuse := func(format string, args ...any) Result {
+		res.Refusal = fmt.Sprintf(format, args...)
+		return res
+	}
 	// The digest covers the original bytes: Markdown, attachments and ZIP metadata.
 	h := sha256.New()
 	size, err := io.Copy(h, io.LimitReader(f, limits.MaxArchiveBytes+1))
