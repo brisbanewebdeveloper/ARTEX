@@ -1,18 +1,21 @@
-# Optional SELinux overlay for enforcing hosts (Fedora, RHEL, Rocky, Alma).
-# Labels bind mounts as private (:Z) so no other container can read ./keys
-# (jwt.key, secret.key), ./data, or ./skills.
-#
-# Usage:
-#   docker compose -f docker-compose.yml -f docker-compose.selinux.yml up -d
+# QUARANTINE. Inventory only. No application, data, credentials or host access.
+# See docs/merge-review.md before changing this file.
+name: artex-quarantine
+x-quarantine: &quarantine
+  image: quarantine.invalid/artex/disabled:hold
+  pull_policy: never
+  profiles: !override [quarantine]
+  scale: 0
+  entrypoint: ["/ARTEX-EXECUTION-DISABLED"]
+  network_mode: none
+  read_only: true
+  user: "65534:65534"
+  cap_drop: !override [ALL]
+  security_opt: !override ["no-new-privileges:true"]
+  cpus: 0.1
+  mem_limit: 32m
+  pids_limit: 1
+  restart: "no"
+
 services:
-  artex:
-    volumes: !override
-      - type: bind
-        source: /etc/artex/isolated-vm
-        target: /run/artex-isolated-vm
-        read_only: true
-        bind:
-          create_host_path: false
-      - ./data:/app/data:Z
-      - ./keys:/app/keys:Z
-      - ./skills:/app/skills:Z
+  artex: *quarantine

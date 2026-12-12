@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOCKET = "/var/run/docker.sock"
+POLICY = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
 
 
 class HostMountTests(unittest.TestCase):
@@ -16,19 +17,54 @@ class HostMountTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
-        self.model = self.render("docker-compose.yml")
+        self.model = self.legacy_model()
         self.panel = self.model["services"]["artex"]["volumes"]
         self.runner = self.model["services"]["artex-runner"]["volumes"]
 
-    def render(self, *files):
-        command = ["docker", "compose", "--project-directory", str(self.base),
-                   "--profile", "*", "--env-file", os.devnull]
+    def legacy_model(self, *, desktop=False, firewall=False):
+        """Exercise the old storage validator with inert dictionaries only."""
+        def marker():
+            return dict(type="bind", source="/etc/artex/isolated-vm",
+                        target="/run/artex-isolated-vm", read_only=True)
+
+        def bind(path):
+            return dict(type="bind", source=str(self.base / path), target="/app/" + path)
+
+        names = ("data", "keys", "skills")
+        storage = [dict(type="volume", source=n, target="/app/" + n) if desktop else bind(n)
+                   for n in names]
+        opts = ["no-new-privileges:true"]
+        health = runpy.run_path(str(ROOT / "scripts/check-host-mounts.py"))["RUNNER_HEALTH"]
+        runner = dict(image="artex-runner:local", read_only=True, cap_add=["CHOWN"], cap_drop=["ALL"],
+                      networks={"runner-net": {}}, security_opt=opts, healthcheck={"test": health},
+                      build=dict(context=str(self.base), dockerfile="Dockerfile.runner"),
+                      volumes=[marker(), dict(type="bind", source=SOCKET, target=SOCKET, read_only=True),
+                               bind("data/tasks"), bind("data/egress-audit")],
+                      environment=dict(DOCKER_SOCK=SOCKET, ARTEX_HOST_WORKSPACE_ROOT="data/tasks",
+                                       ARTEX_HOST_AUDIT_ROOT="data/egress-audit",
+                                       ARTEX_WORKSPACE_ROOT="/app/data/tasks",
+                                       ARTEX_AUDIT_ROOT="/app/data/egress-audit"))
+        services = {"artex": dict(volumes=[marker(), *storage], security_opt=opts),
+                    "artex-runner": runner, "postgres": dict(volumes=[marker()])}
+        networks = {"runner-net": {"internal": True}}
+        if firewall:
+            bridge = dict(subnet="172.31.250.0/24", gateway="172.31.250.1")
+            networks["default"] = {"ipam": {"config": [bridge]}}
+            services["egress-guard"] = dict(image="artex-egress-guard:local", network_mode="host",
+                build=dict(context=str(self.base / "egress-guard"), dockerfile="Dockerfile"),
+                environment=dict(ARTEX_SUBNET=bridge["subnet"], ARTEX_GATEWAY=bridge["gateway"]),
+                volumes=[marker()], cap_add=["NET_ADMIN", "NET_RAW"])
+        return dict(services=services, networks=networks, name="test",
+                    volumes={n: {"name": "test_" + n} for n in names})
+
+    def render(self, *files, active=True):
+        command = ["docker", "compose", "--project-directory", str(self.base), "--env-file", os.devnull]
+        if active:
+            command.extend(["--profile", "*"])
         for file in files:
             command.extend(["-f", str(ROOT / file)])
         command.extend(["config", "--format", "json"])
-        env = dict(os.environ, POSTGRES_PASSWORD="test", ARTEX_RUNNER_TOKEN="test",
-                   ARTEX_DOCKER_SOCK=SOCKET, ARTEX_IMAGE_TAG="", ARTEX_WORKER_IMAGE="",
-                   ARTEX_EGRESS_PROXY_IMAGE="")
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.base), ARTEX_DOCKER_SOCK="/run/test.sock")
         return json.loads(subprocess.check_output(command, cwd=self.base, env=env))
 
     def check(self, ok=True):
@@ -41,53 +77,29 @@ class HostMountTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Host storage check failed", result.stderr)
 
-    def test_no_implicit_socket(self):
-        for file in ("docker-compose.yml", "docker-compose.ghcr.yml"):
-            result = subprocess.run(["docker", "compose", "--env-file", os.devnull,
-                                     "-f", ROOT / file, "config", "--quiet"],
-                                    env=dict(os.environ, POSTGRES_PASSWORD="test",
-                                             ARTEX_RUNNER_TOKEN="test", ARTEX_DOCKER_SOCK=""),
-                                    capture_output=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b"ARTEX_DOCKER_SOCK", result.stderr)
+    def test_no_default_services(self):
+        for file in POLICY["FILES"]:
+            with self.subTest(file=file):
+                self.assertFalse(self.render(file, active=False).get("services"))
 
-    def test_pinned_images(self):
-        model = self.render("docker-compose.ghcr.yml")["services"]
-        for service in model.values():
-            self.assertRegex(service["image"], r"@sha256:[a-f0-9]{64}$")
-        runner = model["artex-runner"]["environment"]
-        self.assertEqual(runner["ARTEX_WORKER_IMAGE"], model["artex-worker"]["image"])
-        self.assertEqual(runner["ARTEX_EGRESS_PROXY_IMAGE"], model["artex-egress-proxy"]["image"])
-
-    def test_variants(self):
-        for files in [("docker-compose.yml",), ("docker-compose.ghcr.yml",),
-                      ("docker-compose.yml", "docker-compose.sandbox.yml"),
-                      ("docker-compose.yml", "docker-compose.desktop.yml"),
-                      ("docker-compose.yml", "docker-compose.egress.yml"),
-                      ("docker-compose.yml", "docker-compose.ghidra.yml"),
-                      ("docker-compose.yml", "docker-compose.selinux.yml")]:
-            with self.subTest(files=files):
-                self.model = self.render(*files)
-                self.check()
-
-    def test_compose_resource_controls(self):
-        policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
-        # The standalone benchmark references an environment file. Never read
-        # a developer's settings during model rendering.
-        (self.base / "bench").mkdir()
-        (self.base / "bench/.env").touch()
-        for name in policy["FILES"]:
-            files = (policy["BASE"], name) if name in policy["OVERLAYS"] else (name,)
+    def test_all_profiles_inert(self):
+        for name in POLICY["FILES"]:
+            files = (POLICY["BASE"], name) if name in POLICY["OVERLAYS"] else (name,)
             with self.subTest(files=files):
                 model = self.render(*files)
-                violations = list(policy["violations"](model))
-                self.assertFalse([item for item in violations if item[0] == "CP-008"])
-                for service, config in model["services"].items():
-                    self.assertLessEqual(float(config["cpus"]), 2)
-                    self.assertLessEqual(int(config["mem_limit"]), 4 * 1024**3)
-                    self.assertLessEqual(config["pids_limit"], 256)
-                    if service in ("artex-worker", "artex-egress-proxy"):
-                        self.assertFalse([item for item in violations if item[1] == service])
+                self.assertFalse(list(POLICY["violations"](model)))
+                self.assertFalse(list(POLICY["quarantine_violations"](model, name)))
+
+    def test_combined_overlays(self):
+        model = self.render(POLICY["BASE"], *POLICY["OVERLAYS"])
+        self.assertFalse(list(POLICY["violations"](model)))
+        self.assertEqual(set(model["services"]), POLICY["SERVICES"] - {"artex-bench"})
+        for service in model["services"].values():
+            self.assertTrue(POLICY["inert"](service))
+
+    def test_old_validator_cannot_approve_quarantine(self):
+        self.model = self.render(POLICY["BASE"])
+        self.check(False)
 
     def test_private_creation(self):
         self.check()
@@ -142,7 +154,7 @@ class HostMountTests(unittest.TestCase):
         self.check(False)
 
     def test_volume_aliases(self):
-        self.model = self.render("docker-compose.yml", "docker-compose.desktop.yml")
+        self.model = self.legacy_model(desktop=True)
         volumes = self.model["services"]["artex"]["volumes"]
         keys = next(m for m in volumes if m["target"] == "/app/keys")
         keys["source"] = "data"
@@ -167,7 +179,7 @@ class HostMountTests(unittest.TestCase):
         self.check()
 
     def test_privileged_commands(self):
-        self.model = self.render("docker-compose.yml", "docker-compose.egress.yml")
+        self.model = self.legacy_model(firewall=True)
         for name in ("artex-runner", "egress-guard"):
             service = self.model["services"][name]
             for key, value in [("command", []), ("entrypoint", ["other"]),
@@ -182,7 +194,7 @@ class HostMountTests(unittest.TestCase):
         self.check()
 
     def test_privileged_environment(self):
-        self.model = self.render("docker-compose.yml", "docker-compose.egress.yml")
+        self.model = self.legacy_model(firewall=True)
         services = self.model["services"]
         firewall = services["egress-guard"]["environment"]
         runner = services["artex-runner"]["environment"]

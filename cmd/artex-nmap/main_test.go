@@ -387,16 +387,14 @@ func TestTaskProxyScanBounded(t *testing.T) {
 	}
 }
 
-// The worker image puts this scan on the PATH as nmap.
-func TestWorkerImageInstallsTaskProxyScan(t *testing.T) {
+func TestWorkerImageExcludesExecutables(t *testing.T) {
 	raw, err := os.ReadFile(filepath.Join("..", "..", "Dockerfile.worker"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	df := string(raw)
-	for _, want := range []string{"-o /out/artex-nmap ./cmd/artex-nmap", "COPY --from=wrap-build /out/artex-nmap /usr/local/bin/nmap"} {
-		if !strings.Contains(df, want) {
-			t.Fatalf("Dockerfile.worker lacks %q", want)
-		}
+	text := string(raw)
+	if !strings.Contains(text, "FROM scratch") || strings.Contains(text, "COPY ") ||
+		strings.Contains(text, "ADD ") || strings.Contains(text, "RUN ") {
+		t.Fatal("quarantined worker image must contain no executable payload")
 	}
 }

@@ -1,7 +1,8 @@
-> **Deployment on hold for `custom`.** New installations and updates are blocked
-> for Docker and local builds. The configurations below do not meet the
-> [container security policy](docs/merge-review.md#deployment-hold).
-> Do not deploy them directly. Existing services and stored data are unchanged.
+> **Execution quarantined on `custom`.** Installation and updates are disabled.
+> Compose files are inert inventories. Container recipes produce empty images
+> without ARTEX. Instructions below describe the former deployment and do not
+> apply to this branch. Do not run unreviewed source, scripts or external images.
+> See the [deployment hold](docs/merge-review.md#deployment-hold).
 
 # Install ARTEX
 

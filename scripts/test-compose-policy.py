@@ -64,6 +64,27 @@ class PolicyTests(unittest.TestCase):
         self.model["services"] = {"unreviewed": self.service}
         self.assertIn("CP-009", self.rules())
 
+    def test_build_context_quarantine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = Path.cwd()
+            os.chdir(tmp)
+            try:
+                inputs = []
+                for name in policy["IMAGES"] + policy["CONTEXTS"]:
+                    path = Path("candidate") / name
+                    path.parent.mkdir(exist_ok=True, parents=True)
+                    shutil.copyfile(ROOT / name, path)
+                    inputs.append(path)
+                check = policy["changed_build_inputs"]
+                self.assertEqual(list(check(inputs)), [])
+                self.assertTrue(list(check(inputs[:-1])))
+                self.assertTrue(list(check(inputs + [Path("candidate/Dockerfile.runner.dockerignore")])))
+                self.assertTrue(list(check(inputs + [Path("candidate/Dockerfile.new")])))
+                inputs[0].write_text("FROM scratch\nUSER root\n")
+                self.assertEqual(list(check(inputs)), ["Dockerfile"])
+            finally:
+                os.chdir(original)
+
     def test_release_hold(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
