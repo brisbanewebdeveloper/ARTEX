@@ -9,6 +9,9 @@ export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
 cp merge.sh scripts/merge_guard.py "$temp"
+# These shell fixtures simulate scanner exits and reports. Only replace the
+# sandbox in the disposable copy. test-scanner-isolation.py tests real bwrap.
+sed -i 's/result = isolated_scanner(command)/result = subprocess.run(command, capture_output=True)/' "$temp/merge_guard.py"
 cd "$temp"
 (
   source ./merge.sh
@@ -71,8 +74,9 @@ set -eu
 case "$(basename "$0")" in
   gitleaks)
     while [[ $1 != --report-path ]]; do shift; done
-    echo '[]' > "$2"
-    if [[ $RESULT == leak ]]; then echo '[{"File":"candidate/file","Secret":"SENSITIVE_CANARY"}]' > "$2"; exit 10; fi ;;
+    [[ $2 == - ]]
+    if [[ $RESULT == leak ]]; then echo '[{"File":"candidate/file","Secret":"SENSITIVE_CANARY"}]'; exit 10; fi
+    echo '[]' ;;
   shellcheck) echo '[]' ;;
   trivy)
     if [[ $RESULT == malformed ]]; then echo '{}'; exit; fi

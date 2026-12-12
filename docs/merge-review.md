@@ -18,6 +18,29 @@ Dry runs use the configured `upstream` remote or BaaRai/ARTEX. Normal runs
 use GitHub's parent for brisbanewebdeveloper/ARTEX. A preview does not
 authorise a later run. Each run checks its own candidate.
 
+## Offline development checks
+
+From the trusted checkout run `python3 -I scripts/merge_guard.py offline`
+with Python 3.11+ and the scanner tools and caches below. This reads the
+local HEAD directly from Git objects, excluding uncommitted files and Git
+metadata. It needs no VM, Docker daemon, Codex account or GitHub credentials.
+It performs no builds, repairs, merges or runtime tests. Exit 0 means no
+open scanner findings, 1 means findings remain and 2 means an incomplete
+check, including a blocked secrets check. Treat all nonzero exits as failures.
+
+Both this command and the merge workflow now require unprivileged Linux
+user namespaces, Bubblewrap at `/usr/bin/bwrap` with `--disable-userns`,
+and standalone statically linked scanner binaries in trusted PATH directories.
+Each scanner gets a separate network namespace, a clean environment, a
+read-only snapshot, its own tool and required policy inputs, and temporary
+storage. Host sockets, home directories and Git metadata are excluded.
+Failure to create a sandbox stops the scan. The surrounding Git and Codex
+workflow still needs its own permissions and network access. Deployment
+continues to require a dedicated VM.
+
+Run `python3 -I scripts/test-scanner-isolation.py` with Python 3.11+
+and a C compiler with static libc to test the sandbox using synthetic data.
+
 ## Requirements
 
 Use a trusted Bash, Git, Python 3.9+, and a signed-in Codex CLI with a model

@@ -1,5 +1,6 @@
 """Trusted side of merge.sh. Never import or execute modules from the candidate."""
 import ast
+import contextlib
 from datetime import datetime
 import zipfile
 import hashlib
@@ -7,6 +8,7 @@ import json
 import os
 import re
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -69,13 +71,44 @@ def array(value):
     return value
 
 
-def run(command, allowed=(0,), output=None):
+def isolated_scanner(command):
+    """Expose only a static scanner, its inputs and private scratch space."""
+    if os.geteuid() == 0:
+        raise ValueError("Run offline checks as an unprivileged user")
+    tool = command[0]
+    executable = shutil.which(tool)
+    if not executable or tool not in {"gitleaks", "shellcheck", "trivy", "osv-scanner"}:
+        raise ValueError("Missing scanner")
+    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+    trivy = Path(os.environ.get("TRIVY_CACHE_DIR") or cache / "trivy")
+    argv = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--new-session",
+            "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
+            "--setenv", "HOME", "/tmp", "--setenv", "XDG_CACHE_HOME", "/cache",
+            "--setenv", "PATH", "/bin", "--tmpfs", "/tmp", "--dev", "/dev",
+            "--ro-bind", str(Path(executable).resolve()), "/bin/" + tool,
+            "--ro-bind", "candidate", "/work/candidate", "--chdir", "/work"]
+    if Path("candidate/.git").exists():
+        argv += ["--tmpfs", "/work/candidate/.git"]
+    if tool == "gitleaks":
+        for name in ("rules.toml", "empty.ignore"):
+            argv += ["--ro-bind", name, "/work/" + name]
+    elif tool == "trivy":
+        argv += ["--ro-bind", str(trivy / "policy"), "/cache/trivy/policy"]
+    elif tool == "osv-scanner":
+        argv += ["--ro-bind", "osv.toml", "/work/osv.toml"]
+        for ecosystem in ("Go", "npm", "PyPI"):
+            db = "osv-scalibr/" + ecosystem + "/all.zip"
+            argv += ["--ro-bind", str(cache / db), "/cache/" + db]
+    return subprocess.run([*argv, "--", *command], env={}, stdin=subprocess.DEVNULL,
+                          capture_output=True, timeout=600)
+
+
+def run(command, allowed=(0,)):
     record("running", tool=command[0])
-    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    result = isolated_scanner(command)
     if result.returncode not in allowed:
-        raise ValueError("Scanner failed")
-    payload = Path(output).read_bytes() if output else result.stdout
-    return result.returncode, json.loads(payload)
+        raise ValueError("Scanner or sandbox failed")
+    return result.returncode, json.loads(result.stdout)
 
 
 # Reviewed at 19a343c2. This policy lives in the trusted checkout, never in
@@ -234,19 +267,17 @@ def secrets():
     # Force built-in rules, even if the incoming checkout contains allowlists.
     Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
     Path("empty.ignore").write_text("")
-    with tempfile.TemporaryDirectory(dir=".") as directory:
-        report = str(Path(directory) / "secrets.json")
-        code, leaks = run(["gitleaks", "dir", "--config", "rules.toml", "--redact",
-                        "--gitleaks-ignore-path", "empty.ignore", "--ignore-gitleaks-allow",
-                        "--report-format", "json", "--exit-code", "10", "--report-path", report, "candidate"],
-                         allowed=(0, 10), output=report)
-        if bool(array(leaks)) != (code == 10):
-            raise ValueError("Inconsistent Gitleaks result")
-        blocked = unreviewed_count(leaks)
-        reviewed = len(leaks) - blocked
-        if blocked:
-            record("gitleaks", result="blocked", severity="CRITICAL", count=blocked, reviewed=reviewed)
-            raise ValueError("Possible secrets")
+    code, leaks = run(["gitleaks", "dir", "--config", "rules.toml", "--redact",
+                    "--gitleaks-ignore-path", "empty.ignore", "--ignore-gitleaks-allow",
+                    "--report-format", "json", "--exit-code", "10", "--report-path", "-", "candidate"],
+                     allowed=(0, 10))
+    if bool(array(leaks)) != (code == 10):
+        raise ValueError("Inconsistent Gitleaks result")
+    blocked = unreviewed_count(leaks)
+    reviewed = len(leaks) - blocked
+    if blocked:
+        record("gitleaks", result="blocked", severity="CRITICAL", count=blocked, reviewed=reviewed)
+        raise ValueError("Possible secrets")
     record("gitleaks", result="passed", count=0, reviewed=reviewed)
 
 
@@ -277,10 +308,15 @@ def scan(base, phase):
     # Protect the trusted entry points and existing host safety test coverage.
     protected = ("internal/hostguard", "scripts/test-vm.py", "merge.sh", "scripts/merge_guard.py", "scripts/test-merge.sh",
                  "scripts/check-host-mounts.py", "scripts/test-host-mounts.py",
-                 "scripts/test-host-safety.sh", "scripts/test-merge-secrets.py")
+                 "scripts/test-host-safety.sh", "scripts/test-merge-secrets.py",
+                 "scripts/test-scanner-isolation.py")
     if git("diff", "--name-only", base, head, "--", *protected):
         raise ValueError("Manual review required for guard changes")
     record("static-regression", result="passed")
+    print(scan_files(paths))
+
+
+def scan_files(paths):
     secrets()
     findings = []
 
@@ -337,7 +373,56 @@ def scan(base, phase):
     record("scanners", shellcheck=bool(scripts), trivy=True, osv=True,
            outstanding=sorted(ids), resolved=sorted(old - ids),
            findings=summary)
-    print(len(ids))
+    return len(ids)
+
+
+def offline():
+    """Read committed blobs without checkout filters, hooks or network fetches."""
+    root = Path(__file__).resolve().parents[1]
+
+    def read(*args, **streams):
+        return subprocess.run(
+            ["/usr/bin/git", "-C", root, "--no-replace-objects", *args],
+            env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null",
+                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "",
+                 "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            check=True, **streams).stdout
+
+    commit = read("rev-parse", "--verify", "HEAD^{commit}", stdout=subprocess.PIPE).decode().strip()
+    print("Offline static checks for", commit, flush=True)
+    with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+        os.environ["MERGE_LOG"] = str(Path.cwd() / "events")
+        preflight()
+        paths = []
+        objects = []
+        for entry in read("ls-tree", "-rz", commit, stdout=subprocess.PIPE).split(b"\0")[:-1]:
+            meta, raw = entry.split(b"\t", 1)
+            mode, kind, oid = meta.split()
+            path = Path(os.fsdecode(raw))
+            if (mode not in (b"100644", b"100755") or kind != b"blob"
+                    or path.is_absolute() or ".." in path.parts or ".git" in path.parts):
+                raise ValueError("Unsupported tracked entry")
+            target = Path("candidate") / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            paths.append(target)
+            objects.append(oid)
+        with tempfile.TemporaryFile() as blobs:
+            read("cat-file", "--batch", input=b"".join(oid + b"\n" for oid in objects), stdout=blobs)
+            blobs.seek(0)
+            for target, expected in zip(paths, objects):
+                oid, kind, size = blobs.readline().split()
+                if oid != expected or kind != b"blob" or not size.isdigit():
+                    raise ValueError("Invalid snapshot")
+                with target.open("xb") as stream:
+                    stream.write(blobs.read(int(size)))
+                if blobs.read(1) != b"\n":
+                    raise ValueError("Truncated blob")
+        count = scan_files(paths)
+        for event in Path("events").read_text().splitlines():
+            for item in json.loads(event).get("findings", []):
+                print(item["tool"], item["severity"], item["rule"], item["location"])
+        print("Outstanding findings", count)
+        return int(bool(count))
 
 
 # Only controlled vocabulary is retained. Free-form notes stay in the
@@ -485,6 +570,14 @@ def export_reports(path):
 
 if __name__ == "__main__":
     task, *params = sys.argv[1:]
+    if task == "offline":
+        try:
+            sys.exit(offline())
+        except (ValueError, TypeError, KeyError, OSError, zipfile.BadZipFile,
+                subprocess.SubprocessError) as error:
+            print("Offline check incomplete. Check scanner isolation, databases and inputs.",
+                  type(error).__name__, file=sys.stderr)
+            sys.exit(2)
     if task == "run":
         sys.exit(supervise(params))
     try:
