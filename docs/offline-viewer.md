@@ -6,6 +6,26 @@ names to read them or use browser search within open sections. The viewer
 displays Markdown as plain text without scripts, clickable links, images or
 raw traffic attachments. The full application remains quarantined.
 
+## Required Linux isolation
+
+Use a non-root account with user namespaces enabled, /proc available and a
+trusted Bubblewrap at `/usr/bin/bwrap`. The tested version is 0.12.0 and the
+launcher requires `--ro-bind-fd` and `--as-pid-1`. Use the static build below.
+Unsupported systems and failed sandbox setup stop before processing the ZIP.
+There is no fallback mode.
+
+The launcher passes the running executable by file descriptor to Bubblewrap.
+The parser runs as PID 1 in a private PID namespace with a separate network,
+a cleared environment, dropped capabilities and a read-only filesystem
+containing only the executable. It checks the mounts, environment, network
+interfaces and no-new-privileges state before parsing. Run the CLI from a
+normal shell. Starting it directly as a container init is unsupported.
+
+Standard input, output and error remain connected to the caller. Shell
+redirection, the build and the browser you use to open HTML remain outside
+this sandbox. The sandbox protects the host during archive processing.
+It does not protect against a compromised launcher or system installation.
+
 ## Build and review
 
 Use a trusted revision on a disposable Linux builder with Go 1.26.11.
@@ -52,4 +72,4 @@ Run `bash scripts/test-offline-verifier.sh` on a reviewed checkout with
 Python 3 and Bubblewrap user namespaces. The script runs Go tests on the
 builder and checks the compiled viewer in a read-only, network-isolated
 sandbox with only the binary mounted and a synthetic ZIP on stdin.
-The regular CLI does not launch a sandbox automatically.
+The tests invoke the viewer directly and check that isolation failures leave input unread and produce no report.

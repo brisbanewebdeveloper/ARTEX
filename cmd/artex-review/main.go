@@ -42,6 +42,7 @@ type view struct {
 }
 
 func main() {
+	enterSandbox()
 	pin := flag.String("sha256", "", "independently supplied SHA-256")
 	jsonOnly := flag.Bool("summary", false, "write only the JSON verification summary")
 	flag.Usage = func() {

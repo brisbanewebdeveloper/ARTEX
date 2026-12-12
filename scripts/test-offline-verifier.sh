@@ -7,7 +7,7 @@ work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir -p "$work/cmd/artex-evidence-verify" "$work/evidence/exportverify"
 mkdir -p "$work/cmd/artex-review"
-cp cmd/artex-review/{main.go,main_test.go,viewer.html} "$work/cmd/artex-review/"
+cp cmd/artex-review/{main.go,main_test.go,sandbox_linux.go,sandbox_other.go,viewer.html} "$work/cmd/artex-review/"
 cp cmd/artex-evidence-verify/main{,_test}.go "$work/cmd/artex-evidence-verify/"
 cp evidence/exportverify/verify{,_test}.go "$work/evidence/exportverify/"
 cd "$work"
@@ -43,18 +43,42 @@ for expected, outcome, pin, args in [
     if (run.returncode, result.get("outcome"), result.get("pin")) != (expected, outcome, pin):
         raise SystemExit(f"Unexpected verifier result for {args[0]} (exit {run.returncode})")
     print(f"{args[0]} returned expected exit {expected}")
-# The viewer needs only stdin. No archive path is visible inside the sandbox.
-viewer = sandbox[:sandbox.index("--ro-bind")] + [
-    "--ro-bind", "./viewer", "/viewer", "--chdir", "/", "--remount-ro", "/", "/viewer"]
-for args in [[], ["-summary"]]:
-    result = subprocess.run(viewer + args, input=sample.read_bytes(), stdout=subprocess.PIPE,
-                            check=True, timeout=10)
+# Run the shipped executable directly. Its launcher must ignore PATH and
+# discard the caller's environment before entering the parsing process.
+fake = pathlib.Path("bwrap")
+fake.write_text("#!/bin/sh\nexit 77\n")
+fake.chmod(0o700)
+env = {"PATH": str(fake.parent.resolve()), "HOST_SENTINEL": "must be removed"}
+for args in [[], ["-summary", "-sha256", digest]]:
+    result = subprocess.run(["./viewer", *args], input=sample.read_bytes(), stdout=subprocess.PIPE,
+                            env=env, check=True, timeout=10)
     if args:
-        if json.loads(result.stdout)["outcome"] != "no-bound-traffic" or b"Synthetic" in result.stdout:
+        summary = json.loads(result.stdout)
+        if summary["outcome"] != "no-bound-traffic" or summary["pin"] != "matched" or b"Synthetic" in result.stdout:
             raise SystemExit("Unexpected viewer summary")
     elif b"# Synthetic report" not in result.stdout or b"No traffic bindings" not in result.stdout:
         raise SystemExit("Unexpected viewer document")
 print("Isolated viewer HTML and JSON passed")
+wrong = subprocess.run(["./viewer", "-sha256", "0"*64], input=sample.read_bytes(),
+                       capture_output=True, timeout=10)
+if wrong.returncode != 1 or wrong.stdout or b"mismatch" not in wrong.stderr:
+    raise SystemExit("Viewer failed to propagate a digest mismatch")
+
+# With no host /usr or /proc the launcher must stop. Even a process started
+# as PID 1 must refuse additional mounts or a writable root before reading.
+base = sandbox[:sandbox.index("--ro-bind")] + ["--ro-bind", "./viewer", "/viewer", "--chdir", "/"]
+for options, message in [
+    ([], b"Cannot open running viewer"),
+    (["--proc", "/proc"], b"Cannot run sandboxed viewer"),
+    (["--as-pid-1", "--ro-bind", "./sample.zip", "/extra", "--remount-ro", "/"], b"expected only"),
+    (["--as-pid-1"], b"read-only mounts"),
+]:
+    with sample.open("rb") as src:
+        failed = subprocess.run([*base, *options, "/viewer"], stdin=src,
+                                capture_output=True, timeout=10)
+        if failed.returncode != 1 or failed.stdout or src.tell() or message not in failed.stderr:
+            raise SystemExit(f"Fail-closed test failed: {failed.stderr!r}")
+print("Viewer refused missing prerequisites, unexpected mounts and writable root")
 if hashlib.sha256(sample.read_bytes()).hexdigest() != digest:
     raise SystemExit("Fixture changed")
 PY
