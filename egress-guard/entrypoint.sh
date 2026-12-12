@@ -17,6 +17,13 @@
 # guard comes up cleanly. In monitor/off mode a setup failure is non-fatal by design (log only).
 set -Eeuo pipefail   # -E so the ERR trap fires for failures inside functions (apply_rules)
 
+# Refuse host network changes without a guest administrator's approval.
+approval=/run/artex-isolated-vm
+if [[ ! -f $approval || -L $approval ]] || [[ $(cat "$approval") != "ARTEX dedicated isolated VM v1" ]]; then
+  echo "Missing dedicated VM approval" >&2
+  exit 1
+fi
+
 SUBNET="${ARTEX_SUBNET:?ARTEX_SUBNET required}"
 GW="${ARTEX_GATEWAY:?ARTEX_GATEWAY required}"
 SUBNET6="${ARTEX_SUBNET6:-}"

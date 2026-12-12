@@ -74,12 +74,19 @@ def check(model, socket, base):
             refuse(f"Unexpected network mode or capabilities on {name}")
         if any("unconfined" in option for option in service.get("security_opt", [])):
             refuse(f"Unconfined service {name}")
+        approved = False
         for mount in service.get("volumes", []):
             source = mount.get("source")
             target = mount["target"]
             kind = mount["type"]
             if mount.get("bind", {}).get("propagation", "rprivate") not in ("private", "rprivate"):
                 refuse("Shared mount propagation is not allowed")
+            if target == "/run/artex-isolated-vm":
+                if (approved or kind != "bind" or source != "/etc/artex/isolated-vm"
+                        or not mount.get("read_only") or mount.get("bind", {})):
+                    refuse("Invalid VM approval mount")
+                approved = True
+                continue
             if target == SOCKET:
                 if (name != "artex-runner" or kind != "bind" or source != socket
                         or not mount.get("read_only") or found
@@ -130,6 +137,8 @@ def check(model, socket, base):
             check_directory(base, relative)
             if relative in ("data", "keys"):
                 private.add(base / relative)
+        if name not in {"artex-worker", "artex-egress-proxy"} and not approved:
+            refuse(f"Missing VM approval mount on {name}")
     if required:
         refuse("Missing runner storage")
     if extras:

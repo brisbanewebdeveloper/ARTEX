@@ -99,7 +99,7 @@ class HostMountTests(unittest.TestCase):
         self.check(False)
 
     def test_override(self):
-        self.panel[0]["source"] = "/"
+        next(m for m in self.panel if m["target"] == "/app/data")["source"] = "/"
         self.check(False)
 
     def test_runner_override(self):
@@ -142,6 +142,17 @@ class HostMountTests(unittest.TestCase):
             self.runner[-1]["read_only"] = False
             self.check(False)
             self.runner.pop()
+
+    def test_vm_marker(self):
+        for volumes in (self.panel, self.runner):
+            marker = next(m for m in volumes if m["target"] == "/run/artex-isolated-vm")
+            marker["read_only"] = False
+            self.check(False)
+            marker["read_only"] = True
+            volumes.remove(marker)
+            self.check(False)
+            volumes.append(marker)
+        self.check()
 
     def test_missing_runner_mount(self):
         self.runner[:] = [m for m in self.runner if m["target"] != "/app/data/tasks"]

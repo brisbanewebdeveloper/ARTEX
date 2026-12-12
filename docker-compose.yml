@@ -21,6 +21,12 @@ services:
       # container only, which no agent process reaches.
       POSTGRES_HOST_AUTH_METHOD: scram-sha-256
     volumes:
+      - type: bind
+        source: /etc/artex/isolated-vm
+        target: /run/artex-isolated-vm
+        read_only: true
+        bind:
+          create_host_path: false
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-artex}", "-d", "${POSTGRES_DB:-artex}"]
@@ -112,6 +118,12 @@ services:
       - "${ARTEX_BIND_ADDR:-127.0.0.1}:8787:8787"
       - "127.0.0.1:8788:8788"
     volumes:
+      - type: bind
+        source: /etc/artex/isolated-vm
+        target: /run/artex-isolated-vm
+        read_only: true
+        bind:
+          create_host_path: false
       # Bind the runtime data directory (traffic index, task files, transcripts, etc.) to data/ in the project root,
       # so it is easy to inspect/back up on the host and survives container rebuilds.
       - ./data:/app/data
@@ -144,6 +156,12 @@ services:
     networks:
       - runner-net
     volumes:
+      - type: bind
+        source: /etc/artex/isolated-vm
+        target: /run/artex-isolated-vm
+        read_only: true
+        bind:
+          create_host_path: false
       # Only the host side of the engine socket is configurable (rootless Podman
       # exposes it under XDG_RUNTIME_DIR, issue #742). The in-container path stays
       # fixed so every deployment dials the same socket from inside the runner.

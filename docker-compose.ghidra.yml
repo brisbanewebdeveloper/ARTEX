@@ -27,6 +27,12 @@ services:
     networks:
       - ghidra-internal
     volumes:
+      - type: bind
+        source: /etc/artex/isolated-vm
+        target: /run/artex-isolated-vm
+        read_only: true
+        bind:
+          create_host_path: false
       - ghidra-data:/data/ghidra_projects
     # Read-only root filesystem with bounded tmpfs scratch dirs for Ghidra JVM/temp
     # files; the image runs as uid/gid 10001 with HOME=/home/ghidra, so mount

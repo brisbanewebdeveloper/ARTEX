@@ -1,6 +1,7 @@
 [Unit]
 Description=ARTEX application
 After=network.target
+ConditionVirtualization=vm
 StartLimitIntervalSec=60
 StartLimitBurst=5
 
@@ -10,6 +11,7 @@ User=artex
 Group=artex
 WorkingDirectory=/opt/artex
 Environment=ARTEX_JWT_KEY_DIR=/opt/artex/keys
+ExecStartPre=/usr/bin/python3 -I /opt/artex/internal/hostguard/check-vm.py
 ExecStart=/opt/artex/artex -addr 127.0.0.1:8787 -proxy 127.0.0.1:8788
 Restart=on-failure
 RestartSec=5s

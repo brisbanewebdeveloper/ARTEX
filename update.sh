@@ -242,6 +242,7 @@ ensure_docker_engine(){
 }
 
 check_host_mounts(){
+  python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"
   "${COMPOSE_CMD[@]}" --profile '*' config --format json |
     python3 -I scripts/check-host-mounts.py "$DOCKER_SOCK_RESOLVED" ||
     die "Refusing to continue with unverified Compose storage"
@@ -319,12 +320,13 @@ update_local(){
 }
 
 echo "=============================="
+python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"
 echo "  ARTEX Update"
 echo "  1) Docker update (rebuild from checkout)"
 echo "  2) Local update (rebuild with go)"
 echo "=============================="
 case "$(ask 'Choose' 1)" in
-  1) sync_repo; protect_secrets; stamp_version; update_docker ;;
-  2) sync_repo; protect_secrets; stamp_version; update_local ;;
+  1) sync_repo; python3 -I internal/hostguard/check-vm.py; protect_secrets; stamp_version; update_docker ;;
+  2) sync_repo; python3 -I internal/hostguard/check-vm.py; protect_secrets; stamp_version; update_local ;;
   *) die "invalid choice" ;;
 esac

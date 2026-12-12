@@ -275,7 +275,7 @@ def scan(base, phase):
         if p.is_file() and (p.name in ("package.json", "package-lock.json") or p.suffix == ".json"):
             json.loads(p.read_bytes())
     # Protect the trusted entry points and existing host safety test coverage.
-    protected = ("merge.sh", "scripts/merge_guard.py", "scripts/test-merge.sh",
+    protected = ("internal/hostguard", "scripts/test-vm.py", "merge.sh", "scripts/merge_guard.py", "scripts/test-merge.sh",
                  "scripts/check-host-mounts.py", "scripts/test-host-mounts.py",
                  "scripts/test-host-safety.sh", "scripts/test-merge-secrets.py")
     if git("diff", "--name-only", base, head, "--", *protected):

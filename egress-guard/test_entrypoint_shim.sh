@@ -64,7 +64,9 @@ SHIM
 chmod +x "$TMP/bin/"*
 
 # Rewrite hardcoded /etc/egress-guard, /var/log/egress, /run/egress-guard paths into TMP copy
-sed -e "s|LISTS=/etc/egress-guard|LISTS=$TMP/lists|" \
+printf '%s\n' 'ARTEX dedicated isolated VM v1' > "$TMP/approval"
+sed -e "s|approval=/run/artex-isolated-vm|approval=$TMP/approval|" \
+    -e "s|LISTS=/etc/egress-guard|LISTS=$TMP/lists|" \
     -e "s|LOGDIR=/var/log/egress|LOGDIR=$TMP/logs|" \
     -e "s|CONF=/run/egress-guard/dnsmasq.conf|CONF=$TMP/run/dnsmasq.conf|" \
     "$DIR/entrypoint.sh" > "$TMP/entrypoint_test.sh"

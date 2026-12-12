@@ -14,6 +14,16 @@ set -u
 
 cd "$(dirname "$0")" || exit 1
 
+# Host installs verify the guest. The panel image gets a read-only
+# administrator marker mounted by Compose from the Docker engine host.
+if [ -f ./internal/hostguard/check-vm.py ]; then
+  python3 -I ./internal/hostguard/check-vm.py || exit 1
+elif [ ! -f /run/artex-isolated-vm ] ||
+     [ "$(cat /run/artex-isolated-vm)" != "ARTEX dedicated isolated VM v1" ]; then
+  echo "Missing dedicated VM approval. See INSTALL.md." >&2
+  exit 1
+fi
+
 BIN=./artex
 [ -x "$BIN" ] || { echo "[artex] executable $BIN not found" >&2; exit 1; }
 

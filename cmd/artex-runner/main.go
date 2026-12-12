@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/Autumn-27/artex/internal/hostguard"
 	"github.com/Autumn-27/artex/sandbox"
 )
 
@@ -101,6 +102,9 @@ func buildBackend() (sandbox.Backend, error) {
 }
 
 func main() {
+	if err := hostguard.RequireVM(); err != nil {
+		log.Fatal(err)
+	}
 	token := strings.TrimSpace(os.Getenv(sandbox.EnvRunnerToken))
 	if token == "" {
 		log.Fatalf("[runner] %s is required (refusing to start unauthenticated)", sandbox.EnvRunnerToken)

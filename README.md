@@ -49,6 +49,12 @@ justify it, and every autonomous action passes through scope rules, approval gat
 
 ## Quick start
 
+**The custom branch requires a dedicated isolated Linux VM.** Check the
+[VM requirements](INSTALL.md#dedicated-vm) before using any installation
+path. Older platform-specific instructions elsewhere in this repository
+do not waive that requirement. Never expose a workstation's engine socket
+or sensitive directories to the guest.
+
 ```bash
 git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX

@@ -272,6 +272,7 @@ ensure_docker_engine(){
 }
 
 check_host_mounts(){
+  python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"
   "${COMPOSE_CMD[@]}" --profile '*' config --format json |
     python3 -I scripts/check-host-mounts.py "$DOCKER_SOCK_RESOLVED" ||
     die "Refusing to continue with unverified Compose storage"
@@ -377,6 +378,7 @@ JSON
 }
 
 echo "=============================="
+python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"
 echo "  ARTEX Install"
 echo "  1) All-Docker install"
 echo "  2) Run locally (go build)"

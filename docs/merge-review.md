@@ -131,6 +131,11 @@ runner's read-only filesystem and socket mount still allow API operations.
 Use a dedicated rootless daemon on an isolated VM with no sensitive files
 or unrelated workloads. See [installation requirements](../INSTALL.md).
 
+The VM requirement applies to deployment. Isolated repository reviews
+and static scans do not start services and remain available outside a VM.
+Run `python3 -IB scripts/test-vm.py` for the guest policy fixtures and
+`go test ./internal/hostguard` for the read-only mount checks.
+
 Run `python3 scripts/test-host-mounts.py` with Docker Compose v2 to check
 the rendered configurations and simulated storage and privilege changes.
 Run `bash scripts/test-docker-sock.sh` for socket resolution tests.

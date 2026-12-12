@@ -7,8 +7,46 @@ add it later in the UI.
 | Path | Needs | Use it when |
 | --- | --- | --- |
 | One-click script | Docker with Compose v2, or Go 1.26 and Node 22 | You want the script to choose Docker or a local build |
-| Docker Compose | Docker Engine 24+ or Docker Desktop, Compose v2, buildx | You want to see and control every step |
+| Docker Compose | Docker Engine 24+, Compose v2, buildx | You want to see and control every step |
 | Prebuilt binary or source build | Go 1.26, Node 22, an existing PostgreSQL | You cannot run Docker or want a single binary |
+
+## Dedicated VM
+
+This branch requires a dedicated, isolated Linux guest. The guest, its
+container engine and all attached storage must be considered disposable.
+Code with engine API access can control that engine. Firewall changes
+affect the guest. A VM does not protect secrets stored inside it.
+
+Before approval, an administrator must verify isolation outside the guest.
+
+- Keep other workloads, shared folders, host devices, container sockets,
+  SSH agents and personal credentials off the VM. Use a guest-local disk.
+- Restrict routes and network access at the hypervisor or network boundary.
+  Keep management services, cloud metadata and unrelated systems inaccessible.
+- Verify that the guest has its own engine. A Docker context pointing to a
+  workstation or shared daemon defeats the boundary.
+- Do not copy an approval into an image or snapshot intended for another
+  environment. Reassess the guest after changes to storage or networking.
+
+The approval is a root-owned regular file at `/etc/artex/isolated-vm`,
+mode `0444`, containing exactly `ARTEX dedicated isolated VM v1` followed
+by one newline. Its parent directories must be root-owned and must not
+permit group or public writes. Only the guest administrator should create
+it after verifying the boundary. No installer or test creates it.
+
+The host check requires `/usr/bin/python3` and `/usr/bin/systemd-detect-virt`.
+It refuses containers, unrecognized guests and common shared filesystems.
+Run `python3 -I internal/hostguard/check-vm.py` to check the policy without
+starting services. A passing result does not attest to hypervisor settings.
+
+The installer, updater, supervisor and systemd example check the guest.
+New custom panel and runner builds also check at startup. Compose requires
+a read-only approval file mount and cannot create its source. Containers
+cannot independently verify the guest. Direct Compose, older binaries
+and upstream GHCR images do not perform the full host check. Use the
+reviewed custom build. Other orchestration environments must independently
+enforce equivalent isolation and supply the read-only approval mount.
+Desktop and WSL instructions below are historical migration guidance only.
 
 ## Requirements
 

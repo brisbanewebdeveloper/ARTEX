@@ -7,6 +7,12 @@
 services:
   artex:
     volumes: !override
+      - type: bind
+        source: /etc/artex/isolated-vm
+        target: /run/artex-isolated-vm
+        read_only: true
+        bind:
+          create_host_path: false
       - ./data:/app/data:Z
       - ./keys:/app/keys:Z
       - ./skills:/app/skills:Z

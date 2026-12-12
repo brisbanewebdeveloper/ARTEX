@@ -21,6 +21,8 @@ stop_all() {
 trap 'stop_all; rm -rf "$tmp"' EXIT
 
 cp "$start" "$tmp/start.sh"
+mkdir -p "$tmp/internal/hostguard"
+printf 'raise SystemExit(0)\n' > "$tmp/internal/hostguard/check-vm.py"
 # Fake artex: the first $(cat crashes) runs crash; every later run behaves
 # like a server that shuts down cleanly on SIGTERM.
 cat > "$tmp/artex" <<'FAKE'

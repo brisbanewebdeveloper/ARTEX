@@ -26,6 +26,7 @@ import (
 	"github.com/Autumn-27/artex/config"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/egress"
+	"github.com/Autumn-27/artex/internal/hostguard"
 	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/server"
 )
@@ -137,6 +138,11 @@ func run() int {
 	}
 	if *exportEgressGuardScope {
 		return runExportEgressGuardScope(*exportEgressGuardTasks, os.Stdout)
+	}
+
+	if err := hostguard.RequireVM(); err != nil {
+		log.Print(err)
+		return 1
 	}
 
 	// hand the build version and source revision to the server package so
