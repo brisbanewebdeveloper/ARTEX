@@ -34,3 +34,5 @@ every executable file, detect equivalent logic in unrelated source files, protec
 direct pushes or evaluate a previously accepted baseline. It applies to the
 custom candidate. The [normal fork sync](merge-review.md) happens earlier and
 can change the fork's main even when candidate approval fails.
+
+The [offline review assessment](offline-review-assessment.md) covers the standalone evidence verifier and its isolation tests.
