@@ -59,8 +59,21 @@ def check(model, socket, base):
     for name, service in model["services"].items():
         if service.get("privileged") or service.get("volumes_from") or service.get("use_api_socket"):
             refuse(f"Unexpected privileges or inherited volumes on {name}")
-        if name == "artex" and service.get("cap_add"):
-            refuse("Unexpected panel capabilities")
+        if name not in {"artex", "artex-runner", "artex-worker", "artex-egress-proxy",
+                        "postgres", "ghidra", "egress-guard"}:
+            refuse("Unexpected Compose service")
+        if (service.get("devices") or service.get("pid") or service.get("ipc") == "host"
+                or service.get("userns_mode") or service.get("uts") == "host"):
+            refuse(f"Unexpected host access on {name}")
+        if name == "egress-guard":
+            if (service.get("network_mode") != "host"
+                    or set(service.get("cap_add", [])) != {"NET_ADMIN", "NET_RAW"}
+                    or service.get("image") != "artex-egress-guard:local"):
+                refuse("Unexpected firewall privileges or image")
+        elif service.get("network_mode") or (name != "artex-runner" and service.get("cap_add")):
+            refuse(f"Unexpected network mode or capabilities on {name}")
+        if any("unconfined" in option for option in service.get("security_opt", [])):
+            refuse(f"Unconfined service {name}")
         for mount in service.get("volumes", []):
             source = mount.get("source")
             target = mount["target"]

@@ -32,6 +32,16 @@ ask_codex(){
   )
 }
 
+# Network fetches can use the operator's credential helper. Tree operations
+# in the disposable clone must never run global merge drivers, filters or hooks.
+isolate_candidate_git(){
+  unset GIT_CONFIG GIT_CONFIG_PARAMETERS GIT_EXTERNAL_DIFF GIT_TEMPLATE_DIR
+  export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+  export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null
+  export GIT_AUTHOR_NAME="$name" GIT_COMMITTER_NAME="$name"
+  export GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_EMAIL="$email"
+}
+
 # Called inside the candidate clone. Only edit existing regular files, with
 # unchanged modes. Do not allow a conflict fix to touch unrelated paths.
 apply_proposal(){
@@ -207,6 +217,7 @@ PROMPT
       event repair "$((attempt+1))"
       (
         cd "$scratch/candidate"
+        isolate_candidate_git
         apply_proposal remediation
         check_candidate
         if [[ $candidate == "$base" ]]; then
@@ -257,7 +268,11 @@ main(){
     { event failure codex-preflight; die "Codex preflight failed. Check sign-in, model access and network."; }
   event preflight codex-ready
   touch "$scratch/seen" "$scratch/issues"
-  git clone --quiet --no-local --single-branch --branch custom "$root" "$scratch/candidate"
+  (
+    name=preview email=preview@localhost
+    isolate_candidate_git
+    git clone --template= --quiet --no-local --single-branch --branch custom "$root" "$scratch/candidate"
+  )
   [[ $(git -C "$scratch/candidate" rev-parse HEAD) == "$base" ]] || die "custom changed during cloning."
   tip=$base
   if [[ $mode != audit ]]; then
@@ -317,6 +332,7 @@ main(){
     parents="$base $tip"
     (
       cd "$scratch/candidate"
+      isolate_candidate_git
       if ! git -c rerere.enabled=false merge --no-ff --no-commit "$tip"; then
         (cd "$scratch" && python3 -I "$guard" secrets)
         event conflict "$tip"

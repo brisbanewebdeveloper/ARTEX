@@ -25,3 +25,15 @@ bench/seed_v2.sh
 wordlists/.cache
 wordlists/upstream
 wordlists/seclists
+# Never send local credentials or interrupted key rotations to a builder.
+**/secret.key
+**/jwt.key
+**/.rotation.pending
+**/.env
+**/.env.*
+!**/.env.example
+**/.ssh
+**/.aws
+**/.netrc
+**/.npmrc
+**/.docker/config.json

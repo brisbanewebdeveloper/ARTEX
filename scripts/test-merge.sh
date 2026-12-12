@@ -210,7 +210,13 @@ mv merge.sh ../main-copy
 mv scripts ../main-scripts
 git switch -q custom
 refs=$(git show-ref)
-./merge.sh --audit-only
+# A global checkout hook must never run against the disposable candidate.
+mkdir ../hooks
+printf '%s\n' '#!/bin/bash' 'touch "$TMPDIR/unexpected-hook"' > ../hooks/post-checkout
+chmod +x ../hooks/post-checkout
+git config --file ../user-config core.hooksPath "$temp/hooks"
+GIT_CONFIG_GLOBAL="$temp/user-config" ./merge.sh --audit-only
+test ! -e "$temp/unexpected-hook"
 ./merge.sh --dry-run
 test "$refs" = "$(git show-ref)"
 test "$(remote main)" = "$original"

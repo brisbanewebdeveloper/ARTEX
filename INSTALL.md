@@ -37,7 +37,10 @@ directory permissions to work around ownership errors. The runner has
 a read-only root filesystem and retains writable task and audit mounts.
 Extra worker roots must also have matching read-only identity mounts.
 Use only dedicated directories without secrets, devices or other sockets.
-The optional egress overlay can still modify the host firewall.
+The optional egress overlay can still modify the host firewall. The
+installer and updater reject additional services, host networking outside
+the egress guard, and unconfined security settings. Custom Compose overlays
+need their own review before use.
 
 When Docker cannot confirm rootless mode, unattended runs stop and interactive
 runs require explicit acceptance of the host risk. Even a read-only socket

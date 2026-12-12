@@ -119,6 +119,17 @@ class HostMountTests(unittest.TestCase):
         self.model["networks"]["runner-net"]["internal"] = False
         self.check(False)
 
+    def test_host_overrides(self):
+        services = self.model["services"]
+        for key, value in [("network_mode", "host"), ("cap_add", ["NET_ADMIN"]),
+                           ("security_opt", ["seccomp:unconfined"]), ("pid", "host")]:
+            with self.subTest(key=key):
+                services["postgres"][key] = value
+                self.check(False)
+                del services["postgres"][key]
+        services["other"] = {"image": "unknown"}
+        self.check(False)
+
     def test_extra_storage(self):
         env = self.model["services"]["artex-runner"]["environment"]
         for name, ok in [("kb", True), ("keys", False)]:
