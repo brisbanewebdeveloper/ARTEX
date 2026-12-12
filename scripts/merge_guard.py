@@ -220,7 +220,13 @@ REVIEWED_MATCHES = {
     ),
     # Unsigned x.payload.x local storage fixture for mocked APIs.
     "web/scripts/dreamer-facts-browser.py": (
-        "f1ee673877b5f3a3da15d5052fc69edf5f0401d75257058df5c9634657184b56",
+        "4e97167b01a65fcd8d34d153edd603f4d94b85af457c7c405709f66b39bd3491",
+        {
+            ("generic-api-key", 16, 57, 16, 98): 1,
+        },
+    ),
+    "web/scripts/dreamer-settings-browser.py": (
+        "b340844f154f7f5fbc32df6faf2240e61295e22ee850ca6c377bee756de14b2d",
         {
             ("generic-api-key", 15, 57, 15, 98): 1,
         },
