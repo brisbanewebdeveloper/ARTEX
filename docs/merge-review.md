@@ -56,6 +56,20 @@ rule and service in each base configuration. Policy findings are unrated
 blockers, separate from Trivy severity ratings. A configuration check cannot
 prove that code never contacts an engine over the network.
 
+### Resource limits
+
+All reviewed Compose service definitions now cap processes at 256 per
+container. The panel, worker, benchmark and Ghidra definitions use at most
+2 CPUs and 4 GiB each. The database uses 1 CPU and 1 GiB. The runner, proxy
+and firewall each use 0.5 CPU and 512 MiB. These ceilings need independent
+load testing. Reaching them can throttle work, prevent new processes or
+cause out-of-memory termination.
+
+The worker and proxy build-only service definitions also require a non-root
+identity, read-only root filesystems, no capabilities and no new privileges.
+Compose settings do not constrain separate containers created via an engine
+API, the build process itself, or services already running.
+
 ### Compatibility and migration review
 
 The existing runner depends on the engine API and writable workspace and audit

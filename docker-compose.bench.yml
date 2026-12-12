@@ -10,6 +10,9 @@
 
 services:
   artex-bench:
+    cpus: 2
+    mem_limit: 4g
+    pids_limit: 256
     build:
       context: .
       dockerfile: Dockerfile.bench

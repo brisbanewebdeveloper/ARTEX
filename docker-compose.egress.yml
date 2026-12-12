@@ -14,6 +14,9 @@ services:
         condition: service_started
 
   egress-guard:
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 256
     build:
       context: ./egress-guard
     image: artex-egress-guard:local

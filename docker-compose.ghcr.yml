@@ -25,6 +25,9 @@ x-logging: &default-logging
 
 services:
   postgres:
+    cpus: 1
+    mem_limit: 1g
+    pids_limit: 256
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-artex}
@@ -47,6 +50,9 @@ services:
     restart: unless-stopped
 
   artex:
+    cpus: 2
+    mem_limit: 4g
+    pids_limit: 256
     image: ghcr.io/baarai/artex:${ARTEX_IMAGE_TAG:-0.7.1@sha256:4ff590c3234af26bfcfe0854456c5a99f19d66b81ba3c8853b3282a41f69c436}
     # Agent processes run as an unprivileged executor (-exec-uid): no setuid program
     # or file capability may raise them back to root.
@@ -125,6 +131,9 @@ services:
     restart: unless-stopped
 
   artex-runner:
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 256
     image: ghcr.io/baarai/artex-runner:${ARTEX_IMAGE_TAG:-0.7.1@sha256:2f5739db0e483ecbe79a38ab430e47a271619a76766f26e943ccbe1f8527a3dc}
     # The runner dials the engine socket (it is the one service that holds it)
     # and chowns each task's workspace and audit directories to the worker
@@ -207,10 +216,24 @@ services:
   # Images the runner instantiates per task. They are pulled with
   # `docker compose -f docker-compose.ghcr.yml --profile build-only pull`.
   artex-worker:
+    cpus: 2
+    mem_limit: 4g
+    pids_limit: 256
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     image: ghcr.io/baarai/artex-worker:${ARTEX_IMAGE_TAG:-0.7.1@sha256:bceb73b46e20b1b9ba3b379b5228beb4f9be76a203e8a56eb2b55f71fb6481c3}
     profiles: ["build-only"]
 
   artex-egress-proxy:
+    cpus: 0.5
+    mem_limit: 512m
+    pids_limit: 256
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     image: ghcr.io/baarai/artex-egress-proxy:${ARTEX_IMAGE_TAG:-0.7.1@sha256:f8b9e12604f5842974c0bd03139abe4513c8f26b2353be64ab94679dc1af881f}
     profiles: ["build-only"]
 

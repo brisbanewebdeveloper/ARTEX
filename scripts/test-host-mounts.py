@@ -1,6 +1,7 @@
 """Offline Compose and filesystem tests. Never build or launch the application."""
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import tempfile
@@ -68,6 +69,25 @@ class HostMountTests(unittest.TestCase):
             with self.subTest(files=files):
                 self.model = self.render(*files)
                 self.check()
+
+    def test_compose_resource_controls(self):
+        policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
+        # The standalone benchmark references an environment file. Never read
+        # a developer's settings during model rendering.
+        (self.base / "bench").mkdir()
+        (self.base / "bench/.env").touch()
+        for name in policy["FILES"]:
+            files = (policy["BASE"], name) if name in policy["OVERLAYS"] else (name,)
+            with self.subTest(files=files):
+                model = self.render(*files)
+                violations = list(policy["violations"](model))
+                self.assertFalse([item for item in violations if item[0] == "CP-008"])
+                for service, config in model["services"].items():
+                    self.assertLessEqual(float(config["cpus"]), 2)
+                    self.assertLessEqual(int(config["mem_limit"]), 4 * 1024**3)
+                    self.assertLessEqual(config["pids_limit"], 256)
+                    if service in ("artex-worker", "artex-egress-proxy"):
+                        self.assertFalse([item for item in violations if item[1] == service])
 
     def test_private_creation(self):
         self.check()
