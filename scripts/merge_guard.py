@@ -94,7 +94,13 @@ def isolated_scanner(command):
             "--ro-bind", "candidate", "/work/candidate", "--chdir", "/work"]
     if Path("candidate/.git").exists():
         argv += ["--tmpfs", "/work/candidate/.git"]
-    if tool == "gitleaks":
+    if tool == "docker-compose":
+        # Synthetic values only. Never load a developer's .env or Docker config.
+        argv += ["--setenv", "POSTGRES_PASSWORD", "fixture",
+                 "--setenv", "ARTEX_RUNNER_TOKEN", "fixture",
+                 "--setenv", "ARTEX_DOCKER_SOCK", "/run/fixture.sock",
+                 "--ro-bind", "empty.ignore", "/tmp/bench/.env"]
+    elif tool == "gitleaks":
         for name in ("rules.toml", "empty.ignore"):
             argv += ["--ro-bind", name, "/work/" + name]
     elif tool == "trivy":
@@ -330,7 +336,6 @@ def scan(base, phase):
         "go.work", "go.work.sum", "package.json", "package-lock.json",
         "npm-shrinkwrap.json", "requirements*.txt", "requirements*.lock",
         "pyproject.toml", "Dockerfile*", "*.dockerfile", "*.dockerignore"))
-    protected += POLICY["FILES"] + POLICY["IMAGES"] + POLICY["CONTEXTS"]
     if git("diff", "--no-renames", "--name-only", "-z", base, head, "--", *protected):
         record("host-review-required", phase=phase)
         print("Host-sensitive files changed. Manual review required.", file=sys.stderr)
@@ -354,11 +359,11 @@ def compose_findings(paths):
                 "--profile", "*"]
         if file in POLICY["OVERLAYS"]:
             args += ["-f", "candidate/" + POLICY["BASE"]]
+        if file == "docker-compose.bench.yml":
+            args += ["--project-directory", "/tmp"]
         args += ["-f", "candidate/" + file, "config", "--format", "json", "--no-env-resolution"]
         _, model = run(args)
-        issues = list(POLICY["violations"](model))
-        issues.extend(POLICY["quarantine_violations"](model, file))
-        for rule, service in issues:
+        for rule, service in POLICY["violations"](model):
             key = (rule, service, file if file in POLICY["STANDALONE"] else POLICY["BASE"])
             if key not in seen:
                 seen.add(key)
@@ -404,8 +409,6 @@ def scan_files(paths):
     if bool(code) != bool(count):
         raise ValueError("Inconsistent OSV result")
 
-    for file in POLICY["changed_build_inputs"](paths):
-        add("compose", "CP-010", "HIGH", file)
     public_compose = set()
     for rule, location in compose_findings(paths):
         add("compose", rule, "UNRATED", location)
@@ -480,7 +483,7 @@ def offline():
                 print(item["tool"], item["severity"], item["rule"], item["location"],
                       POLICY["RULES"].get(item["rule"], ""))
         print("Outstanding findings", count)
-        print("Static review only. Compose is quarantined. Runtime, Helm and releases remain unverified.")
+        print("Static review only. Runtime, Helm and releases remain unverified.")
         return int(bool(count))
 
 

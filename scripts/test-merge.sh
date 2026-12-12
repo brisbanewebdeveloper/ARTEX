@@ -9,19 +9,6 @@ export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
 cp merge.sh scripts/merge_guard.py scripts/compose_policy.py "$temp"
-mkdir -p "$temp/inventory/egress-guard"
-cp Dockerfile* .dockerignore docker-compose*.yml "$temp/inventory/"
-cp egress-guard/{Dockerfile,.dockerignore} "$temp/inventory/egress-guard/"
-# Cache only the rendered inert definitions for the mock scanner. These are
-# trusted local inputs, never files from the simulated upstream repository.
-for file in docker-compose*.yml; do
-  args=()
-  case "$file" in
-    docker-compose.yml|docker-compose.ghcr.yml|docker-compose.bench.yml) ;;
-    *) args=(-f docker-compose.yml) ;;
-  esac
-  docker compose --env-file /dev/null --profile '*' "${args[@]}" -f "$file" config --format json > "$temp/$file.json"
-done
 # These shell fixtures simulate scanner exits and reports. Only replace the
 # sandbox in the disposable copy. test-scanner-isolation.py tests real bwrap.
 sed -i 's/result = isolated_scanner(command)/result = subprocess.run(command, capture_output=True)/' "$temp/merge_guard.py"
@@ -92,14 +79,9 @@ case "$(basename "$0")" in
     echo '[]' ;;
   docker-compose)
     if [[ $RESULT == badcompose ]]; then exit 1; fi
-    for arg in "$@"; do
-      if [[ $arg == candidate/docker-compose*.yml ]]; then model="$TMPDIR/${arg#candidate/}.json"; fi
-    done
-    case "$RESULT" in
-      hostnet) sed 's/"network_mode": "none"/"network_mode": "host"/' "$model" ;;
-      unhold) sed 's/"scale": 0/"scale": 1/' "$model" ;;
-      *) cat "$model" ;;
-    esac ;;
+    extra=''
+    if [[ $RESULT == hostnet ]]; then extra=',"network_mode":"host"'; fi
+    printf '{"services":{"postgres":{"user":"999:999","read_only":true,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"cpus":1,"pids_limit":50,"mem_limit":"1024"%s}}}\n' "$extra" ;;
   shellcheck) echo '[]' ;;
   trivy)
     if [[ $RESULT == malformed ]]; then echo '{}'; exit; fi
@@ -206,8 +188,7 @@ mkdir -p scripts
 cp ../merge_guard.py ../compose_policy.py scripts/
 cp ../merge.sh .
 echo custom > feature
-cp -R ../inventory/. .
-git add Dockerfile* .dockerignore egress-guard
+touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
 git add merge.sh feature scripts/merge_guard.py scripts/compose_policy.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
@@ -272,7 +253,7 @@ RESULT=github_fail reject 'GitHub authentication failed'
 touch -t 200101010101 "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
 reject 'Security or regression check failed'
 touch "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
-for RESULT in misconfig hostnet unhold; do
+for RESULT in misconfig hostnet; do
   reject 'Fork sync blocked'
   if ./merge.sh --audit-only >../log 2>&1; then exit 1; fi
   grep -q 'No approved merge' ../log

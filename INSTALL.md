@@ -1,8 +1,10 @@
-> **Execution quarantined on `custom`.** Installation and updates are disabled.
-> Compose files are inert inventories. Container recipes produce empty images
-> without ARTEX. Instructions below describe the former deployment and do not
-> apply to this branch. Do not run unreviewed source, scripts or external images.
-> See the [deployment hold](docs/merge-review.md#deployment-hold).
+> **Deployment restored on `custom` for educational purposes.** The container
+> recipes, Compose files and install/update scripts are restored from upstream
+> main so the autonomous offensive capabilities can run in an evaluation
+> environment. This is not an approved production deployment: the release
+> criteria in the [deployment hold](docs/merge-review.md#deployment-hold)
+> (independent review of every deployment input, VM isolation and runtime
+> validation) remain the gate for production use.
 
 # Install ARTEX
 

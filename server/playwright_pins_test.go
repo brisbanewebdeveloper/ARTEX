@@ -10,20 +10,44 @@ import (
 	"testing"
 )
 
-// Keep checking version floors for the documentation while container
-// builds are quarantined and no browser packages are shipped.
+// The shared browser and the browser MCP run the Chromium builds that the
+// image's Playwright packages install, with --no-sandbox. Each package must
+// stay on a release that bundles Chromium 157.0.8103.50 or later. The
+// minimums are the first releases that do, read from each release's
+// playwright-core browsers.json:
+//   - playwright 1.65.0: Chromium 158.0.8127.18 (1.64.1 ships 156.0.8078.4)
+//   - @playwright/mcp 0.0.85: 158.0.8127.18 (0.0.84 ships 157.0.8103.15)
+//   - @playwright/cli 0.1.24: 158.0.8127.18 (0.1.23 ships 157.0.8103.15)
 var playwrightMinimumPins = map[string]string{
 	"PLAYWRIGHT_VERSION":     "1.65.0",
 	"PLAYWRIGHT_MCP_VERSION": "0.0.85",
 	"PLAYWRIGHT_CLI_VERSION": "0.1.24",
 }
 
-var documentedPins = map[string]string{
-	"PLAYWRIGHT_VERSION":     "1.65.1",
-	"PLAYWRIGHT_MCP_VERSION": "0.0.86",
-	"PLAYWRIGHT_CLI_VERSION": "0.1.25",
+func dockerfilePlaywrightPins(t *testing.T) map[string]string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "Dockerfile"))
+	if err != nil {
+		t.Fatalf("read Dockerfile: %v", err)
+	}
+	pins := map[string]string{}
+	re := regexp.MustCompile(`(?m)^ARG (PLAYWRIGHT(?:_MCP|_CLI)?_VERSION)=(\S+)\s*$`)
+	for _, m := range re.FindAllStringSubmatch(string(raw), -1) {
+		if prev, ok := pins[m[1]]; ok && prev != m[2] {
+			t.Fatalf("Dockerfile declares %s twice: %s and %s", m[1], prev, m[2])
+		}
+		pins[m[1]] = m[2]
+	}
+	for name := range playwrightMinimumPins {
+		if pins[name] == "" {
+			t.Fatalf("Dockerfile has no ARG %s", name)
+		}
+	}
+	return pins
 }
 
+// parseReleaseVersion accepts only a plain MAJOR.MINOR.PATCH release: a
+// prerelease or a tag such as "latest" does not name reviewed bytes.
 func parseReleaseVersion(v string) ([3]int, bool) {
 	var out [3]int
 	parts := strings.Split(v, ".")
@@ -49,25 +73,25 @@ func versionAtLeast(got, floor [3]int) bool {
 	return true
 }
 
-func TestDocumentedPlaywrightPinsBundleFixedChromium(t *testing.T) {
-	pins := documentedPins
+func TestDockerfilePlaywrightPinsBundleFixedChromium(t *testing.T) {
+	pins := dockerfilePlaywrightPins(t)
 	for name, floor := range playwrightMinimumPins {
 		got, ok := parseReleaseVersion(pins[name])
 		if !ok {
-			t.Errorf("documented pin %s=%s is not an exact release version", name, pins[name])
+			t.Errorf("Dockerfile ARG %s=%s is not an exact release version", name, pins[name])
 			continue
 		}
 		want, _ := parseReleaseVersion(floor)
 		if !versionAtLeast(got, want) {
-			t.Errorf("documented pin %s=%s bundles Chromium older than 157.0.8103.50; need %s or later", name, pins[name], floor)
+			t.Errorf("Dockerfile ARG %s=%s bundles Chromium older than 157.0.8103.50; need %s or later", name, pins[name], floor)
 		}
 	}
 }
 
 // Skills that tell an agent to install a Playwright package must name the
 // version the image ships, never a floating tag.
-func TestSkillPlaywrightInstallsMatchDocumentedPins(t *testing.T) {
-	pins := documentedPins
+func TestSkillPlaywrightInstallsMatchDockerfilePins(t *testing.T) {
+	pins := dockerfilePlaywrightPins(t)
 	want := map[string]string{
 		"@playwright/cli":  pins["PLAYWRIGHT_CLI_VERSION"],
 		"@playwright/mcp":  pins["PLAYWRIGHT_MCP_VERSION"],
@@ -100,7 +124,7 @@ func TestSkillPlaywrightInstallsMatchDocumentedPins(t *testing.T) {
 			}
 			seen++
 			if ver != want[pkg] {
-				t.Errorf("%s: %s@%s, want %s@%s (the reviewed pin)", path, pkg, ver, pkg, want[pkg])
+				t.Errorf("%s: %s@%s, want %s@%s (the Dockerfile pin)", path, pkg, ver, pkg, want[pkg])
 			}
 		}
 		return nil

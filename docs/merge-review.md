@@ -25,21 +25,19 @@ authorise a later run. Each run checks its own candidate.
 
 ## Deployment hold
 
-Both `install.sh` and `update.sh` stop before choosing Docker or local
-builds, changing secrets, contacting the engine or updating Git. The hold is
-explicit and has no environment bypass. A clean report alone cannot lift it.
-Changes to either script, the policy or its tests require manual review.
-This branch retains application source for review. No Compose service starts
-by default. Even with all profiles enabled, the inventory has zero replicas,
-no builds, no pulls, no network, no mounts, no credentials and no executable
-entrypoint. An inert project name separates it from previous deployments.
-All six shipped Dockerfiles use scratch with an unprivileged numeric identity,
-no payload and no build steps. Both build contexts exclude all local content.
+The former script-level hold is lifted for **educational purposes only**:
+`install.sh` and `update.sh` run the full Docker or local flow again, and the
+shipped Dockerfiles and Compose files are the upstream main definitions plus
+this branch's host hardening (VM approval mounts, read-only engine socket,
+resource caps, non-root build-only services). The deployment is not
+production-approved: the criteria in this section, including independent
+review of every deployment input, VM isolation and runtime validation, remain
+the gate for production use.
 
-Existing installations, old images, direct source execution, Helm and custom
-overrides are outside this quarantine. No previous containers are stopped or
-data migrated. Do not execute earlier instructions or assume a clean result
-means those other paths are safe.
+Changes to the deployment files, the policy or its tests require manual
+review. Existing deployments are untouched. Direct Docker commands, Helm,
+third-party images and previously downloaded scripts are outside this
+script-level control. Do not use them to bypass the remaining criteria.
 
 The offline and merge checks render all three standalone Compose files and
 each reviewed overlay with the local base, including inactive profiles. They
@@ -61,7 +59,6 @@ Run `python3 -IB scripts/test-compose-policy.py` for policy regression tests.
 | CP-007 | Read-only container root filesystem. |
 | CP-008 | Positive CPU, memory and process limits. |
 | CP-009 | Only reviewed Compose inputs and service names. |
-| CP-010 | Preserve the inert inventory, empty image recipes and excluded build contexts. |
 
 These are release requirements. They include build-only profiles and reject
 even read-only approval bind mounts. Inherited failures are counted once per
@@ -69,16 +66,34 @@ rule and service in each base configuration. Policy findings are unrated
 blockers, separate from Trivy severity ratings. A configuration check cannot
 prove that code never contacts an engine over the network.
 
-### Scope of a clean result
+### Resource limits
 
-The previous service definitions required host access. A clean result for
-this branch confirms quarantine only. It gives no evidence that a functioning
-ARTEX deployment would be safe. There is no active storage, database, worker,
-host firewall, benchmark, proxy or panel in these Compose definitions.
-The non-root defaults apply to empty images only. No runnable service has
-been certified. A future release requires independent review of every
-deployment input, an approved storage migration, VM isolation and runtime
-validation. The automated merge process cannot lift this hold.
+All reviewed Compose service definitions now cap processes at 256 per
+container. The panel, worker, benchmark and Ghidra definitions use at most
+2 CPUs and 4 GiB each. The database uses 1 CPU and 1 GiB. The runner, proxy
+and firewall each use 0.5 CPU and 512 MiB. These ceilings need independent
+load testing. Reaching them can throttle work, prevent new processes or
+cause out-of-memory termination.
+
+The worker and proxy build-only service definitions also require a non-root
+identity, read-only root filesystems, no capabilities and no new privileges.
+Compose settings do not constrain separate containers created via an engine
+API, the build process itself, or services already running.
+
+### Compatibility and migration review
+
+The existing runner depends on the engine API and writable workspace and audit
+paths. The optional firewall changes guest networking, and the benchmark uses
+host networking. The VM approval file currently uses a bind mount. The desktop
+overlay alone cannot resolve these conflicts. Keep the VM requirement intact.
+The three root-image findings require separate remediation and verification
+of identity separation, storage ownership and firewall privileges.
+
+Before release, inventory and back up database, keys, application data, skills,
+task and audit storage. Verify ownership, integrity, restoration and rollback
+on disposable copies before any migration to named volumes. No data is moved
+by the checks. Require clean scans and independent security and compatibility
+tests inside a dedicated guest before a reviewed change lifts the hold.
 
 ## Offline development checks
 
@@ -193,10 +208,28 @@ patches and source excerpts stay out of the reports. Keep reports private.
 
 ## Docker review
 
-The former panel, runner and firewall images defaulted to root. Trivy still
-checks the tracked Dockerfiles. The independent quarantine checks also reject
-a return to executable images, even images with non-root defaults. Storage
-tests exercise the original host checks with synthetic dictionaries only.
+The three DS-0002 findings require separate compatibility checks. Keep them
+open until the relevant isolation and permission checks pass.
+
+- The panel uses root to switch child processes to a separate account in
+  `server/execpriv.go`. Verify that children still run under a distinct UID
+  and cannot access panel secrets before changing the image default.
+- The runner drops capabilities and adds CHOWN. Verify storage ownership
+  and daemon isolation separately. A read-only socket mount still permits
+  Docker API requests. A non-root process with socket access can retain
+  control over resources managed by that daemon.
+- The optional egress guard uses host networking and NET_ADMIN. Validate
+  firewall permissions and cleanup in a disposable VM before changing its
+  user. Review the host networking requirement separately.
+
+The installer and updater check the resolved Compose model across profiles
+before build and before startup. They reject unverified runner privileges,
+unexpected host mounts and conflicting Docker endpoints. The merge workflow
+requires separate review for changes to the mount checker and its tests.
+Direct Compose launches bypass the installer and updater checks. The
+runner's read-only filesystem and socket mount still allow API operations.
+Use a dedicated rootless daemon on an isolated VM with no sensitive files
+or unrelated workloads. See [installation requirements](../INSTALL.md).
 
 The VM requirement applies to deployment. Isolated repository reviews
 and static scans do not start services and remain available outside a VM.

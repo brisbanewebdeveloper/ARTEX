@@ -155,8 +155,13 @@ def check(model, socket, base):
             if mount.get("bind", {}).get("propagation", "rprivate") not in ("private", "rprivate"):
                 refuse("Shared mount propagation is not allowed")
             if target == "/run/artex-isolated-vm":
+                # Newer Compose renderers emit the explicit create_host_path
+                # option; only that option is allowed, and it must be falsy.
+                bind = mount.get("bind", {})
                 if (approved or kind != "bind" or source != "/etc/artex/isolated-vm"
-                        or not mount.get("read_only") or mount.get("bind", {})):
+                        or not mount.get("read_only")
+                        or set(bind) - {"create_host_path"}
+                        or bind.get("create_host_path")):
                     refuse("Invalid VM approval mount")
                 approved = True
                 continue

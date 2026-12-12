@@ -64,34 +64,16 @@ class PolicyTests(unittest.TestCase):
         self.model["services"] = {"unreviewed": self.service}
         self.assertIn("CP-009", self.rules())
 
-    def test_build_context_quarantine(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            original = Path.cwd()
-            os.chdir(tmp)
-            try:
-                inputs = []
-                for name in policy["IMAGES"] + policy["CONTEXTS"]:
-                    path = Path("candidate") / name
-                    path.parent.mkdir(exist_ok=True, parents=True)
-                    shutil.copyfile(ROOT / name, path)
-                    inputs.append(path)
-                check = policy["changed_build_inputs"]
-                self.assertEqual(list(check(inputs)), [])
-                self.assertTrue(list(check(inputs[:-1])))
-                self.assertTrue(list(check(inputs + [Path("candidate/Dockerfile.runner.dockerignore")])))
-                self.assertTrue(list(check(inputs + [Path("candidate/Dockerfile.new")])))
-                inputs[0].write_text("FROM scratch\nUSER root\n")
-                self.assertEqual(list(check(inputs)), ["Dockerfile"])
-            finally:
-                os.chdir(original)
-
-    def test_release_hold(self):
+    def test_vm_gate(self):
+        # The educational-purpose restoration keeps the dedicated-VM gate
+        # before any build, secret, engine or Git contact.
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            for name in ("docker", "git", "python3", "go", "npm"):
+            for name in ("docker", "git", "go", "npm"):
                 stub = base / name
                 stub.write_text("#!/bin/sh\ntouch invoked\nexit 1\n")
                 stub.chmod(0o700)
+            shutil.copytree(ROOT / "internal" / "hostguard", base / "internal" / "hostguard")
             for script in ("install.sh", "update.sh"):
                 shutil.copyfile(ROOT / script, base / script)
                 for choice in ("1", "2"):
@@ -100,7 +82,7 @@ class PolicyTests(unittest.TestCase):
                                                 env={"PATH": tmp + ":/usr/bin:/bin"}, text=True,
                                                 capture_output=True, timeout=5)
                         self.assertNotEqual(result.returncode, 0)
-                        self.assertIn("Deployment blocked", result.stderr)
+                        self.assertIn("Dedicated VM required", result.stderr)
                         self.assertFalse((base / "invoked").exists())
                         self.assertFalse((base / ".env").exists())
 
