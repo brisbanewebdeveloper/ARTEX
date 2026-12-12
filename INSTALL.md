@@ -85,7 +85,12 @@ Extra worker roots must also have matching read-only identity mounts.
 Use only dedicated directories without secrets, devices or other sockets.
 The optional egress overlay can still modify the host firewall. The
 installer and updater reject additional services, host networking outside
-the egress guard, and unconfined security settings. Custom Compose overlays
+the egress guard, and unconfined security settings. They also restrict
+runner environment overrides to `ARTEX_*` and the approved `DOCKER_SOCK`.
+The firewall guard accepts only its documented settings and requires the
+reviewed IPv4 bridge and gateway from the egress overlay. If IPv6 is enabled,
+the guard requires a matching explicit IPv6 subnet of /64 or narrower.
+Custom Compose overlays
 need their own review before use.
 
 When Docker cannot confirm rootless mode, unattended runs stop and interactive

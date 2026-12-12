@@ -2,6 +2,7 @@
 
 Read JSON from a pipe. Never print the model, which contains credentials.
 """
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -44,9 +45,44 @@ def check_directory(base, relative):
             refuse(f"Untrusted owner or group/other write access at {path}")
 
 
+def check_firewall(model, env):
+    # The guard shares the guest network namespace. Only the reviewed bridge
+    # may be affected, even when both service and network are overridden.
+    bridge = {"subnet": "172.31.250.0/24", "gateway": "172.31.250.1"}
+    network = model["networks"]["default"]
+    pools = network["ipam"]["config"]
+    if (network.get("external") or network.get("driver", "bridge") != "bridge"
+            or bridge not in pools
+            or env.get("ARTEX_SUBNET") != bridge["subnet"]
+            or env.get("ARTEX_GATEWAY") != bridge["gateway"]):
+        refuse("Unexpected firewall network")
+    allowed = {"ARTEX_SUBNET", "ARTEX_GATEWAY", "ARTEX_SUBNET6", "EGRESS_MODE",
+               "EGRESS_FILTER_GATEWAY", "UPSTREAM_DNS", "IPSET_TIMEOUT"}
+    timeout = env.get("IPSET_TIMEOUT", "21600")
+    if (set(env) - allowed or env.get("EGRESS_MODE", "") not in ("", "monitor", "enforce", "off")
+            or env.get("EGRESS_FILTER_GATEWAY", "0") not in ("0", "1")
+            or not timeout.isascii() or not timeout.isdecimal()):
+        refuse("Unexpected firewall environment")
+    if network.get("enable_ipv6"):
+        other = [pool for pool in pools if pool != bridge]
+        subnet = ipaddress.IPv6Network(env["ARTEX_SUBNET6"])
+        if (len(other) != 1 or subnet.prefixlen < 64
+                or ipaddress.IPv6Network(other[0]["subnet"]) != subnet):
+            refuse("Expected a matching IPv6 bridge subnet of /64 or narrower")
+    elif env.get("ARTEX_SUBNET6") or len(pools) != 1:
+        refuse("Unexpected firewall subnet")
+    dns = env.get("UPSTREAM_DNS", "")
+    if not isinstance(dns, str) or any(not c.isprintable() for c in dns):
+        refuse("Invalid firewall DNS setting")
+
+
 def check(model, socket, base):
     runner = model["services"]["artex-runner"]
     env = runner.get("environment", {})
+    # Do not accept alternate engine endpoints, loader variables or shell
+    # startup settings in the service that holds the engine socket.
+    if any(key != "DOCKER_SOCK" and not key.startswith("ARTEX_") for key in env):
+        refuse("Unexpected runner environment")
     if (runner.get("healthcheck", {}).get("test") != RUNNER_HEALTH
             or runner.get("links")
             or set(runner.get("security_opt", [])) != {"no-new-privileges:true"}
@@ -98,6 +134,7 @@ def check(model, socket, base):
                     or service.get("user") or service.get("group_add") or service.get("runtime")):
                 refuse(f"Unexpected command or identity on {name}")
         if name == "egress-guard":
+            check_firewall(model, service["environment"])
             check_directory(base, "egress-guard")
             if (service.get("build") != {"context": str(base / "egress-guard"), "dockerfile": "Dockerfile"}
                     or service.get("healthcheck") or service.get("security_opt")):

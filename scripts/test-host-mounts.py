@@ -161,6 +161,33 @@ class HostMountTests(unittest.TestCase):
             self.model["services"][name] = service
         self.check()
 
+    def test_privileged_environment(self):
+        self.model = self.render("docker-compose.yml", "docker-compose.egress.yml")
+        services = self.model["services"]
+        firewall = services["egress-guard"]["environment"]
+        runner = services["artex-runner"]["environment"]
+        firewall.update(ARTEX_SUBNET6="fd12:3456::/64", EGRESS_FILTER_GATEWAY="1",
+                        IPSET_TIMEOUT="600", UPSTREAM_DNS="192.0.2.1,192.0.2.2")
+        self.check(False)
+        network = self.model["networks"]["default"]
+        network["enable_ipv6"] = True
+        network["ipam"]["config"].append({"subnet": "fd12:3456::/64"})
+        self.check()
+        for env, key, value in [(runner, "DOCKER_HOST", "other"), (runner, "LD_PRELOAD", "other"),
+                                (firewall, "BASH_ENV", "other"), (firewall, "IPTABLES_BIN", "other"),
+                                (firewall, "ARTEX_SUBNET", "0.0.0.0/0"), (firewall, "ARTEX_SUBNET6", "::/0"),
+                                (firewall, "ARTEX_SUBNET6", "fd12:3457::/64"),
+                                (firewall, "ARTEX_GATEWAY", "192.0.2.1"), (firewall, "UPSTREAM_DNS", "a\nb"),
+                                (firewall, "IPSET_TIMEOUT", "bad"), (firewall, "EGRESS_MODE", "bad")]:
+            with self.subTest(key=key):
+                original = env.copy()
+                env[key] = value
+                self.check(False)
+                env.clear()
+                env.update(original)
+        self.model["networks"]["default"]["ipam"]["config"][0]["subnet"] = "192.0.2.0/24"
+        self.check(False)
+
     def test_host_overrides(self):
         services = self.model["services"]
         for key, value in [("network_mode", "host"), ("cap_add", ["NET_ADMIN"]),
