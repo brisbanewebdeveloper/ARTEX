@@ -1,0 +1,36 @@
+# Host security review of custom
+
+**Deployment remains blocked.** The shipped Compose definitions and empty
+images cannot run ARTEX. A passing quarantine check establishes only that the
+reviewed files retain their restrictions. This source review did not exercise
+a running service, render Helm, inspect a live cluster or verify published binaries.
+
+## Findings and release criteria
+
+| Area | Evidence in this checkout | Evidence required before approval |
+| --- | --- | --- |
+| Host access | [Compose policy](../scripts/compose_policy.py) checks the shipped inventory. Existing deployments, local overrides and old images are outside this check. | Inspect the exact effective configuration and image digests. Deny runtime control sockets and equivalent APIs, privileged mode, host namespaces, host paths, devices and added capabilities. Verify non-root execution, read-only roots, bounded resources and writes confined to project-owned named volumes with no host-backed driver options. |
+| Kubernetes | The [panel](../deploy/helm/artex/templates/panel.yaml) and [runner](../deploy/helm/artex/templates/runner.yaml) specify UID 0. The runner Role includes pod creation, exec and network policy changes. The task account disables token automount. | Keep Helm outside deployment approval. Independently verify effective identities, admission controls, denial of privileged workloads and inability to relax network restrictions. A namespace Role alone cannot establish containment. |
+| Native execution | The [example service](examples/artex.service) has a VM check and a dedicated user. [Build](../build.sh) disables npm install scripts but invokes a repository-defined build script. [Development](../dev.sh) also runs project code. | Treat build and maintenance scripts as host code. Verify isolation on a disposable builder without personal credentials, production data, shared writable caches or host control interfaces. |
+| Credentials and network | The [runner template](../deploy/helm/artex/templates/runner.yaml) reads a Kubernetes secret. The [update check](../server/update_check.go) queries GitHub release metadata when explicitly enabled, with a 24-hour cache. [Merge review](../merge.sh) uses Codex and can disclose repository content to the configured provider. | Use synthetic credentials. Verify denied access to host secrets, metadata endpoints and private networks, inspect logs and exports for disclosure, and require approval for outbound destinations and data. The update check covers one outbound path only. |
+| Releases | The [release workflow](../.github/workflows/release.yml) runs npm installation and includes jobs with package write access and registry credentials. | Separate untrusted builds from publication. Verify provenance and digests against the reviewed commit, limit publishing credentials to approved jobs, and repeat checks after every update. |
+
+Require independent runtime evidence from an isolated test environment before
+lifting the hold. Use harmless fixtures to verify denied operations and verify
+the intended benign functionality separately. Record the exact revision,
+configuration, test results and residual risks. A clean scanner report cannot
+establish absence of malicious behavior.
+
+## Update boundary
+
+The [merge guard](../scripts/merge_guard.py) stops automatic approval of changes
+to deployment definitions, CI, scripts, host guards, selected native entry points,
+credential handlers, update checks and common build manifests. This includes
+additions, deletions and moves. Review the entire diff in a trusted environment
+when this happens. Routine dependency updates may also require manual review.
+
+This is a path-based check against the trusted custom commit. It cannot identify
+every executable file, detect equivalent logic in unrelated source files, protect
+direct pushes or evaluate a previously accepted baseline. It applies to the
+custom candidate. The [normal fork sync](merge-review.md) happens earlier and
+can change the fork's main even when candidate approval fails.

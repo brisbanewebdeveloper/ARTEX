@@ -289,7 +289,7 @@ def secrets():
 def scan(base, phase):
     head = git("rev-parse", "HEAD").decode().strip()
     tree = git("rev-parse", "HEAD^{tree}").decode().strip()
-    delta = git("diff", "--name-only", "-z", base, head).split(b"\0")[:-1]
+    delta = git("diff", "--no-renames", "--name-only", "-z", base, head).split(b"\0")[:-1]
     record("snapshot", commit=head, tree=tree, phase=phase,
            changed=[fingerprint(os.fsdecode(p)) for p in delta])
     git("fsck", "--connectivity-only", "--no-dangling")
@@ -310,15 +310,24 @@ def scan(base, phase):
             ast.parse(p.read_bytes())
         if p.is_file() and (p.name in ("package.json", "package-lock.json") or p.suffix == ".json"):
             json.loads(p.read_bytes())
-    # Protect the trusted entry points and existing host safety test coverage.
-    protected = ("install.sh", "update.sh", "scripts/compose_policy.py",
-                 "scripts/test-compose-policy.py", "internal/hostguard", "scripts/test-vm.py", "merge.sh", "scripts/merge_guard.py", "scripts/test-merge.sh",
-                 "scripts/check-host-mounts.py", "scripts/test-host-mounts.py",
-                 "scripts/test-host-safety.sh", "scripts/test-merge-secrets.py",
-                 "scripts/test-scanner-isolation.py")
+    # Compare both ends of moves. A rename out of a trusted directory
+    # removes a control even when its new name is outside these pathspecs.
+    protected = (".github", "deploy", "hardening", "docs/examples", "scripts",
+                 "internal/hostguard", "cmd/artex/main.go", "cmd/artex-runner/main.go",
+                 "server/update_check.go", "db/secrets.go", "db/task_credentials.go",
+                 "server/secrets_api.go", "server/task_credentials.go",
+                 "server/llm_credential_route.go", "server/tools_secrets_api.go")
+    protected += tuple(":(glob,icase)**/" + name for name in (
+        "*.sh", "*.ps1", "*.bat", "*.cmd", "*.service", "*.timer", "Makefile",
+        ".env*", ".npmrc", ".gitmodules", ".gitattributes", "go.mod", "go.sum",
+        "go.work", "go.work.sum", "package.json", "package-lock.json",
+        "npm-shrinkwrap.json", "requirements*.txt", "requirements*.lock",
+        "pyproject.toml", "Dockerfile*", "*.dockerfile", "*.dockerignore"))
     protected += POLICY["FILES"] + POLICY["IMAGES"] + POLICY["CONTEXTS"]
-    if git("diff", "--name-only", base, head, "--", *protected):
-        raise ValueError("Manual review required for guard changes")
+    if git("diff", "--no-renames", "--name-only", "-z", base, head, "--", *protected):
+        record("host-review-required", phase=phase)
+        print("Host-sensitive files changed. Manual review required.", file=sys.stderr)
+        raise ValueError("Manual review required for host changes")
     record("static-regression", result="passed")
     print(scan_files(paths))
 
@@ -464,7 +473,7 @@ def offline():
                 print(item["tool"], item["severity"], item["rule"], item["location"],
                       POLICY["RULES"].get(item["rule"], ""))
         print("Outstanding findings", count)
-        print("Static review only. Deployment remains quarantined.")
+        print("Static review only. Compose is quarantined. Runtime, Helm and releases remain unverified.")
         return int(bool(count))
 
 

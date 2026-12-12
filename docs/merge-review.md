@@ -5,6 +5,10 @@ disposable clone. It never runs ARTEX, installs dependencies or runs proposed
 project tests. Do not treat a passed static review as proof of safety or
 functional compatibility.
 
+Changes to host-sensitive files require manual review, including deployment,
+workflow, script and dependency manifest changes. See the
+[host security review](host-security-review.md) for scope and release criteria.
+
 | Command | Effect |
 | --- | --- |
 | `./merge.sh --audit-only` | Check the current commit without fetching or applying fixes. |

@@ -255,15 +255,18 @@ if RESULT=timeout MERGE_TIMEOUT_SECONDS=1 ./merge.sh --audit-only; then exit 1; 
 if RESULT=repeat ./merge.sh --dry-run --max-iterations 1 >../log 2>&1; then exit 1; fi
 grep -q 'Repair limit reached' ../log
 test "$refs" = "$(git show-ref)"
-# A proposed change to the verification policy itself needs manual review.
-mkdir -p ../upstream/scripts
-echo '# guard change' > ../upstream/scripts/test-host-safety.sh
-git -C ../upstream add scripts/test-host-safety.sh
-git -C ../upstream commit -qm 'touch guard'
-if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
-grep -q 'Security or regression check failed' ../log
-test "$refs" = "$(git show-ref)"
-git -C ../upstream revert --no-edit HEAD >/dev/null
+# Each independent host-sensitive change must stop the disposable merge.
+for sensitive in scripts/test-host-safety.sh deploy/helm/example.yaml .github/workflows/example.yml web/package.json nested/host.sh server/update_check.go; do
+  mkdir -p "../upstream/$(dirname "$sensitive")"
+  echo '{}' > "../upstream/$sensitive"
+  git -C ../upstream add "$sensitive"
+  git -C ../upstream commit -qm 'touch host-sensitive input'
+  if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
+  grep -q 'Host-sensitive files changed' ../log
+  test "$refs" = "$(git show-ref)"
+  test "$(remote main)" = "$original"
+  git -C ../upstream revert --no-edit HEAD >/dev/null
+done
 RESULT=auth_fail reject 'Codex preflight failed'
 RESULT=github_fail reject 'GitHub authentication failed'
 touch -t 200101010101 "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
