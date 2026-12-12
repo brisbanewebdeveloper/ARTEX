@@ -23,7 +23,14 @@ case "$RESULT" in
   error) exit 3 ;;
 esac
 MOCK
-chmod +x codex
+cat > gh <<'MOCK'
+#!/bin/bash
+set -eu
+[[ $* == 'api --hostname github.com --method POST repos/brisbanewebdeveloper/ARTEX/merge-upstream -f branch=main' ]]
+[[ ${SYNC_FAIL:-no} == no ]] || exit 1
+git -C ../upstream push -q ../fork main:main
+MOCK
+chmod +x codex gh
 git init -q -b main upstream
 echo base > upstream/file
 git -C upstream add file
@@ -33,7 +40,9 @@ git clone -q fork local
 cd local
 git config user.name Fixture
 git config user.email test@example.invalid
-git remote add upstream "$temp/upstream"
+url=https://github.com/brisbanewebdeveloper/ARTEX.git
+git config "url.$temp/fork.insteadOf" "$url"
+git remote set-url origin "$url"
 git switch -qc custom
 cp ../merge.sh .
 echo custom > feature
@@ -64,7 +73,12 @@ if ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Switch to custom' ../log
 mv merge.sh ../main-copy
 git switch -q custom
+SYNC_FAIL=yes reject 'GitHub fork sync failed'
+test "$(remote main)" = "$original"
+test "$(git rev-parse main)" = "$original"
 for RESULT in block wrong; do reject 'Review blocked'; done
+test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
+test "$(git rev-parse main)" = "$(remote main)"
 RESULT=missing reject 'Missing Codex verdict'
 RESULT=error reject 'Codex review failed'
 RESULT=pass
@@ -91,9 +105,16 @@ if command -v script >/dev/null && [[ $(uname) == Linux ]]; then
   git config --global mergetool.fixture.trustExitCode true
   script -qec './merge.sh' /dev/null </dev/null
   test "$(cat file)" = resolved
-  test "$(remote custom)" = "$base" # default run is local only
+  test "$(remote custom)" = "$base" # custom is local by default
 fi
-test "$(remote main)" = "$original"
-test "$(git rev-parse main)" = "$original"
+test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
+test "$(git rev-parse main)" = "$(remote main)"
 test -z "$(git status --porcelain)"
+base=$(git rev-parse HEAD)
+local_commit=$(git commit-tree -m private 'main^{tree}' -p main)
+git update-ref refs/heads/main "$local_commit"
+if ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'local main could not fast-forward' ../log
+test "$(git rev-parse HEAD)" = "$base"
+test "$(git rev-parse main)" = "$local_commit"
 echo 'Merge checks passed'
