@@ -14,13 +14,54 @@ cat > codex <<'MOCK'
 #!/bin/bash
 set -eu
 [[ $* == *"--sandbox read-only"* ]]
-cat >/dev/null
+prompt=$(cat)
+while [[ $1 != --output-last-message ]]; do shift; done
+exec > "$2"
+echo "${prompt%%$'\n'*}" >> "$TMPDIR/calls"
+case "$prompt" in
+  'Task: conflicts'*)
+    [[ $RESULT != uncertain ]] || { echo 'BLOCK ambiguous'; exit; }
+    printf 'local\nconflicting\n' > resolution
+    diff -u -L a/file -L b/file candidate/file resolution || test $? = 1
+    if [[ $RESULT == unrelated ]]; then
+      printf 'other\n' > other
+      echo 'diff --git a/feature b/feature'
+      diff -u -L a/feature -L b/feature candidate/feature other || test $? = 1
+    fi
+    exit 0 ;;
+  'Task: remediation'*)
+    grep -q '^FIX file' findings
+    case "$RESULT" in
+      combined)
+        printf '%s\n' '--- a/feature' '+++ b/feature' '@@ -1 +1 @@' '-custom' '+protected' ;;
+      invalid) echo 'no patch' ;;
+      deletion) git -C candidate diff --no-index file /dev/null || test $? = 1 ;;
+      *)
+        printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' "-$(cat candidate/file)" "+fixed-$(cat candidate/file)" ;;
+    esac
+    exit 0 ;;
+esac
 case "$RESULT" in
-  pass) echo "APPROVE $(git -C candidate rev-parse HEAD)" > verdict ;;
-  block) echo "BLOCK fixture" > verdict ;;
-  wrong) echo "APPROVE another-commit" > verdict ;;
+  combined)
+    if [[ $(cat candidate/feature) == custom ]]; then
+      echo 'FIX file feature - simulated host issue'
+    else
+      echo "APPROVE $(git -C candidate rev-parse HEAD)"
+    fi ;;
+  block) echo "BLOCK fixture" ;;
+  wrong) echo "APPROVE another-commit" ;;
   missing) ;;
   error) exit 3 ;;
+  invalid|deletion|repeat) echo 'FIX file - test issue' ;;
+  repair|reject_repair)
+    if [[ $(cat candidate/file) == incoming ]]; then
+      echo 'FIX file - test issue'
+    elif [[ $RESULT == reject_repair ]]; then
+      echo 'BLOCK still unsafe'
+    else
+      echo "APPROVE $(git -C candidate rev-parse HEAD)"
+    fi ;;
+  *) echo "APPROVE $(git -C candidate rev-parse HEAD)" ;;
 esac
 MOCK
 cat > gh <<'MOCK'
@@ -81,9 +122,17 @@ test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
 test "$(git rev-parse main)" = "$(remote main)"
 RESULT=missing reject 'Missing Codex verdict'
 RESULT=error reject 'Codex review failed'
-RESULT=pass
-./merge.sh --push
-test "$(cat file)" = incoming
+RESULT=invalid reject 'Invalid remediation patch'
+RESULT=deletion reject 'Unexpected file type'
+RESULT=reject_repair reject 'BLOCK still unsafe'
+: > ../calls
+RESULT=repeat reject 'No approved merge'
+test "$(grep -c '^Task: remediation' ../calls)" = 2
+test "$(grep -c '^Perform a fresh' ../calls)" = 3
+: > ../calls
+RESULT=repair ./merge.sh --push
+test "$(grep -c '^Perform a fresh' ../calls)" = 2
+test "$(cat file)" = fixed-incoming
 test "$(cat feature)" = custom
 test "$(remote custom)" = "$(git rev-parse HEAD)"
 test "$(git rev-parse HEAD^1)" = "$base"
@@ -95,18 +144,21 @@ git push -q origin custom
 base=$(git rev-parse HEAD)
 echo conflicting > ../upstream/file
 git -C ../upstream commit -qam conflicting
-reject 'Conflicts require'
+RESULT=uncertain reject 'Codex declined conflicts'
+RESULT=unrelated reject 'Unrelated conflict edit'
 test "$(cat file)" = local
-# Exercise the interactive route with a deterministic, trusted mergetool on Linux.
-if command -v script >/dev/null && [[ $(uname) == Linux ]]; then
-  export GIT_CONFIG_GLOBAL="$temp/gitconfig"
-  git config --global merge.tool fixture
-  git config --global mergetool.fixture.cmd 'echo resolved > "$MERGED"'
-  git config --global mergetool.fixture.trustExitCode true
-  script -qec './merge.sh' /dev/null </dev/null
-  test "$(cat file)" = resolved
-  test "$(remote custom)" = "$base" # custom is local by default
-fi
+RESULT=block reject 'Review blocked'
+# Exercise conflict resolution, review, repair and independent re-review together.
+: > ../calls
+RESULT=combined ./merge.sh </dev/null
+test "$(grep -c '^Perform a fresh' ../calls)" = 2
+test "$(grep -c '^Task: conflicts' ../calls)" = 1
+test "$(grep -c '^Task: remediation' ../calls)" = 1
+test "$(cat feature)" = protected
+test "$(git rev-parse HEAD^1)" = "$base"
+test "$(git rev-parse HEAD^2)" = "$(remote main)"
+test "$(cat file)" = "$(printf 'local\nconflicting')"
+test "$(remote custom)" = "$base"
 test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
 test "$(git rev-parse main)" = "$(remote main)"
 test -z "$(git status --porcelain)"
