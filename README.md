@@ -999,6 +999,11 @@ Unset, ARTEX makes no update request and shows no banner.
 
 #### Updating this fork
 
+Use [the merge security checks](docs/merge-review.md) before deploying
+upstream changes. Start with `./merge.sh --audit-only` to review the current
+checkout or `./merge.sh --dry-run` to preview the proposed merge. Both leave
+local and remote branches unchanged.
+
 Keep the checkout on `custom` tracking `origin/custom`. Upstream images and
 other branches may omit the host protections in this fork. If history has
 diverged, preserve the existing checkout and review the differences separately.

@@ -7,9 +7,30 @@ trap 'rm -rf -- "$temp"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
-cp merge.sh "$temp"
+cp merge.sh scripts/merge_guard.py "$temp"
 cd "$temp"
 export PATH="$temp:$PATH" TMPDIR="$temp"
+cat > scanner <<'MOCK'
+#!/bin/bash
+set -eu
+case "$(basename "$0")" in
+  gitleaks)
+    while [[ $1 != --report-path ]]; do shift; done
+    echo '[]' > "$2"
+    if [[ $RESULT == leak ]]; then echo '[{"Secret":"SENSITIVE_CANARY"}]' > "$2"; exit 10; fi ;;
+  shellcheck) echo '[]' ;;
+  trivy)
+    if [[ $RESULT == malformed ]]; then echo '{}'; exit; fi
+    if [[ $RESULT == misconfig ]]; then
+      echo '{"SchemaVersion":2,"Results":[{"Target":"Dockerfile","Misconfigurations":[{"Severity":"HIGH","ID":"DS001"}]}]}'
+    else echo '{"SchemaVersion":2,"Results":[]}'; fi ;;
+  osv-scanner)
+    echo '{"results":[]}'
+    if [[ $RESULT == unavailable ]]; then exit 127; fi ;;
+esac
+MOCK
+chmod +x scanner
+for tool in gitleaks shellcheck trivy osv-scanner; do ln -s scanner "$tool"; done
 cat > codex <<'MOCK'
 #!/bin/bash
 set -eu
@@ -32,6 +53,9 @@ case "$prompt" in
   'Task: remediation'*)
     grep -q '^FIX file' findings
     case "$RESULT" in
+      cycle)
+        if [[ $(cat candidate/file) == incoming ]]; then target=changed; else target=incoming; fi
+        printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' "-$(cat candidate/file)" "+$target" ;;
       combined)
         printf '%s\n' '--- a/feature' '+++ b/feature' '@@ -1 +1 @@' '-custom' '+protected' ;;
       invalid) echo 'no patch' ;;
@@ -48,11 +72,20 @@ case "$RESULT" in
     else
       echo "APPROVE $(git -C candidate rev-parse HEAD)"
     fi ;;
-  block) echo "BLOCK fixture" ;;
+  timeout) sleep 10 ;;
+  final_block)
+    if [[ $prompt == *"the final pass"* ]]; then echo 'BLOCK SENSITIVE_CANARY'; else echo "APPROVE $(git -C candidate rev-parse HEAD)"; fi ;;
+  block) echo "BLOCK SENSITIVE_CANARY" ;;
   wrong) echo "APPROVE another-commit" ;;
   missing) ;;
   error) exit 3 ;;
-  invalid|deletion|repeat) echo 'FIX file - test issue' ;;
+  invalid|deletion|repeat|cycle) echo 'FIX file - test issue' ;;
+  unchanged)
+    if [[ $(cat candidate/file) == fixed-incoming ]]; then
+      echo 'FIX file - existing finding'
+    else
+      echo "APPROVE $(git -C candidate rev-parse HEAD)"
+    fi ;;
   repair|reject_repair)
     if [[ $(cat candidate/file) == incoming ]]; then
       echo 'FIX file - test issue'
@@ -84,10 +117,13 @@ git config user.email test@example.invalid
 url=https://github.com/brisbanewebdeveloper/ARTEX.git
 git config "url.$temp/fork.insteadOf" "$url"
 git remote set-url origin "$url"
+git remote add upstream "$temp/upstream"
 git switch -qc custom
+mkdir -p scripts
+cp ../merge_guard.py scripts/
 cp ../merge.sh .
 echo custom > feature
-git add merge.sh feature
+git add merge.sh feature scripts/merge_guard.py
 git commit -qm custom
 git push -qu origin custom
 base=$(git rev-parse HEAD)
@@ -109,35 +145,71 @@ touch unsaved
 reject 'Save staged'
 mv unsaved ../
 git switch -q main
+mkdir -p scripts
+cp ../merge_guard.py scripts/
 cp ../merge.sh .
 if ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Switch to custom' ../log
 mv merge.sh ../main-copy
+mv scripts ../main-scripts
 git switch -q custom
+refs=$(git show-ref)
+./merge.sh --audit-only
+./merge.sh --dry-run
+test "$refs" = "$(git show-ref)"
+test "$(remote main)" = "$original"
+if ./merge.sh --audit-only --push; then exit 1; fi
+if RESULT=repeat ./merge.sh --audit-only; then exit 1; fi
+if RESULT=timeout MERGE_TIMEOUT_SECONDS=1 ./merge.sh --audit-only; then exit 1; else test "$?" = 124; fi
+if RESULT=repeat ./merge.sh --dry-run --max-iterations 1 >../log 2>&1; then exit 1; fi
+grep -q 'Repair limit reached' ../log
+test "$refs" = "$(git show-ref)"
+# A proposed change to the verification policy itself needs manual review.
+mkdir -p ../upstream/scripts
+echo '# guard change' > ../upstream/scripts/test-host-safety.sh
+git -C ../upstream add scripts/test-host-safety.sh
+git -C ../upstream commit -qm 'touch guard'
+if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
+grep -q 'Security or regression check failed' ../log
+test "$refs" = "$(git show-ref)"
+git -C ../upstream revert --no-edit HEAD >/dev/null
 SYNC_FAIL=yes reject 'GitHub fork sync failed'
 test "$(remote main)" = "$original"
 test "$(git rev-parse main)" = "$original"
 for RESULT in block wrong; do reject 'Review blocked'; done
 test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
 test "$(git rev-parse main)" = "$(remote main)"
+for RESULT in leak unavailable malformed; do reject 'Security or regression check failed'; done
+for RESULT in misconfig final_block; do reject 'No approved merge'; done
 RESULT=missing reject 'Missing Codex verdict'
 RESULT=error reject 'Codex review failed'
+RESULT=cycle reject 'Repeated candidate tree'
 RESULT=invalid reject 'Invalid remediation patch'
 RESULT=deletion reject 'Unexpected file type'
-RESULT=reject_repair reject 'BLOCK still unsafe'
+RESULT=reject_repair reject 'No approved merge'
 : > ../calls
-RESULT=repeat reject 'No approved merge'
+RESULT=repeat reject 'No progress'
 test "$(grep -c '^Task: remediation' ../calls)" = 2
 test "$(grep -c '^Perform a fresh' ../calls)" = 3
 : > ../calls
 RESULT=repair ./merge.sh --push
-test "$(grep -c '^Perform a fresh' ../calls)" = 2
+test "$(grep -c '^Perform a fresh' ../calls)" = 3
 test "$(cat file)" = fixed-incoming
 test "$(cat feature)" = custom
 test "$(remote custom)" = "$(git rev-parse HEAD)"
 test "$(git rev-parse HEAD^1)" = "$base"
 test "$(git rev-parse HEAD^2)" = "$(git -C ../upstream rev-parse HEAD)"
+: > ../calls
+RESULT=pass
 ./merge.sh | grep 'Nothing to merge'
+test "$(grep -c '^Perform a fresh' ../calls)" = 2
+if grep -qr SENSITIVE_CANARY .git/merge-reports; then exit 1; fi
+RESULT=pass
+old=$(git rev-parse HEAD)
+RESULT=unchanged ./merge.sh
+test "$(git rev-parse HEAD^)" = "$old"
+test "$(cat file)" = fixed-fixed-incoming
+test "$(remote custom)" = "$old"
 echo local > file
 git commit -qam local
 git push -q origin custom
@@ -151,7 +223,7 @@ RESULT=block reject 'Review blocked'
 # Exercise conflict resolution, review, repair and independent re-review together.
 : > ../calls
 RESULT=combined ./merge.sh </dev/null
-test "$(grep -c '^Perform a fresh' ../calls)" = 2
+test "$(grep -c '^Perform a fresh' ../calls)" = 3
 test "$(grep -c '^Task: conflicts' ../calls)" = 1
 test "$(grep -c '^Task: remediation' ../calls)" = 1
 test "$(cat feature)" = protected
@@ -169,4 +241,17 @@ if ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'local main could not fast-forward' ../log
 test "$(git rev-parse HEAD)" = "$base"
 test "$(git rev-parse main)" = "$local_commit"
+python3 -I - <<'CHECK'
+import json
+from pathlib import Path
+reports = list(Path(".git/merge-reports").glob("*.jsonl"))
+assert reports
+for report in reports:
+    assert report.stat().st_mode & 0o077 == 0
+    events = [json.loads(line) for line in report.read_text().splitlines()]
+    assert events[-1]["event"] == "complete"
+    if events[-1]["result"] == "passed":
+        approvals = [x["value"] for x in events if x["event"] == "approved"]
+        assert len(approvals) == 2 and approvals[0] == approvals[1]
+CHECK
 echo 'Merge checks passed'
