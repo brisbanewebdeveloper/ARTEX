@@ -10,6 +10,45 @@ export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
 cp merge.sh scripts/merge_guard.py "$temp"
 cd "$temp"
+(
+  source ./merge.sh
+  git init -qb custom fixture
+  cd fixture
+  echo first >file
+  git add file
+  git commit -qm first
+  git branch upstream
+  echo shared >file
+  git commit -qam local
+  base=$(git rev-parse HEAD)
+  git switch -q upstream
+  echo shared >file
+  git commit -qam imported
+  snapshot=$(git rev-parse HEAD)
+  echo incoming >file
+  git commit -qam incoming
+  tip=$(git rev-parse HEAD)
+  git switch -q custom
+  if git merge --no-commit "$tip"; then exit 1; fi
+  test "$(baseline_source file "$base" "$snapshot")" = "$tip"
+  oldbase=$base
+  newtip=$tip
+  test "$(base=$newtip tip=$oldbase baseline_source file "$snapshot" "$oldbase")" = "$newtip"
+  # Two different edits after the matching snapshots require a full review.
+  divergent=$(git commit-tree -p "$base" -m changed 'HEAD~1^{tree}')
+  if base=$divergent baseline_source file "$oldbase" "$snapshot"; then exit 1; fi
+  if baseline_source file "$base" "$tip"; then exit 1; fi
+  scratch="$temp"
+  export MERGE_LOG="$temp/events"
+  sed -e "s/^  local old_custom=.*/  local old_custom=$base/" \
+      -e "s/^  local old_main=.*/  local old_main=$snapshot/" ../merge.sh > ../policy
+  # shellcheck disable=SC1091
+  source ../policy
+  cd fixture
+  resolve_conflicts
+  test "$(git rev-parse :file)" = "$(git rev-parse "$tip:file")"
+  grep -q "$tip" "$MERGE_LOG"
+)
 export PATH="$temp:$PATH" TMPDIR="$temp"
 export XDG_CACHE_HOME="$temp/cache" TRIVY_CACHE_DIR="$temp/cache/trivy"
 python3 -I - <<'CACHE'

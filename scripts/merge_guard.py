@@ -453,7 +453,7 @@ def export_reports(path):
     directory.mkdir(mode=0o700)
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     groups = {"findings": ["codex", "scanners", "gitleaks"],
-              "remediation": ["repair", "conflict", "snapshot", "applied", "pushed", "repair-result"],
+              "remediation": ["repair", "conflict", "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot"],
               "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
                                "phase", "complete", "running", "check-failed", "failure"]}
@@ -473,7 +473,7 @@ def export_reports(path):
             lines.append(f"- Scanner findings still open — {len(event['outstanding'])}")
             for f in event["findings"]:
                 lines.append(f"  - {f['tool']} {f['rule']} ({f['severity']}) at `{f['location']}`")
-        elif kind in ("mode", "base", "incoming", "phase", "failure", "preflight", "repair",
+        elif kind in ("mode", "base", "incoming", "conflict", "resolution", "phase", "failure", "preflight", "repair",
                       "repair-result", "approved", "blocked", "applied", "pushed"):
             lines.append(f"- {kind} — {event['value']}")
         elif kind in ("gitleaks", "static-regression", "cache", "check-failed", "checking-cache", "running"):

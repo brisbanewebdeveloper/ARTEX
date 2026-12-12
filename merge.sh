@@ -76,22 +76,55 @@ PROMPT
   [[ $changed == 1 ]] || die "Empty $purpose patch."
 }
 
+# The rewritten fork history gives Git an older merge base. Require both
+# pinned snapshots to agree and one current side to still match them.
+baseline_source(){
+  local path=$1 old_custom=$2 old_main=$3 initial current incoming original
+  git merge-base --is-ancestor "$old_custom" "$base" 2>/dev/null &&
+    git merge-base --is-ancestor "$old_main" "$tip" 2>/dev/null || return 1
+  if git merge-base --is-ancestor "$old_main" "$base"; then return 1; fi
+  initial=$(git --literal-pathspecs ls-tree "$old_custom" -- "$path") || return 1
+  original=$(git --literal-pathspecs ls-tree "$old_main" -- "$path") || return 1
+  current=$(git --literal-pathspecs ls-tree "$base" -- "$path") || return 1
+  incoming=$(git --literal-pathspecs ls-tree "$tip" -- "$path") || return 1
+  [[ $initial == "100644 blob "* || $initial == "100755 blob "* ]] || return 1
+  [[ $initial == "$original" && $incoming == "${initial%% *} blob "* &&
+     $current == "${initial%% *} blob "* ]] || return 1
+  if [[ $initial == "$current" ]]; then
+    printf '%s\n' "$tip"
+  elif [[ $initial == "$incoming" ]]; then
+    printf '%s\n' "$base"
+  else
+    return 1
+  fi
+}
+
 resolve_conflicts(){
-  local path
+  local path selected
+  local old_custom=475be4dbadca852614429991b7016e44dcd73a78
+  local old_main=ba0b0fea90ea88520457502262c5c7a329c9fea0
+  : > "$scratch/conflicts"
   git diff --name-only --diff-filter=U -z > "$scratch/unmerged"
   [[ -s $scratch/unmerged ]] || die "Git merge failed before conflict resolution."
   while IFS= read -r -d '' path; do
     [[ $path != *$'\n'* && -f $path && ! -L $path ]] &&
       grep -IqE '^<{7,} ' -- "$path" || die "Non-text or structural conflict requires manual review."
+    if selected=$(baseline_source "$path" "$old_custom" "$old_main"); then
+      git --literal-pathspecs restore --source="$selected" --staged --worktree -- "$path"
+      git --literal-pathspecs diff --cached --quiet "$selected" -- "$path" ||
+        die "Selected file identity check failed."
+      event resolution "$selected"
+      continue
+    fi
     printf '%s\n' "$path" >> "$scratch/conflicts"
     git --literal-pathspecs add -- "$path"
   done < "$scratch/unmerged"
-  apply_proposal conflicts
-  while IFS= read -r path; do
+  if [[ -s $scratch/conflicts ]]; then apply_proposal conflicts; fi
+  while IFS= read -r -d '' path; do
     if grep -Eq '^(<{7,}|={7,}|>{7,}|\|{7,})( |$)' -- "$path"; then
       die "Unresolved conflict markers in $path"
     fi
-  done < "$scratch/conflicts"
+  done < "$scratch/unmerged"
 }
 
 check_candidate(){

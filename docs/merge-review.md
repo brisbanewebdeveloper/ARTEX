@@ -65,6 +65,13 @@ cannot guarantee later API availability or permission to sync.
   Python and JSON syntax, and critical host entry points. Changes to the
   verification scripts require separate review. The workflow rejects symlinks
   and submodules. It never executes proposed code to test functionality.
+- Earlier history rewrites left Git with a stale merge base. For a text
+  conflict, the resolver compares the same path at pinned snapshots
+  `475be4db` and `ba0b0fea`. Both must have identical regular-file contents
+  and modes. If just one side changed, the resolver takes that side and
+  verifies its staged identity. The rule stops applying once the old
+  upstream snapshot is in custom history. Other text conflicts still go
+  to Codex. All resolutions require the usual checks before applying.
 - Codex runs read-only. Git applies narrowly scoped text patches in the
   disposable clone. A repairable finding triggers a new review after each fix.
   Existing issues can generate a separate repair commit even when main is
