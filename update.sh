@@ -320,6 +320,8 @@ update_local(){
 }
 
 echo "=============================="
+# Release hold. Removing this requires a reviewed change to the protected scripts.
+die "Deployment blocked by the container security policy. See docs/merge-review.md."
 python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"
 echo "  ARTEX Update"
 echo "  1) Docker update (rebuild from checkout)"

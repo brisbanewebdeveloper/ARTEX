@@ -8,12 +8,16 @@ import json
 import os
 import re
 from pathlib import Path
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
+
+
+POLICY = runpy.run_path(str(Path(__file__).resolve().with_name("compose_policy.py")))
 
 
 def record(event, **fields):
@@ -76,8 +80,9 @@ def isolated_scanner(command):
     if os.geteuid() == 0:
         raise ValueError("Run offline checks as an unprivileged user")
     tool = command[0]
-    executable = shutil.which(tool)
-    if not executable or tool not in {"gitleaks", "shellcheck", "trivy", "osv-scanner"}:
+    executable = ("/usr/libexec/docker/cli-plugins/docker-compose" if tool == "docker-compose"
+                  else shutil.which(tool))
+    if not executable or tool not in {"gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose"}:
         raise ValueError("Missing scanner")
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     trivy = Path(os.environ.get("TRIVY_CACHE_DIR") or cache / "trivy")
@@ -89,7 +94,13 @@ def isolated_scanner(command):
             "--ro-bind", "candidate", "/work/candidate", "--chdir", "/work"]
     if Path("candidate/.git").exists():
         argv += ["--tmpfs", "/work/candidate/.git"]
-    if tool == "gitleaks":
+    if tool == "docker-compose":
+        # Synthetic values only. Never load a developer's .env or Docker config.
+        argv += ["--setenv", "POSTGRES_PASSWORD", "fixture",
+                 "--setenv", "ARTEX_RUNNER_TOKEN", "fixture",
+                 "--setenv", "ARTEX_DOCKER_SOCK", "/run/fixture.sock",
+                 "--ro-bind", "empty.ignore", "/tmp/bench/.env"]
+    elif tool == "gitleaks":
         for name in ("rules.toml", "empty.ignore"):
             argv += ["--ro-bind", name, "/work/" + name]
     elif tool == "trivy":
@@ -306,7 +317,8 @@ def scan(base, phase):
         if p.is_file() and (p.name in ("package.json", "package-lock.json") or p.suffix == ".json"):
             json.loads(p.read_bytes())
     # Protect the trusted entry points and existing host safety test coverage.
-    protected = ("internal/hostguard", "scripts/test-vm.py", "merge.sh", "scripts/merge_guard.py", "scripts/test-merge.sh",
+    protected = ("install.sh", "update.sh", "scripts/compose_policy.py",
+                 "scripts/test-compose-policy.py", "internal/hostguard", "scripts/test-vm.py", "merge.sh", "scripts/merge_guard.py", "scripts/test-merge.sh",
                  "scripts/check-host-mounts.py", "scripts/test-host-mounts.py",
                  "scripts/test-host-safety.sh", "scripts/test-merge-secrets.py",
                  "scripts/test-scanner-isolation.py")
@@ -314,6 +326,32 @@ def scan(base, phase):
         raise ValueError("Manual review required for guard changes")
     record("static-regression", result="passed")
     print(scan_files(paths))
+
+
+def compose_findings(paths):
+    files = {p.relative_to("candidate").as_posix() for p in paths
+             if re.fullmatch(r"(?:docker-)?compose(?:[.-].*)?\.ya?ml", p.name, re.I)}
+    if not set(POLICY["FILES"]) <= files:
+        raise ValueError("Missing reviewed Compose input")
+    if files - set(POLICY["FILES"]):
+        yield "CP-009", "unreviewed-compose"
+    # Report inherited violations once per service and rule. Each overlay is
+    # resolved independently so that it cannot mask a problem in another.
+    seen = set()
+    for file in POLICY["FILES"]:
+        args = ["docker-compose", "--project-name", "review", "--env-file", "/dev/null",
+                "--profile", "*"]
+        if file in POLICY["OVERLAYS"]:
+            args += ["-f", "candidate/" + POLICY["BASE"]]
+        if file == "docker-compose.bench.yml":
+            args += ["--project-directory", "/tmp"]
+        args += ["-f", "candidate/" + file, "config", "--format", "json", "--no-env-resolution"]
+        _, model = run(args)
+        for rule, service in POLICY["violations"](model):
+            key = (rule, service, file if file in POLICY["STANDALONE"] else POLICY["BASE"])
+            if key not in seen:
+                seen.add(key)
+                yield rule, file + "#" + service
 
 
 def scan_files(paths):
@@ -355,7 +393,12 @@ def scan_files(paths):
     if bool(code) != bool(count):
         raise ValueError("Inconsistent OSV result")
 
-    # Retain only known Dockerfile names in scanner summaries.
+    public_compose = set()
+    for rule, location in compose_findings(paths):
+        add("compose", rule, "UNRATED", location)
+        public_compose.add(location)
+
+    # Only fixed file and service names from the trusted policy may be public.
     Path("scanner.json").write_text(json.dumps(findings))
     summary = []
     for item in findings:
@@ -363,7 +406,8 @@ def scan_files(paths):
         rule = item["rule"]
         key = fingerprint(json.dumps([item["tool"], rule, location]))
         public = {"Dockerfile", "Dockerfile.runner", "egress-guard/Dockerfile"}
-        summary.append(dict(id=key, tool=item["tool"], location=location if location in public else fingerprint(location),
+        known = location in public or (item["tool"] == "compose" and location in public_compose)
+        summary.append(dict(id=key, tool=item["tool"], location=location if known else fingerprint(location),
                             rule=rule if re.fullmatch(r"(?:[A-Z]{1,12}-)?[0-9]{1,10}(?:-[0-9]{1,10})?|GHSA-[a-z0-9-]{14}", rule) else "redacted",
                             severity=item["severity"] if item["severity"] in ("ERROR", "HIGH", "CRITICAL") else "UNRATED"))
     ids = {item["id"] for item in summary}
@@ -420,7 +464,8 @@ def offline():
         count = scan_files(paths)
         for event in Path("events").read_text().splitlines():
             for item in json.loads(event).get("findings", []):
-                print(item["tool"], item["severity"], item["rule"], item["location"])
+                print(item["tool"], item["severity"], item["rule"], item["location"],
+                      POLICY["RULES"].get(item["rule"], ""))
         print("Outstanding findings", count)
         return int(bool(count))
 

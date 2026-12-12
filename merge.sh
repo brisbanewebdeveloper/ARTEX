@@ -305,7 +305,9 @@ main(){
     gh auth status --active --hostname github.com >/dev/null 2>&1 ||
       { event failure github-auth; die "GitHub authentication failed."; }
     # Validate real scanner invocation and the trusted policy before fork sync.
-    (cd "$scratch" && python3 -I "$guard" scan "$base" preflight >/dev/null)
+    local open_findings
+    open_findings=$(cd "$scratch" && python3 -I "$guard" scan "$base" preflight)
+    [[ $open_findings == 0 ]] || die "Open security findings on custom. Fork sync blocked."
     event preflight sync-ready
     git fetch --no-tags --no-recurse-submodules origin refs/heads/custom:refs/remotes/origin/custom
     git merge-base --is-ancestor refs/remotes/origin/custom "$base" ||

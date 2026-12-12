@@ -8,7 +8,7 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
-cp merge.sh scripts/merge_guard.py "$temp"
+cp merge.sh scripts/merge_guard.py scripts/compose_policy.py "$temp"
 # These shell fixtures simulate scanner exits and reports. Only replace the
 # sandbox in the disposable copy. test-scanner-isolation.py tests real bwrap.
 sed -i 's/result = isolated_scanner(command)/result = subprocess.run(command, capture_output=True)/' "$temp/merge_guard.py"
@@ -77,6 +77,11 @@ case "$(basename "$0")" in
     [[ $2 == - ]]
     if [[ $RESULT == leak ]]; then echo '[{"File":"candidate/file","Secret":"SENSITIVE_CANARY"}]'; exit 10; fi
     echo '[]' ;;
+  docker-compose)
+    if [[ $RESULT == badcompose ]]; then exit 1; fi
+    extra=''
+    if [[ $RESULT == hostnet ]]; then extra=',"network_mode":"host"'; fi
+    printf '{"services":{"postgres":{"user":"999:999","read_only":true,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"cpus":1,"pids_limit":50,"mem_limit":"1024"%s}}}\n' "$extra" ;;
   shellcheck) echo '[]' ;;
   trivy)
     if [[ $RESULT == malformed ]]; then echo '{}'; exit; fi
@@ -89,7 +94,7 @@ case "$(basename "$0")" in
 esac
 MOCK
 chmod +x scanner
-for tool in gitleaks shellcheck trivy osv-scanner; do ln -s scanner "$tool"; done
+for tool in gitleaks shellcheck trivy osv-scanner docker-compose; do ln -s scanner "$tool"; done
 cat > codex <<'MOCK'
 #!/bin/bash
 set -eu
@@ -180,10 +185,11 @@ git remote set-url origin "$url"
 git remote add upstream "$temp/upstream"
 git switch -qc custom
 mkdir -p scripts
-cp ../merge_guard.py scripts/
+cp ../merge_guard.py ../compose_policy.py scripts/
 cp ../merge.sh .
 echo custom > feature
-git add merge.sh feature scripts/merge_guard.py
+touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
+git add merge.sh feature scripts/merge_guard.py scripts/compose_policy.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
 base=$(git rev-parse HEAD)
@@ -206,7 +212,7 @@ reject 'Save staged'
 mv unsaved ../
 git switch -q main
 mkdir -p scripts
-cp ../merge_guard.py scripts/
+cp ../merge_guard.py ../compose_policy.py scripts/
 cp ../merge.sh .
 if ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Switch to custom' ../log
@@ -244,14 +250,20 @@ RESULT=github_fail reject 'GitHub authentication failed'
 touch -t 200101010101 "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
 reject 'Security or regression check failed'
 touch "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
+for RESULT in misconfig hostnet; do
+  reject 'Fork sync blocked'
+  if ./merge.sh --audit-only >../log 2>&1; then exit 1; fi
+  grep -q 'No approved merge' ../log
+done
+RESULT=pass
 SYNC_FAIL=yes reject 'GitHub fork sync failed'
 test "$(remote main)" = "$original"
 test "$(git rev-parse main)" = "$original"
 for RESULT in block wrong bad_json; do reject 'Review blocked'; done
 test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
 test "$(git rev-parse main)" = "$(remote main)"
-for RESULT in leak unavailable malformed; do reject 'Security or regression check failed'; done
-for RESULT in misconfig final_block unsafe; do reject 'No approved merge'; done
+for RESULT in leak unavailable malformed badcompose; do reject 'Security or regression check failed'; done
+for RESULT in final_block unsafe; do reject 'No approved merge'; done
 RESULT=missing reject 'Missing Codex verdict'
 RESULT=error reject 'Codex review failed'
 RESULT=cycle reject 'Repeated candidate tree'

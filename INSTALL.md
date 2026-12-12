@@ -1,3 +1,8 @@
+> **Deployment on hold for `custom`.** New installations and updates are blocked
+> for Docker and local builds. The configurations below do not meet the
+> [container security policy](docs/merge-review.md#deployment-hold).
+> Do not deploy them directly. Existing services and stored data are unchanged.
+
 # Install ARTEX
 
 ARTEX is self-hosted. The supported setup is Docker Compose, which starts ARTEX and PostgreSQL

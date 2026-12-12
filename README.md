@@ -1,3 +1,8 @@
+> **Deployment on hold for `custom`.** New installations and updates are blocked
+> for Docker and local builds. The configurations below do not meet the
+> [container security policy](docs/merge-review.md#deployment-hold).
+> Do not deploy them directly. Existing services and stored data are unchanged.
+
 <div align="center">
 
 <img src="web/public/logo.svg" width="84" alt="ARTEX logo" />

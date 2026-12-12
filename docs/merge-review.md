@@ -12,11 +12,64 @@ functional compatibility.
 | `./merge.sh` | Sync the GitHub fork, fast-forward local main and apply approved changes to local custom. |
 | `./merge.sh --push` | Also publish a newly approved commit to origin/custom. |
 
-**Normal mode changes the fork's main on GitHub before review.** A later
+**Normal mode stops before fork sync if the current custom scan has open findings.**
+After a clean preflight, it changes the fork's main on GitHub before reviewing the incoming tree. A later
 failure leaves that sync in place. The preview modes reject `--push`.
 Dry runs use the configured `upstream` remote or BaaRai/ARTEX. Normal runs
 use GitHub's parent for brisbanewebdeveloper/ARTEX. A preview does not
 authorise a later run. Each run checks its own candidate.
+
+## Deployment hold
+
+Both `install.sh` and `update.sh` stop before choosing Docker or local
+builds, changing secrets, contacting the engine or updating Git. The hold is
+explicit and has no environment bypass. A clean report alone cannot lift it.
+Changes to either script, the policy or its tests require manual review.
+Existing deployments are untouched. Direct Docker commands, Helm, third-party
+images and previously downloaded scripts are outside this script-level control.
+Do not use them to bypass the hold.
+
+The offline and merge checks render all three standalone Compose files and
+each reviewed overlay with the local base, including inactive profiles. They
+use disposable settings, no daemon, no network and no real environment files.
+Arbitrary combinations of overlays and site-specific settings remain unverified.
+A missing input, failed renderer or unknown Compose file blocks approval.
+The standalone static Compose v2 binary must be installed at
+`/usr/libexec/docker/cli-plugins/docker-compose` (tested with v2.40.3).
+Run `python3 -IB scripts/test-compose-policy.py` for policy regression tests.
+
+| Rule | Required outcome |
+| --- | --- |
+| CP-001 | Only project-scoped named local volumes. No bind mounts, inherited storage, driver options or extra filesystem mounts. |
+| CP-002 | No container engine socket, API socket injection or engine environment settings. |
+| CP-003 | No host or shared namespaces, external networks or custom network drivers. |
+| CP-004 | No privileged services, device grants, lifecycle hooks or privileged build settings. |
+| CP-005 | Explicit positive numeric UID and GID. |
+| CP-006 | Drop all capabilities, add none and enforce no new privileges. |
+| CP-007 | Read-only container root filesystem. |
+| CP-008 | Positive CPU, memory and process limits. |
+| CP-009 | Only reviewed Compose inputs and service names. |
+
+These are release requirements. They include build-only profiles and reject
+even read-only approval bind mounts. Inherited failures are counted once per
+rule and service in each base configuration. Policy findings are unrated
+blockers, separate from Trivy severity ratings. A configuration check cannot
+prove that code never contacts an engine over the network.
+
+### Compatibility and migration review
+
+The existing runner depends on the engine API and writable workspace and audit
+paths. The optional firewall changes guest networking, and the benchmark uses
+host networking. The VM approval file currently uses a bind mount. The desktop
+overlay alone cannot resolve these conflicts. Keep the VM requirement intact.
+The three root-image findings require separate remediation and verification
+of identity separation, storage ownership and firewall privileges.
+
+Before release, inventory and back up database, keys, application data, skills,
+task and audit storage. Verify ownership, integrity, restoration and rollback
+on disposable copies before any migration to named volumes. No data is moved
+by the checks. Require clean scans and independent security and compatibility
+tests inside a dedicated guest before a reviewed change lifts the hold.
 
 ## Offline development checks
 
