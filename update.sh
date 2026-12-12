@@ -21,6 +21,7 @@ protect_secrets(){
     [ ! -L "$path" ] || die "Refusing symlink: $path"
     if [ -e "$path" ]; then
       [ -f "$path" ] || die "Expected a regular file: $path"
+      [[ $(find "$path" -links 1 -print) == "$path" ]] || die "Refusing linked secret: $path"
       chmod 600 "$path"
     fi
   done
@@ -33,6 +34,7 @@ BUILD_REVISION=""
 # set_env replaces KEY=... in .env (or appends it) without touching other lines.
 set_env(){
   local key="$1" value="$2" tmp
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || die "Multiline settings are unsupported"
   tmp="$(mktemp .env.tmp.XXXXXXXX)"
   ARTEX_SETTING="$value" awk -v k="$key" '
     BEGIN { v=ENVIRON["ARTEX_SETTING"] }
@@ -96,7 +98,10 @@ sync_repo(){
   esac
   expected="$(ask 'Full approved commit ID from a trusted source')"
   [[ "$expected" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || die "Full commit ID required"
-  git diff --quiet HEAD -- && git diff --cached --quiet || die "Save tracked changes before updating"
+  local status
+  status=$(git status --porcelain --untracked-files=all --ignore-submodules=none) ||
+    die "Cannot verify checkout"
+  [ -z "$status" ] || die "Save tracked and untracked changes before updating"
   git fetch --no-tags --no-recurse-submodules --no-prune
   candidate="$(git rev-parse --verify '@{upstream}^{commit}')"
   [ "$candidate" = "$expected" ] || die "Upstream does not match approved commit"
@@ -180,7 +185,9 @@ resolve_docker_sock(){
   if [ ! -r "$sock" ] || [ ! -w "$sock" ]; then
     die "the Docker API socket $sock is not readable and writable by $(id -un); add that user to the engine's group or run a rootless engine"
   fi
-  if find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null | grep -q .; then
+  local unsafe_socket
+  unsafe_socket=$(find -L "$sock" -maxdepth 0 -perm -0002 -print) || die "Cannot verify socket permissions"
+  if [[ -n "$unsafe_socket" ]]; then
     die "the Docker API socket $sock is world-writable; run 'chmod o-w $sock' and rerun"
   fi
   # The persisted path is parsed by both dotenv and Compose.
@@ -192,14 +199,13 @@ resolve_docker_sock(){
   fi
 }
 
-# persist_docker_sock records the resolved socket in .env. The default path is
-# left implicit so existing .env files and installations do not change.
+# Explicitly record the verified endpoint, including a switch back to the default.
 persist_docker_sock(){
   if [ -z "$DOCKER_SOCK_RESOLVED" ] || [ ! -f .env ]; then
     return 0
   fi
-  if [ "$DOCKER_SOCK_RESOLVED" = "$DOCKER_DEFAULT_SOCK" ]; then
-    return 0
+  if [[ -n ${ARTEX_DOCKER_SOCK:-} && "$ARTEX_DOCKER_SOCK" != "$DOCKER_SOCK_RESOLVED" ]]; then
+    die "ARTEX_DOCKER_SOCK conflicts with the verified Docker endpoint"
   fi
   set_env ARTEX_DOCKER_SOCK "$DOCKER_SOCK_RESOLVED"
   ok "Docker API socket: $DOCKER_SOCK_RESOLVED"
@@ -222,7 +228,7 @@ ensure_docker_engine(){
   # Require the mounted endpoint itself to confirm rootless operation.
   local mounted_security=""
   if [ "$DOCKER_CLIENT_SOCKET" = "$DOCKER_SOCK_RESOLVED" ]; then
-    mounted_security="$(DOCKER_CONTEXT= docker --host "unix://$DOCKER_SOCK_RESOLVED" info \
+    mounted_security="$(DOCKER_CONTEXT="" docker --host "unix://$DOCKER_SOCK_RESOLVED" info \
       --format '{{range .SecurityOptions}}{{println .}}{{end}}' 2>/dev/null)" || mounted_security=""
   fi
   if grep -Fxq 'name=rootless' <<< "$security" && grep -Fxq 'name=rootless' <<< "$mounted_security"; then
@@ -301,7 +307,7 @@ update_local(){
   if command -v npm >/dev/null 2>&1; then
     info "Rebuilding frontend static assets…"
     ( cd web && npm ci --ignore-scripts && npm run build:static )
-    rm -rf server/webui/dist && mkdir -p server/webui && cp -r web/out server/webui/dist
+    rm -rf server/webui/dist && mkdir -p server/webui && cp -R web/out server/webui/dist
     info "Recompiling the embedded single binary (version ${BUILD_VERSION})…"
     CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "${LDFLAGS}" -o artex ./cmd/artex
   else

@@ -16,3 +16,6 @@ func wsFileHasMultipleLinks(fi os.FileInfo) bool {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	return ok && st.Nlink > 1
 }
+
+// Avoid blocking if an entry becomes a FIFO between validation and open.
+const wsNonblock = syscall.O_NONBLOCK

@@ -26,7 +26,8 @@ class HostMountTests(unittest.TestCase):
             command.extend(["-f", str(ROOT / file)])
         command.extend(["config", "--format", "json"])
         env = dict(os.environ, POSTGRES_PASSWORD="test", ARTEX_RUNNER_TOKEN="test",
-                   ARTEX_DOCKER_SOCK=SOCKET)
+                   ARTEX_DOCKER_SOCK=SOCKET, ARTEX_IMAGE_TAG="", ARTEX_WORKER_IMAGE="",
+                   ARTEX_EGRESS_PROXY_IMAGE="")
         return json.loads(subprocess.check_output(command, cwd=self.base, env=env))
 
     def check(self, ok=True):
@@ -38,6 +39,24 @@ class HostMountTests(unittest.TestCase):
         else:
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Host storage check failed", result.stderr)
+
+    def test_no_implicit_socket(self):
+        for file in ("docker-compose.yml", "docker-compose.ghcr.yml"):
+            result = subprocess.run(["docker", "compose", "--env-file", os.devnull,
+                                     "-f", ROOT / file, "config", "--quiet"],
+                                    env=dict(os.environ, POSTGRES_PASSWORD="test",
+                                             ARTEX_RUNNER_TOKEN="test", ARTEX_DOCKER_SOCK=""),
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"ARTEX_DOCKER_SOCK", result.stderr)
+
+    def test_pinned_images(self):
+        model = self.render("docker-compose.ghcr.yml")["services"]
+        for service in model.values():
+            self.assertRegex(service["image"], r"@sha256:[a-f0-9]{64}$")
+        runner = model["artex-runner"]["environment"]
+        self.assertEqual(runner["ARTEX_WORKER_IMAGE"], model["artex-worker"]["image"])
+        self.assertEqual(runner["ARTEX_EGRESS_PROXY_IMAGE"], model["artex-egress-proxy"]["image"])
 
     def test_variants(self):
         for files in [("docker-compose.yml",), ("docker-compose.ghcr.yml",),

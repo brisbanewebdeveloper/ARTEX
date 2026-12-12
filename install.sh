@@ -18,6 +18,7 @@ protect_secrets(){
     [ ! -L "$path" ] || die "Refusing symlink: $path"
     if [ -e "$path" ]; then
       [ -f "$path" ] || die "Expected a regular file: $path"
+      [[ $(find "$path" -links 1 -print) == "$path" ]] || die "Refusing linked secret: $path"
       chmod 600 "$path"
     fi
   done
@@ -30,6 +31,7 @@ BUILD_REVISION=""
 # set_env replaces KEY=... in .env (or appends it) without touching other lines.
 set_env(){
   local key="$1" value="$2" tmp
+  [[ "$value" != *$'\n'* && "$value" != *$'\r'* ]] || die "Multiline settings are unsupported"
   tmp="$(mktemp .env.tmp.XXXXXXXX)"
   ARTEX_SETTING="$value" awk -v k="$key" '
     BEGIN { v=ENVIRON["ARTEX_SETTING"] }
@@ -213,7 +215,9 @@ resolve_docker_sock(){
   if [ ! -r "$sock" ] || [ ! -w "$sock" ]; then
     die "the Docker API socket $sock is not readable and writable by $(id -un); add that user to the engine's group or run a rootless engine"
   fi
-  if find -L "$sock" -maxdepth 0 -perm -0002 2>/dev/null | grep -q .; then
+  local unsafe_socket
+  unsafe_socket=$(find -L "$sock" -maxdepth 0 -perm -0002 -print) || die "Cannot verify socket permissions"
+  if [[ -n "$unsafe_socket" ]]; then
     die "the Docker API socket $sock is world-writable; run 'chmod o-w $sock' and rerun"
   fi
   # The persisted path is parsed by both dotenv and Compose.
@@ -225,14 +229,13 @@ resolve_docker_sock(){
   fi
 }
 
-# persist_docker_sock records the resolved socket in .env. The default path is
-# left implicit so existing .env files and installations do not change.
+# Explicitly record the verified endpoint, including a switch back to the default.
 persist_docker_sock(){
   if [ -z "$DOCKER_SOCK_RESOLVED" ] || [ ! -f .env ]; then
     return 0
   fi
-  if [ "$DOCKER_SOCK_RESOLVED" = "$DOCKER_DEFAULT_SOCK" ]; then
-    return 0
+  if [[ -n ${ARTEX_DOCKER_SOCK:-} && "$ARTEX_DOCKER_SOCK" != "$DOCKER_SOCK_RESOLVED" ]]; then
+    die "ARTEX_DOCKER_SOCK conflicts with the verified Docker endpoint"
   fi
   set_env ARTEX_DOCKER_SOCK "$DOCKER_SOCK_RESOLVED"
   ok "Docker API socket: $DOCKER_SOCK_RESOLVED"
@@ -255,7 +258,7 @@ ensure_docker_engine(){
   # Require the mounted endpoint itself to confirm rootless operation.
   local mounted_security=""
   if [ "$DOCKER_CLIENT_SOCKET" = "$DOCKER_SOCK_RESOLVED" ]; then
-    mounted_security="$(DOCKER_CONTEXT= docker --host "unix://$DOCKER_SOCK_RESOLVED" info \
+    mounted_security="$(DOCKER_CONTEXT="" docker --host "unix://$DOCKER_SOCK_RESOLVED" info \
       --format '{{range .SecurityOptions}}{{println .}}{{end}}' 2>/dev/null)" || mounted_security=""
   fi
   if grep -Fxq 'name=rootless' <<< "$security" && grep -Fxq 'name=rootless' <<< "$mounted_security"; then
@@ -317,9 +320,9 @@ install_local(){
     2)
       ensure_docker 0
       local pw; pw="$(ask_secret 'Postgres password (press Enter for random)' "$(rand)")"
-      docker run -d --name artex-pg -p 127.0.0.1:5432:5432 \
-        -e POSTGRES_USER=artex -e POSTGRES_PASSWORD="$pw" -e POSTGRES_DB=artex \
-        -v artex-pg:/var/lib/postgresql/data postgres:16-alpine
+      POSTGRES_PASSWORD="$pw" docker run -d --name artex-pg -p 127.0.0.1:5432:5432 \
+        -e POSTGRES_USER=artex -e POSTGRES_PASSWORD -e POSTGRES_DB=artex \
+        -v artex-pg:/var/lib/postgresql/data postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
       DB_HOST=127.0.0.1 DB_PORT=5432 DB_USER=artex DB_PASS="$pw" DB_NAME=artex DB_SSL=disable ;;
     *)
       DB_HOST="$(ask 'Database host' 127.0.0.1)"
@@ -360,7 +363,7 @@ JSON
   if command -v npm >/dev/null 2>&1; then
     info "building frontend static assets..."
     ( cd web && npm ci --ignore-scripts && npm run build:static )
-    rm -rf server/webui/dist && mkdir -p server/webui && cp -r web/out server/webui/dist
+    rm -rf server/webui/dist && mkdir -p server/webui && cp -R web/out server/webui/dist
     info "compiling embedded single binary..."
     CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "${LDFLAGS}" -o artex ./cmd/artex
   else

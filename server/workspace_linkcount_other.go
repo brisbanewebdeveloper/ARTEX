@@ -7,3 +7,6 @@ import "os"
 // Windows and other non-Unix platforms do not expose a portable link count in
 // os.FileInfo. Descriptor identity checks still protect the TOCTOU window.
 func wsFileHasMultipleLinks(os.FileInfo) bool { return false }
+
+// Avoid blocking if an entry becomes a FIFO between validation and open.
+const wsNonblock = 0

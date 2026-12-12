@@ -44,7 +44,7 @@ services:
       # fixed so every deployment dials the same socket from inside the runner.
       # Read-only protects the mount, not API calls through the socket.
       - type: bind
-        source: ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}
+        source: ${ARTEX_DOCKER_SOCK:?Select a dedicated engine socket in .env before starting ARTEX}
         target: /var/run/docker.sock
         read_only: true
         bind:

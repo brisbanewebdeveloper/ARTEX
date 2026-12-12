@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Atomically rotate ARTEX's jwt.key and secret.key, re-encrypting database
+# Rotate ARTEX's jwt.key and secret.key, re-encrypting database
 # secrets at rest and invalidating all active web/API sessions.
 #
 # Usage:
@@ -43,16 +43,45 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-mkdir -p "$KEY_DIR"
-chmod 0700 "$KEY_DIR"
-
+# A durable work directory doubles as an exclusive lock. If the database
+# commit is ambiguous or file replacement fails, retain both generations.
+[[ -n "$KEY_DIR" && ! -L "$KEY_DIR" ]] || { echo "Unsafe key directory" >&2; exit 1; }
+command -v python3 >/dev/null || { echo "Python 3 required for durable rotation" >&2; exit 1; }
+mkdir -p -- "$KEY_DIR"
+KEY_DIR=$(cd -- "$KEY_DIR" && pwd -P)
+[[ "$KEY_DIR" != / && -O "$KEY_DIR" ]] || { echo "Unowned key directory" >&2; exit 1; }
 JWT_PATH="$KEY_DIR/jwt.key"
 SECRET_PATH="$KEY_DIR/secret.key"
-TMP_JWT="$KEY_DIR/.jwt.key.new.$$"
-TMP_SECRET="$KEY_DIR/.secret.key.new.$$"
-
+for key in "$JWT_PATH" "$SECRET_PATH"; do
+  if [[ -L "$key" || ( -e "$key" && ( ! -f "$key" || ! -O "$key" ) ) ]]; then
+    echo "Unsafe key file" >&2
+    exit 1
+  fi
+  if [[ -e "$key" ]]; then
+    [[ $(find "$key" -links 1 -print) == "$key" ]] || exit 1
+  fi
+done
+if [[ -f "$SECRET_PATH" && -z "$DSN" && "$FILES_ONLY" == 0 ]]; then
+  echo "Supply the database DSN or explicitly choose --files-only for offline rotation." >&2
+  exit 1
+fi
+if [[ ! -f "$SECRET_PATH" && ! -f "$JWT_PATH" ]]; then
+  contents=$(find "$KEY_DIR" -mindepth 1 -maxdepth 1 -print -quit)
+  [[ -z "$contents" ]] || { echo "Expected an empty directory for new keys" >&2; exit 1; }
+fi
+chmod 0700 "$KEY_DIR"
+pending="$KEY_DIR/.rotation.pending"
+mkdir -m 700 "$pending" || { echo "Check for an unfinished rotation before retrying." >&2; exit 1; }
+TMP_JWT="$pending/jwt.new"
+TMP_SECRET="$pending/secret.new"
+retain=0
 cleanup() {
-  rm -f "$TMP_JWT" "$TMP_SECRET"
+  if [[ $retain == 1 ]]; then
+    echo "Rotation incomplete. Keep the server stopped and reconcile the database and keys using $pending." >&2
+    return
+  fi
+  rm -f -- "$TMP_JWT" "$TMP_SECRET" "$pending/jwt.old" "$pending/secret.old"
+  rmdir -- "$pending"
 }
 trap cleanup EXIT
 
@@ -74,13 +103,27 @@ gen_secret_key() {
   fi
 }
 
-# Stage new keys in the same directory as targets so rename(2) is atomic.
+# Stage on the same filesystem for atomic replacement of each file.
 gen_jwt_key > "$TMP_JWT"
 chmod 0600 "$TMP_JWT"
 
 gen_secret_key > "$TMP_SECRET"
 chmod 0600 "$TMP_SECRET"
 
+if [[ -f "$SECRET_PATH" ]]; then cp "$SECRET_PATH" "$pending/secret.old"; fi
+if [[ -f "$JWT_PATH" ]]; then cp "$JWT_PATH" "$pending/jwt.old"; fi
+python3 -I - "$pending" "$KEY_DIR" <<'SYNC'
+import os, sys
+from pathlib import Path
+stage = Path(sys.argv[1])
+for path in [*stage.iterdir(), stage, Path(sys.argv[2])]:
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+SYNC
+retain=1
 # Re-encrypt DB secrets and invalidate active sessions BEFORE replacing secret.key on disk.
 if [ "$FILES_ONLY" -eq 0 ] && [ -n "$DSN" ]; then
   if [ -f "$SECRET_PATH" ]; then
@@ -98,9 +141,7 @@ if [ "$FILES_ONLY" -eq 0 ] && [ -n "$DSN" ]; then
     REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
     (cd "$REPO_ROOT" && ARTEX_PG_DSN="$DSN" go run ./cmd/artex -rotate-secrets       -rotate-old-secret-file "$OLD_SECRET_FOR_DB"       -rotate-new-secret-file "$TMP_SECRET")
   fi
-elif [ "$FILES_ONLY" -eq 0 ] && [ -f "$SECRET_PATH" ]; then
-  echo "[rotate-secrets] WARN: ARTEX_PG_DSN/--dsn not set; rotating key files only." >&2
-  echo "[rotate-secrets] WARN: If PostgreSQL holds enc:v1:* rows sealed with the old secret.key, re-run with --dsn or restore the old secret.key before starting artex." >&2
+
 fi
 
 # Atomic POSIX rename into place; sync directory metadata if python3 is available.
@@ -120,5 +161,6 @@ finally:
 PY
 fi
 
+retain=0
 echo "[rotate-secrets] rotated $JWT_PATH and $SECRET_PATH (mode 0600 in 0700 dir)."
 echo "[rotate-secrets] all existing JWT sessions are invalidated; restart ARTEX to load the new keys."

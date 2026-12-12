@@ -91,9 +91,7 @@ remove_bootstrap_deny() {
 }
 
 cleanup_rules() {
-  # Leave any bootstrap deny untouched here: cleanup runs on stop (on_term), where removing it
-  # is correct, and on startup before setup, where re-adding happens in bootstrap_deny.
-  remove_bootstrap_deny
+  # Keep the temporary deny installed until the replacement rules are ready.
   # filter table: detach and delete our chain
   while $IPT -C DOCKER-USER -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS 2>/dev/null; do
     $IPT -D DOCKER-USER -s "$SUBNET" ! -d "$SUBNET" -j ARTEX-EGRESS
@@ -194,7 +192,7 @@ write_dnsmasq_conf() {
   log "allowed domain suffixes: $n"
 }
 
-on_term() { log "stopping"; [ -n "${DNSMASQ_PID:-}" ] && kill "$DNSMASQ_PID" 2>/dev/null || true; cleanup_rules; exit 0; }
+on_term() { log "stopping"; [ -n "${DNSMASQ_PID:-}" ] && kill "$DNSMASQ_PID" 2>/dev/null || true; cleanup_rules; remove_bootstrap_deny; exit 0; }
 trap on_term TERM INT
 
 # Setup is fail-closed in enforce: install the blanket deny first, and keep it if anything below
@@ -202,9 +200,9 @@ trap on_term TERM INT
 on_setup_err() { local rc=$?; log "FATAL: setup failed (rc=$rc); fail-closed deny left in place, exiting for restart"; exit "$rc"; }
 trap on_setup_err ERR
 
-cleanup_rules
 ensure_docker_user
 bootstrap_deny
+cleanup_rules
 apply_rules
 write_dnsmasq_conf
 dnsmasq --test -C "$CONF"

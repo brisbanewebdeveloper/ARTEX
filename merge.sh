@@ -57,15 +57,19 @@ PROMPT
   if grep -q '^BLOCK' "$patch"; then
     die "Codex declined $purpose."
   fi
-  git apply --index --recount --whitespace=error "$patch" || die "Invalid $purpose patch."
+  git apply --index --recount --whitespace=error "$patch" ||
+    { event failure "invalid-$purpose-patch"; die "Invalid $purpose patch."; }
   git diff --cached --raw --no-abbrev --no-renames -z "$before" > "$scratch/changes"
   while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     case "$meta" in
       ':100644 100644 '*M|':100755 100755 '*M) ;;
       *) die "Unexpected file type, mode or path change in $purpose." ;;
     esac
+    [[ "$path" != *$'\n'* ]] || die "Invalid patch path."
     if [[ $purpose == conflicts ]]; then
       grep -Fxq -- "$path" "$scratch/conflicts" || die "Unrelated conflict edit."
+    else
+      grep -Fxq -- "$path" "$scratch/repair-paths" || die "Unrelated remediation edit."
     fi
     changed=1
   done < "$scratch/changes"

@@ -23,7 +23,7 @@ services:
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-artex} -d ${POSTGRES_DB:-artex}"]
+      test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-artex}", "-d", "${POSTGRES_DB:-artex}"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -149,7 +149,7 @@ services:
       # fixed so every deployment dials the same socket from inside the runner.
       # Read-only protects the mount, not API calls through the socket.
       - type: bind
-        source: ${ARTEX_DOCKER_SOCK:-/var/run/docker.sock}
+        source: ${ARTEX_DOCKER_SOCK:?Select a dedicated engine socket in .env before starting ARTEX}
         target: /var/run/docker.sock
         read_only: true
         bind:

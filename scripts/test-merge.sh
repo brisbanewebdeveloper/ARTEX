@@ -77,7 +77,7 @@ case "$prompt" in
       cycle)
         if [[ $(cat candidate/file) == incoming ]]; then target=changed; else target=incoming; fi
         printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' "-$(cat candidate/file)" "+$target" ;;
-      combined)
+      combined|offscope)
         printf '%s\n' '--- a/feature' '+++ b/feature' '@@ -1 +1 @@' '-custom' '+protected' ;;
       invalid) echo 'no patch' ;;
       deletion) git -C candidate diff --no-index file /dev/null || test $? = 1 ;;
@@ -97,7 +97,7 @@ case "$RESULT" in
   bad_json) echo 'SENSITIVE_CANARY'; exit 0 ;;
   missing) exit 0 ;;
   error) exit 3 ;;
-  invalid|deletion|repeat|cycle|unsafe) decision=FIX ;;
+  invalid|deletion|repeat|cycle|unsafe|offscope) decision=FIX ;;
   unchanged) if [[ $(cat candidate/file) == fixed-incoming ]]; then decision=FIX; fi ;;
   repair|reject_repair)
     if [[ $(cat candidate/file) == incoming ]]; then decision=FIX
@@ -107,7 +107,9 @@ items='[]'
 if [[ $decision != APPROVE ]]; then
   action=repair
   if [[ $decision == BLOCK || $RESULT == unsafe ]]; then action=human_review; fi
-  items=$(printf '[{"file":"file","line":1,"reason":"host_mount","action":"%s","impact":"file_access","severity":"HIGH","functionality":"preserved","note":"SENSITIVE_CANARY"}]' "$action")
+  target=file
+  if [[ $RESULT == combined ]]; then target=feature; fi
+  items=$(printf '[{"file":"%s","line":1,"reason":"host_mount","action":"%s","impact":"file_access","severity":"HIGH","functionality":"preserved","note":"SENSITIVE_CANARY"}]' "$target" "$action")
 fi
 printf '{"commit":"%s","decision":"%s","findings":%s}\n' "$commit" "$decision" "$items"
 MOCK
@@ -204,6 +206,7 @@ for RESULT in misconfig final_block unsafe; do reject 'No approved merge'; done
 RESULT=missing reject 'Missing Codex verdict'
 RESULT=error reject 'Codex review failed'
 RESULT=cycle reject 'Repeated candidate tree'
+RESULT=offscope reject 'Unrelated remediation edit'
 RESULT=invalid reject 'Invalid remediation patch'
 RESULT=deletion reject 'Unexpected file type'
 RESULT=reject_repair reject 'No approved merge'

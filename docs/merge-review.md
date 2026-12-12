@@ -92,7 +92,8 @@ Codex must return a structured verdict for the exact candidate. The report
 distinguishes the requested decision from the decision enforced by the
 script. Open scanner findings override approval. Only a repair request with
 verified tracked paths, eligible categories and preserved functionality
-can advance to patch generation. The next pass checks the resulting tree.
+can advance to patch generation. Every modified file must appear in the
+validated repair findings. Paths containing line breaks are rejected. The next pass checks the resulting tree.
 The reports keep classifications, standard explanations, validated relative
 paths, line numbers (zero means unknown) and three known Dockerfile names
 for scanner results. Other scanner paths are hashed. Raw replies, notes,

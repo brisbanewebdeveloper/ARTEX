@@ -138,7 +138,7 @@ func wsOpenWriteTarget(root *os.Root, rel string) (*os.File, error) {
 	if !existed {
 		flags |= os.O_CREATE | os.O_EXCL
 	}
-	out, err := root.OpenFile(rel, flags, 0o644)
+	out, err := root.OpenFile(rel, flags|wsNonblock, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -374,7 +374,7 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	dir, err := root.Open(rel)
+	dir, err := root.OpenFile(rel, os.O_RDONLY|wsNonblock, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeErr(w, 404, "path does not exist")
@@ -494,7 +494,7 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	file, err := root.Open(rel)
+	file, err := root.OpenFile(rel, os.O_RDONLY|wsNonblock, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeErr(w, 404, "file does not exist")
@@ -707,7 +707,7 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	file, err := root.Open(rel)
+	file, err := root.OpenFile(rel, os.O_RDONLY|wsNonblock, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeErr(w, 404, "file does not exist")

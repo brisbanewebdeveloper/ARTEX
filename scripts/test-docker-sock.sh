@@ -65,7 +65,7 @@ podman(){ [ -n "$PODMAN_SOCK" ] && printf '%s\n' "$PODMAN_SOCK"; }
 
 # run_suite sources one script's resolver and runs every case against it.
 run_suite(){
-  local script="$1" out
+  local script="$1" out ARTEX_DOCKER_SOCK=""
   printf '%s\n' "$script"
   eval "$(extract_resolver "$script")"
   die(){ printf '%s\n' "$*" >&2; exit 1; }
@@ -93,7 +93,8 @@ run_suite(){
   resolves "linux: stock engine uses the default socket" "$default_sock"
   DOCKER_SOCK_RESOLVED="$default_sock"
   out="$(persist_docker_sock)"
-  [ -z "$out" ] && ok_case "linux: default socket not written to .env" || bad_case "linux: default socket not written (got: $out)"
+  [ "$out" = "SET_ENV ARTEX_DOCKER_SOCK=$default_sock" ] \
+    && ok_case "linux: default socket persisted" || bad_case "linux: default socket not persisted"
 
   # 2. Rootless Docker: the context socket is mounted and persisted, even when a
   #    rootful /var/run/docker.sock also exists (the CLI talks to the rootless one).

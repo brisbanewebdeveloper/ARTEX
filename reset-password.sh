@@ -21,7 +21,7 @@
 #   ./reset-password.sh -p 'New-Passphrase!'     # local, new password given directly (at least 12 characters)
 #   ./reset-password.sh --dsn postgres://u:p@h:5432/artex
 #   ./reset-password.sh -H 127.0.0.1 -P 5433 -U autopentest -W pass -d artex
-#   ./reset-password.sh -m docker                # docker deployment (reads POSTGRES_* from .env)
+#   ./reset-password.sh -m docker                # docker deployment (uses running container settings)
 #   ./reset-password.sh -m docker -c pg-container-name --exec docker
 #
 # Security: new password via env var + psql \getenv (never in argv), auto-escaped
@@ -207,15 +207,22 @@ if [[ "$MODE" == "local" ]]; then
 
   command -v psql >/dev/null 2>&1 || die "psql not found on this machine (install postgresql-client, or use -m docker instead)"
 
-  declare -a PSQL_ARGS=()
+  declare -a PSQL_CMD=()
   if [[ -n "$DSN" ]]; then
-    PSQL_ARGS=("$DSN")
-    target="$DSN"
+    if [[ "$DSN" != *"="* && "$DSN" != postgres://* && "$DSN" != postgresql://* ]]; then
+      export PGDATABASE="$DSN"
+      PSQL_CMD=(psql -X -v ON_ERROR_STOP=1 -q)
+    else
+      export ARTEX_PG_DSN="$DSN"
+      PSQL_CMD=(python3 -I "$(dirname "${BASH_SOURCE[0]}")/scripts/psql-private.py")
+    fi
+    target="configured DSN (credentials hidden)"
   else
     [[ -n "$USER"   ]] || die "missing database user (-U) or a valid config.json/DSN"
     [[ -n "$DBNAME" ]] || die "missing database name (-d) or a valid config.json/DSN"
     HOST="${HOST:-127.0.0.1}"; PORT="${PORT:-5432}"; SSLMODE="${SSLMODE:-disable}"
-    PSQL_ARGS=(-h "$HOST" -p "$PORT" -U "$USER" -d "$DBNAME")
+    export PGDATABASE="$DBNAME"
+    PSQL_CMD=(psql -X -h "$HOST" -p "$PORT" -U "$USER" -v ON_ERROR_STOP=1 -q)
     [[ -n "$SSLMODE" ]] && export PGSSLMODE="$SSLMODE"
     [[ -n "$DBPASS" ]] && export PGPASSWORD="$DBPASS"
     target="$USER@$HOST:$PORT/$DBNAME"
@@ -227,7 +234,7 @@ if [[ "$MODE" == "local" ]]; then
     [[ "$ans" == "y" || "$ans" == "Y" ]] || die "cancelled"
   fi
 
-  if ! printf '%s\n' "$SQL" | psql "${PSQL_ARGS[@]}" -v ON_ERROR_STOP=1 -q >/dev/null; then
+  if ! printf '%s\n' "$SQL" | "${PSQL_CMD[@]}" >/dev/null; then
     die "write failed. If it reports a pgcrypto permission/missing error, use a role allowed to create extensions, or run CREATE EXTENSION pgcrypto manually first."
   fi
 
@@ -264,31 +271,24 @@ else
     detect_compose || die "--exec compose was specified, but neither 'docker compose' nor standalone 'docker-compose' v2 was detected"
   fi
 
-  # psql credentials inside the container: command line first, then POSTGRES_* from .env, then compose defaults (artex)
-  if [[ -f .env ]]; then
-    # shellcheck disable=SC1091
-    set -a; . ./.env; set +a
-  fi
-  DUSER="${USER:-${POSTGRES_USER:-artex}}"
-  DNAME="${DBNAME:-${POSTGRES_DB:-artex}}"
+  # Read defaults inside the running database container. Never source .env.
   [[ -n "$DBPASS" ]] && export PGPASSWORD="$DBPASS"
-  [[ -z "${PGPASSWORD:-}" && -n "${POSTGRES_PASSWORD:-}" ]] && export PGPASSWORD="$POSTGRES_PASSWORD"
-
-  info "target: psql -U $DUSER -d $DNAME inside container $CONTAINER (exec=$EXEC_KIND)"
+  info "target: database inside container $CONTAINER (exec=$EXEC_KIND)"
   if [[ "$ASSUME_YES" -ne 1 ]]; then
     read -r -p "Reset the ARTEX password in this container database? [y/N] " ans
     [[ "$ans" == "y" || "$ans" == "Y" ]] || die "cancelled"
   fi
 
-  # -e with a name only (no value) → inherited from the current environment, so the password never appears in the docker command argv.
-  declare -a EXEC_CMD
-  if [[ "$EXEC_KIND" == "compose" ]]; then
-    EXEC_CMD=("${COMPOSE_CMD[@]}" exec -T -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
-              psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
+  if [[ "$EXEC_KIND" == compose ]]; then
+    EXEC_CMD=("${COMPOSE_CMD[@]}" exec -T)
   else
-    EXEC_CMD=(docker exec -i -e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER"
-              psql -U "$DUSER" -d "$DNAME" -v ON_ERROR_STOP=1 -q)
+    EXEC_CMD=(docker exec -i)
   fi
+  EXEC_CMD+=(-e ARTEX_RESET_NEWPASS -e PGPASSWORD "$CONTAINER" sh -ec '
+    export PGUSER="${1:-${POSTGRES_USER:-artex}}" PGDATABASE="${2:-${POSTGRES_DB:-artex}}"
+    export PGPASSWORD="${PGPASSWORD:-${POSTGRES_PASSWORD:-}}"
+    exec psql -X -v ON_ERROR_STOP=1 -q
+  ' sh "$USER" "$DBNAME")
 
   if ! printf '%s\n' "$SQL" | "${EXEC_CMD[@]}" >/dev/null; then
     die "write failed. Check the container name (-c), the database account (POSTGRES_* in .env), and that the role has pgcrypto permission."

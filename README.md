@@ -52,7 +52,7 @@ justify it, and every autonomous action passes through scope rules, approval gat
 ```bash
 git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX
-cp .env.example .env            # set POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN (and optionally an LLM key)
+cp .env.example .env            # set POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN and ARTEX_DOCKER_SOCK
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
 docker compose up -d            # starts PostgreSQL, the panel and the runner

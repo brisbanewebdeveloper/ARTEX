@@ -23,6 +23,9 @@ for script in install.sh update.sh; do
       ln -s original "$path"
       if bash -c 'source ./functions; protect_secrets'; then exit 1; fi
       mv -f original "$path"
+      ln "$path" alias
+      if bash -c 'source ./functions; protect_secrets'; then exit 1; fi
+      unlink alias
     done
   )
 done
@@ -34,13 +37,12 @@ echo first > upstream/file
 git -C upstream add file
 git -C upstream commit -qm first
 git clone -q upstream checkout
-cp functions checkout/
 cd checkout
 before="$(git rev-parse HEAD)"
 echo second > ../upstream/file
 git -C ../upstream commit -qam second
 approved="$(git -C ../upstream rev-parse HEAD)"
-sync_test(){ bash -c 'source ./functions; sync_repo'; }
+sync_test(){ bash -c 'source ../functions; sync_repo'; }
 refuse(){
   if sync_test; then echo 'Unexpected approval' >&2; exit 1; fi
   test "$(git rev-parse HEAD)" = "$before"
@@ -50,6 +52,9 @@ test "$(git rev-parse HEAD)" = "$before"
 refuse < /dev/null
 refuse <<< $'y\n123'
 refuse <<< $'y\n'"$before"
+touch unexpected
+refuse <<< $'y\n'"$approved"
+mv unexpected ../unexpected
 echo dirty > file
 refuse <<< $'y\n'"$approved"
 echo first > file

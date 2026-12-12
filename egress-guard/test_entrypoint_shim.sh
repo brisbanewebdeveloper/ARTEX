@@ -78,9 +78,9 @@ PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/i
   DNSMASQ_STARTED_FILE="$TMP/started" \
   EGRESS_MODE=enforce ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
   ARTEX_SUBNET6=fd00:artex::/64 \
-  bash "$TMP/entrypoint_test.sh" >/tmp/eg418_t1.log 2>&1
+  bash "$TMP/entrypoint_test.sh" >"$TMP/t1.log" 2>&1
 set -e
-test -f "$TMP/started" || { echo "FAIL: dnsmasq did not start"; cat /tmp/eg418_t1.log; exit 1; }
+test -f "$TMP/started" || { echo "FAIL: dnsmasq did not start"; cat "$TMP/t1.log"; exit 1; }
 if ! grep -q -- "-s fd00:artex::/64 .* -j DROP" "$IP6_STATE"; then
   echo "FAIL: IPv6 DROP rule was deleted by remove_bootstrap_deny! Active ip6tables rules:"
   cat "$IP6_STATE"
@@ -95,7 +95,7 @@ PATH="$TMP/bin:$PATH" IPTABLES_BIN="$TMP/bin/iptables" IP6TABLES_BIN="$TMP/bin/i
   FAIL_DNSMASQ_TEST=1 DNSMASQ_STARTED_FILE="$TMP/started2" \
   EGRESS_MODE=enforce ARTEX_SUBNET=172.31.250.0/24 ARTEX_GATEWAY=172.31.250.1 \
   ARTEX_SUBNET6=fd00:artex::/64 \
-  bash "$TMP/entrypoint_test.sh" >/tmp/eg418_t2.log 2>&1
+  bash "$TMP/entrypoint_test.sh" >"$TMP/t2.log" 2>&1
 rc=$?
 set -e
 if [ "$rc" -eq 0 ]; then

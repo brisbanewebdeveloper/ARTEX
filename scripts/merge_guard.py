@@ -417,6 +417,8 @@ def verdict(path, commit, phase, count):
             or f["reason"] in ("malicious_change", "secret_exposure", "incomplete", "regression", "other")
             or f["file"] == "unverified" for f in safe)):
         effective, reason = "BLOCK", "unsafe_or_final_repair"
+    if effective == "FIX":
+        Path("repair-paths").write_text("".join(f["file"] + "\n" for f in safe))
     record("codex", commit=commit, phase=phase, decision=decision, effective=effective,
            reason=reason, findings=safe)
     print(effective, fingerprint(json.dumps(sorted(f["id"] for f in safe))))

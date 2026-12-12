@@ -12,6 +12,14 @@ add it later in the UI.
 
 ## Requirements
 
+**Existing Docker installations** must set `ARTEX_DOCKER_SOCK` in their
+private `.env` before using direct Compose commands, including backup and
+restore. Select the socket of a dedicated engine. The installer and updater
+record the verified path automatically, even on the default Docker context.
+The GHCR configuration pins the four default release images by digest.
+Explicit image or tag overrides take responsibility for their own provenance.
+
+
 The Docker paths in `install.sh` and `update.sh` require Python 3.8+ and
 Compose v2 with JSON configuration output. The scripts check the resolved
 mounts before building and again before starting services. Direct Compose
@@ -75,7 +83,7 @@ docker compose logs artex | grep "Setup token"
 git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX
 cp .env.example .env            # set POSTGRES_PASSWORD, optionally an LLM key
-# set ARTEX_RUNNER_TOKEN too: Compose refuses to start while it is empty
+# set ARTEX_RUNNER_TOKEN and ARTEX_DOCKER_SOCK before using Compose
 # (openssl rand -hex 32)
 docker compose build artex artex-runner
 docker compose --profile build-only build artex-worker artex-egress-proxy
@@ -256,3 +264,21 @@ dump without `keys/secret.key` cannot restore the encrypted secrets.
 Open an installation issue with your OS, Docker setup, installation method, `docker compose ps`,
 the exact error and the last 120 log lines. Remove the setup token, passwords, API keys and target
 data first. The issue form asks for these fields.
+
+
+## Private backups and key rotation
+
+Use Python 3 for backups and rotations. Backups use account settings in
+the running PostgreSQL container. Keep the output directory private and
+outside the data directory. For password reset with a DSN, use the
+`ARTEX_PG_DSN` environment variable and install Python 3 and libpq.
+Supplying credentials as command arguments exposes them in process lists.
+
+Stop the service and take a verified backup before key rotation. For an
+existing encryption key, supply the database DSN. Use `--files-only` only
+when no stored ciphertext depends on the old key. If rotation stops with
+`keys/.rotation.pending`, leave the service stopped. Preserve the pending
+directory and installed keys together. Determine which key matches the
+database transaction before restoring or completing the rotation. Each
+file is renamed atomically, but database and filesystem changes cannot
+commit in a single transaction.
