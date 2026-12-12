@@ -110,7 +110,9 @@ class HostMountTests(unittest.TestCase):
         runner = self.model["services"]["artex-runner"]
         for key, value in [("cap_add", ["CHOWN", "SYS_ADMIN"]), ("cap_drop", []),
                            ("read_only", False), ("security_opt", []), ("privileged", True),
-                           ("ports", [8789]), ("use_api_socket", True), ("pid", "host")]:
+                           ("ports", [8789]), ("image", "unknown"), ("command", ["other"]),
+                           ("security_opt", ["no-new-privileges:true", "label:disable"]),
+                           ("build", {"context": "/"}), ("use_api_socket", True), ("pid", "host")]:
             with self.subTest(key=key):
                 old = runner.get(key)
                 runner[key] = value

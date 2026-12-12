@@ -194,6 +194,8 @@ package_binary() {
   if [ "$goos" = "windows" ]; then
     cp start.bat "$package_root/"
   else
+    mkdir -p "$package_root/internal/hostguard"
+    cp internal/hostguard/check-vm.py "$package_root/internal/hostguard/"
     cp start.sh "$package_root/"
     chmod +x "$package_root/start.sh"
   fi

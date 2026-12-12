@@ -40,6 +40,8 @@ spec:
       labels:
         {{- include "artex.labels" (list . "postgres") | nindent 8 }}
     spec:
+      nodeSelector:
+        artex.node-restriction.kubernetes.io/isolated-vm: "true"
       {{- with include "artex.pullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       serviceAccountName: {{ $full }}-postgres
       automountServiceAccountToken: false

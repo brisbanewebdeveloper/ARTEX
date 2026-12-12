@@ -278,6 +278,31 @@ check_host_mounts(){
     die "Refusing to continue with unverified Compose storage"
 }
 
+# Complete the private file before publishing it. Never overwrite a file
+# created concurrently, and preserve literal dollar signs in Compose.
+write_initial_env(){
+  printf '%s\0%s' "$1" "$2" | python3 -I -c '
+import json, os, sys, tempfile
+from pathlib import Path
+password, key = sys.stdin.buffer.read().decode().split(chr(0))
+if not password or any(ord(c) < 32 for c in password + key):
+    sys.exit("Invalid single-line Docker credentials")
+values = {"POSTGRES_PASSWORD": password, "ANTHROPIC_API_KEY": key}
+template = Path(".env.example")
+if template.is_symlink() or not template.is_file():
+    sys.exit("Invalid environment template")
+with tempfile.NamedTemporaryFile(mode="w", dir=".", prefix=".env.tmp.", encoding="utf-8") as out:
+    for line in template.read_text(encoding="utf-8").splitlines():
+        name = line.partition("=")[0]
+        if name in values:
+            line = name + "=" + json.dumps(values[name], ensure_ascii=False).replace("$", "$$")
+        print(line, file=out)
+    out.flush()
+    os.fsync(out.fileno())
+    os.link(out.name, ".env")
+'
+}
+
 # ── 1) All-Docker ───────────────────────────────
 install_docker(){
   ensure_docker
@@ -285,13 +310,10 @@ install_docker(){
   ensure_docker_engine
   normalize_env
   if [ ! -f .env ]; then
-    cp .env.example .env
-    chmod 600 .env
     local pw key
     pw="$(ask_secret 'Postgres password (press Enter to generate randomly)' "$(rand)")"
     key="$(ask_secret 'ANTHROPIC_API_KEY (may be empty, configure later in the UI)' '')"
-    set_env POSTGRES_PASSWORD "$pw"
-    set_env ANTHROPIC_API_KEY "$key"
+    write_initial_env "$pw" "$key"
     normalize_env
     ok ".env generated (POSTGRES_PASSWORD set)"
   else

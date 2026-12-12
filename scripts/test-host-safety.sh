@@ -11,6 +11,17 @@ export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.invalid
 for script in install.sh update.sh; do
   bash -n "$script"
   sed '/^echo "====/,$d' "$script" > "$scratch/functions"
+  if [[ "$script" == install.sh ]]; then
+    cp .env.example "$scratch/"
+    (
+      cd "$scratch"
+      bash -c 'source ./functions; write_initial_env "$1" "$2"' _ 'a$HOME #literal' 'q"uote'
+      test "$(find .env -perm 0600)" = .env
+      grep -Fxq 'POSTGRES_PASSWORD="a$$HOME #literal"' .env
+      if bash -c 'source ./functions; write_initial_env another value' 2>/dev/null; then exit 1; fi
+      grep -Fxq 'POSTGRES_PASSWORD="a$$HOME #literal"' .env
+    )
+  fi
   (
     cd "$scratch"
     bash -c 'source ./functions; printf "K=old\r\n" > .env; touch config.json

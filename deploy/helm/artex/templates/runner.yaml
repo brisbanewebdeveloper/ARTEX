@@ -87,10 +87,9 @@ spec:
       securityContext:
         seccompProfile:
           type: RuntimeDefault
-      {{- with .Values.runner.nodeSelector }}
+      # Require a cluster-admin label protected by NodeRestriction.
       nodeSelector:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- toYaml (mergeOverwrite (dict) .Values.runner.nodeSelector (dict "artex.node-restriction.kubernetes.io/isolated-vm" "true")) | nindent 8 }}
       {{- with .Values.runner.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
@@ -218,6 +217,10 @@ spec:
           resources:
             {{- toYaml .Values.runner.resources | nindent 12 }}
           volumeMounts:
+            - name: vm-approval
+              mountPath: /run/artex-isolated-vm
+              subPath: approval
+              readOnly: true
             - name: sandbox
               mountPath: /app/data/tasks
               subPath: tasks
@@ -225,6 +228,14 @@ spec:
               mountPath: /app/data/egress-audit
               subPath: egress-audit
       volumes:
+        # Provided by the administrator only after isolation is verified.
+        - name: vm-approval
+          configMap:
+            name: artex-vm-approval
+            defaultMode: 0444
+            items:
+              - key: approval
+                path: approval
         - name: sandbox
           persistentVolumeClaim:
             claimName: {{ include "artex.sandboxClaim" . }}

@@ -37,3 +37,16 @@ wordlists/seclists
 **/.netrc
 **/.npmrc
 **/.docker/config.json
+**/.git-credentials
+**/.config/gh
+**/.kube
+**/.gnupg
+**/config.json.bak*
+**/config.json.tmp*
+**/*.p12
+**/*.pfx
+**/id_rsa
+**/id_ed25519
+**/config.json
+**/.envrc
+**/credentials.json

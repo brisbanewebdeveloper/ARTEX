@@ -38,6 +38,22 @@ def check_directory(base, relative):
 def check(model, socket, base):
     runner = model["services"]["artex-runner"]
     env = runner.get("environment", {})
+    if (runner.get("entrypoint") is not None or runner.get("command") is not None
+            or runner.get("user") or runner.get("configs") or runner.get("secrets")
+            or runner.get("group_add") or runner.get("links")
+            or set(runner.get("security_opt", [])) != {"no-new-privileges:true"}
+            or env.get("ARTEX_WORKSPACE_ROOT") != "/app/data/tasks"
+            or env.get("ARTEX_AUDIT_ROOT") != "/app/data/egress-audit"):
+        refuse("Unexpected runner command, storage or identity")
+    build = runner.get("build")
+    if build is not None:
+        if (runner.get("image") != "artex-runner:local" or build.get("context") != str(base)
+                or build.get("dockerfile") != "Dockerfile.runner"
+                or set(build) - {"context", "dockerfile"}):
+            refuse("Unexpected runner build source")
+    elif runner.get("image") != ("ghcr.io/baarai/artex-runner:0.7.1@sha256:"
+                                 "2f5739db0e483ecbe79a38ab430e47a271619a76766f26e943ccbe1f8527a3dc"):
+        refuse("Unreviewed runner image")
     if (env.get("DOCKER_SOCK") != SOCKET or not runner.get("read_only")
             or set(runner.get("cap_add", [])) != {"CHOWN"}
             or set(runner.get("cap_drop", [])) != {"ALL"}

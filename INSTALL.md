@@ -48,6 +48,14 @@ reviewed custom build. Other orchestration environments must independently
 enforce equivalent isolation and supply the read-only approval mount.
 Desktop and WSL instructions below are historical migration guidance only.
 
+For Helm, the entire cluster must be dedicated to this guest boundary.
+The chart requires the administrator-controlled node label
+`artex.node-restriction.kubernetes.io/isolated-vm` with value `true` and
+a separate `artex-vm-approval` ConfigMap whose `approval` key has the
+same exact contents as the guest approval. The chart never issues either.
+Require NodeRestriction and restrict approval writes to administrators.
+A label and ConfigMap are administrative controls, not hypervisor proof.
+
 ## Requirements
 
 **Existing Docker installations** must set `ARTEX_DOCKER_SOCK` in their
