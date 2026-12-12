@@ -29,13 +29,12 @@ add it later in the UI.
 ## Option 1: one-click script, recommended
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
+git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX
 ./install.sh
 ```
 
-Choose **1) all-Docker**. The script creates `.env`, starts the stack and prints the URL. It can
-also install Docker on supported Linux distributions.
+Choose **1) all-Docker**. The script creates `.env`, starts the stack and prints the URL. Docker must already be installed. The installer leaves system packages and group memberships alone.
 
 Open <http://localhost:8787>. On the first visit, `/setup` asks for the one-time setup token printed
 at startup:
@@ -47,7 +46,7 @@ docker compose logs artex | grep "Setup token"
 ## Option 2: Docker Compose manual
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
+git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX
 cp .env.example .env            # set POSTGRES_PASSWORD, optionally an LLM key
 # set ARTEX_RUNNER_TOKEN too: Compose refuses to start while it is empty
@@ -209,9 +208,20 @@ misspelled or predates the first publish: set `ARTEX_IMAGE_TAG` to a published t
 
 ## Update and back up
 
-Update a checkout build with `./update.sh`, or after a `git pull` rebuild the images with the two
-`docker compose … build` commands from [Option 2](#option-2-docker-compose-manual) (the
-`--profile build-only` one rebuilds the per-task sandbox images too) and run `docker compose up -d`.
+Use a dedicated, disposable VM. The runner has access to the Docker socket,
+which can grant control of the host with a rootful daemon. Keep personal
+credentials and unrelated workloads off that VM. The panel can write to
+the mounted data, keys and skills directories.
+
+Review changes before updating, including the updater itself. Run the trusted
+copy of `./update.sh` from the existing checkout. Declining the fetch rebuilds
+local files. For a remote update, obtain the approved full commit ID independently
+and check that the configured upstream is the intended branch. The updater
+rejects a mismatch or divergent history. A manual pull bypasses this check.
+The scripts restrict existing regular `.env` and `config.json` files to their
+owner and reject symbolic links for those files.
+
+Take a VM snapshot before updating or applying database migrations.
 Back up PostgreSQL, `./data` and `./keys`: see [Backups](README.md#backups). A database
 dump without `keys/secret.key` cannot restore the encrypted secrets.
 

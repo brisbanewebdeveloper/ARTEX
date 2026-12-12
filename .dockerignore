@@ -8,6 +8,7 @@ server/webui/dist
 keys
 backups
 .env
+.env.tmp.*
 config.json
 jwt.key
 *.db

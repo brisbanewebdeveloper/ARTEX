@@ -4,14 +4,27 @@
 # No manual DB migration needed — artex idempotently re-runs schema.sql on every start (with ADD COLUMN/CREATE
 # INDEX IF NOT EXISTS), so "restart equals migrate". Data (pgdata volume, ./data, ./skills) is not affected.
 set -euo pipefail
+original_umask="$(umask)"
+umask 077
 cd "$(cd "$(dirname "$0")" && pwd)"
 
 info(){ printf '\033[36m[*]\033[0m %s\n' "$*"; }
 ok(){   printf '\033[32m[+]\033[0m %s\n' "$*"; }
 warn(){ printf '\033[33m[!]\033[0m %s\n' "$*"; }
 die(){  printf '\033[31m[x]\033[0m %s\n' "$*" >&2; exit 1; }
-ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a; echo "${a:-$d}"; }
+ask(){  local p="$1" d="${2:-}" a; read -rp "$p${d:+ [$d]}: " a || return 1; echo "${a:-$d}"; }
 rand(){ head -c 18 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
+
+protect_secrets(){
+  local path
+  for path in .env config.json; do
+    [ ! -L "$path" ] || die "Refusing symlink: $path"
+    if [ -e "$path" ]; then
+      [ -f "$path" ] || die "Expected a regular file: $path"
+      chmod 600 "$path"
+    fi
+  done
+}
 
 # ── Build identity: keep .env and the binary in step with the checkout ─────────
 BUILD_VERSION="dev"
@@ -20,13 +33,14 @@ BUILD_REVISION=""
 # set_env replaces KEY=... in .env (or appends it) without touching other lines.
 set_env(){
   local key="$1" value="$2" tmp
-  tmp="$(mktemp)"
-  awk -v k="$key" -v v="$value" '
+  tmp="$(mktemp .env.tmp.XXXXXXXX)"
+  ARTEX_SETTING="$value" awk -v k="$key" '
+    BEGIN { v=ENVIRON["ARTEX_SETTING"] }
     $0 ~ "^" k "=" { print k "=" v; found=1; next }
     { print }
     END { if (!found) print k "=" v }
   ' .env > "$tmp"
-  chmod --reference=.env "$tmp" 2>/dev/null || true
+  chmod 600 "$tmp"
   mv "$tmp" .env
 }
 
@@ -54,7 +68,10 @@ stamp_version(){
 normalize_env(){
   [ -f .env ] || return 0
   grep -q $'\r' .env 2>/dev/null || return 0
-  sed -i.bak 's/\r$//' .env && rm -f .env.bak
+  local tmp
+  tmp="$(mktemp .env.tmp.XXXXXXXX)"
+  sed 's/\r$//' .env > "$tmp"
+  mv "$tmp" .env
   ok ".env converted from CRLF to LF"
 }
 
@@ -68,23 +85,24 @@ ensure_runner_token(){
   ok "ARTEX_RUNNER_TOKEN generated"
 }
 
-# ── Optional: sync the repo to the latest code (compose/scripts/local build sources all update through it) ───────
+# Pin before fetching. A remote branch name alone cannot authorize new code.
 sync_repo(){
-  [ -d .git ] && command -v git >/dev/null 2>&1 || { warn "not a git working copy, skipping git pull"; return 0; }
-  if [ "$(ask 'Pull the latest code (git pull --ff-only)? (y/n)' y)" = y ]; then
-    if ! git pull --ff-only; then
-      # Continuing would rebuild the OLD tree and still print "Build complete":
-      # exactly the silent stale upgrade this script exists to prevent.
-      cat >&2 <<'RECOVER'
-[!] git pull could not fast-forward. This happens when the checkout has local
-    changes, or when it was cloned before the history rewrite of 2026-10-23.
-    Refusing to rebuild stale code. Recover, then rerun this script:
-      keep your changes:  git stash && git fetch origin && git reset --hard origin/main && git stash pop
-      discard them:       git fetch origin && git reset --hard origin/main
-RECOVER
-      die "aborting: nothing was rebuilt"
-    fi
-  fi
+  local choice expected candidate
+  choice="$(ask 'Fetch an independently reviewed revision? (y/n)' n)"
+  case "$choice" in
+    n) return 0 ;;
+    y) ;;
+    *) die "Invalid update choice" ;;
+  esac
+  expected="$(ask 'Full approved commit ID from a trusted source')"
+  [[ "$expected" =~ ^[0-9a-f]{40}$|^[0-9a-f]{64}$ ]] || die "Full commit ID required"
+  git diff --quiet HEAD -- && git diff --cached --quiet || die "Save tracked changes before updating"
+  git fetch --no-tags --no-recurse-submodules --no-prune
+  candidate="$(git rev-parse --verify '@{upstream}^{commit}')"
+  [ "$candidate" = "$expected" ] || die "Upstream does not match approved commit"
+  git merge-base --is-ancestor HEAD "$candidate" || die "Update is not a fast-forward"
+  git merge --ff-only --no-overwrite-ignore "$candidate"
+  [ "$(git rev-parse HEAD)" = "$expected" ] || die "Unexpected checkout after update"
 }
 
 # resolve_docker_sock picks and validates the host Docker API socket before the
@@ -191,7 +209,7 @@ ensure_docker_engine(){
   if ! info="$(docker info 2>&1)"; then
     warn "the Docker engine is not reachable:"
     printf '%s\n' "$info" | sed 's/^/      /' >&2
-    die "start Docker (or add your user to the docker group and log in again), then rerun this script"
+    die "ask the host administrator to check Docker availability and permissions"
   fi
   resolve_docker_sock
 }
@@ -232,6 +250,7 @@ update_docker(){
   # risks compatibility). The worker and proxy images are built locally because the
   # runner creates one container of each per task.
   info "Building the panel and the sandbox images from this checkout…"
+  umask "$original_umask"
   "${COMPOSE_CMD[@]}" build artex artex-runner
   "${COMPOSE_CMD[@]}" --profile build-only build artex-worker artex-egress-proxy
   info "Recreating artex and artex-runner (schema migrates automatically on restart)…"
@@ -249,6 +268,7 @@ update_local(){
   LDFLAGS="-X main.version=${BUILD_VERSION}"
   [ -n "${BUILD_REVISION}" ] && LDFLAGS="${LDFLAGS} -X main.revision=${BUILD_REVISION}"
 
+  umask "$original_umask"
   if command -v npm >/dev/null 2>&1; then
     info "Rebuilding frontend static assets…"
     ( cd web && npm ci --ignore-scripts && npm run build:static )
@@ -265,11 +285,11 @@ update_local(){
 
 echo "=============================="
 echo "  ARTEX Update"
-echo "  1) Docker update (pull new image and rebuild)"
+echo "  1) Docker update (rebuild from checkout)"
 echo "  2) Local update (rebuild with go)"
 echo "=============================="
 case "$(ask 'Choose' 1)" in
-  1) sync_repo; stamp_version; update_docker ;;
-  2) sync_repo; stamp_version; update_local ;;
+  1) sync_repo; protect_secrets; stamp_version; update_docker ;;
+  2) sync_repo; protect_secrets; stamp_version; update_local ;;
   *) die "invalid choice" ;;
 esac

@@ -50,7 +50,7 @@ justify it, and every autonomous action passes through scope rules, approval gat
 ## Quick start
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
+git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX
 cp .env.example .env            # set POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN (and optionally an LLM key)
 docker compose build artex artex-runner
@@ -381,12 +381,12 @@ worker remains confined to the intent it claimed.
 ### Option 1: one-click install script (recommended)
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
+git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX
 ./install.sh
 ```
 
-The script detects or installs Docker, then offers **① all-Docker** (writes `.env`, builds the
+Provision Docker separately if using containers. The script offers **① all-Docker** (writes `.env`, builds the
 panel, runner and sandbox images, starts the stack) or **② local build and run** (generates
 `config.json`, builds the embedded binary, starts it).
 
@@ -402,7 +402,7 @@ first-run claim), or keep loopback and use a reverse proxy or SSH tunnel.
 Build from a checkout with Docker Compose:
 
 ```bash
-git clone https://github.com/BaaRai/ARTEX.git
+git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
 cd ARTEX
 cp .env.example .env            # set POSTGRES_PASSWORD, optionally ANTHROPIC_API_KEY
 docker compose build artex artex-runner
@@ -997,20 +997,12 @@ failed check is not retried within that window). When the release is newer, the 
 dismissible strip linking to Releases. The request sends only `User-Agent: artex-update-check`.
 Unset, ARTEX makes no update request and shows no banner.
 
-#### Upgrading from a clone made before 2026-10-23
+#### Updating this fork
 
-The repository history was rewritten that day to drop a personal email address from the commit
-metadata. A clone made before then cannot fast-forward, and `./update.sh` now stops instead of
-silently rebuilding stale code. Recover once, then upgrade normally:
-
-```bash
-git stash                 # only if you have local changes
-git fetch origin
-git reset --hard origin/main
-git stash pop             # only if you stashed
-```
-
-Your data is unaffected: `./data`, the `pgdata` volume and `./skills` are not part of git history.
+Keep the checkout on `custom` tracking `origin/custom`. Upstream images and
+other branches may omit the host protections in this fork. If history has
+diverged, preserve the existing checkout and review the differences separately.
+Manual updates bypass the script's commit check.
 
 #### Option 1: one-click update script
 
@@ -1019,9 +1011,16 @@ cd ARTEX
 ./update.sh
 ```
 
-The script optionally `git pull`s, then offers **① Docker update** (rebuilds the panel, runner and
+The script offers **① Docker update** (rebuilds the panel, runner and
 sandbox images, then recreates `artex` and `artex-runner`) or **② local build update** (rebuild the
 frontend static assets, then recompile `./artex`; restart the process for it to take effect).
+
+By default the updater rebuilds the current checkout, including local changes.
+To fetch changes, supply the full commit ID you independently reviewed on the
+configured upstream branch. The script requires a clean tracked tree and an
+exact match at the upstream tip before fast-forwarding. This check does not
+authenticate the author or verify build dependencies. Review untracked and
+ignored build inputs too. See [update precautions](INSTALL.md#update-and-back-up).
 
 #### Option 2: Docker (Compose or GHCR image)
 
