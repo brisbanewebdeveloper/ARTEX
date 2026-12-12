@@ -7,6 +7,7 @@ trap 'rm -rf -- "$temp"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
+python3 -I scripts/test-merge-secrets.py
 cp merge.sh scripts/merge_guard.py "$temp"
 cd "$temp"
 export PATH="$temp:$PATH" TMPDIR="$temp"
@@ -17,7 +18,7 @@ case "$(basename "$0")" in
   gitleaks)
     while [[ $1 != --report-path ]]; do shift; done
     echo '[]' > "$2"
-    if [[ $RESULT == leak ]]; then echo '[{"Secret":"SENSITIVE_CANARY"}]' > "$2"; exit 10; fi ;;
+    if [[ $RESULT == leak ]]; then echo '[{"File":"candidate/file","Secret":"SENSITIVE_CANARY"}]' > "$2"; exit 10; fi ;;
   shellcheck) echo '[]' ;;
   trivy)
     if [[ $RESULT == malformed ]]; then echo '{}'; exit; fi

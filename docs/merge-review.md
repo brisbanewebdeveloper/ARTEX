@@ -36,9 +36,16 @@ Missing databases, unavailable tools or invalid reports stop approval.
 
 ## Decisions and limits
 
-- Gitleaks scans the working files before Codex receives a candidate. Suspected
-  secrets stop review. Investigate and rotate credentials separately. This is
-  a snapshot check and does not clear secrets from Git history.
+- Gitleaks scans the working files before Codex receives a candidate. New or
+  unreviewed matches stop review. The trusted checkout's `REVIEWED_MATCHES`
+  table in `scripts/merge_guard.py` covers specific test fixtures and a public
+  Git revision. Each entry requires the exact path, SHA-256 of the whole file,
+  rule, start and end coordinates, and a per-scan count limit. Any file change
+  invalidates that file's exceptions. Reports count reviewed and blocked hits
+  separately. Only update the table after manually confirming each match and
+  reviewing the complete file. Never automatically refresh these hashes.
+  Investigate and rotate actual credentials separately. This snapshot check
+  does not clear secrets from Git history.
 - ShellCheck checks shell scripts at error severity. Trivy checks high and
   critical misconfigurations. OSV checks supported lockfiles offline. All
   returned findings must clear before approval. Unrated OSV findings also block.
