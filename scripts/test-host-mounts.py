@@ -121,6 +121,46 @@ class HostMountTests(unittest.TestCase):
         self.model["networks"]["runner-net"]["internal"] = False
         self.check(False)
 
+    def test_volume_aliases(self):
+        self.model = self.render("docker-compose.yml", "docker-compose.desktop.yml")
+        volumes = self.model["services"]["artex"]["volumes"]
+        keys = next(m for m in volumes if m["target"] == "/app/keys")
+        keys["source"] = "data"
+        self.check(False)
+        keys["source"] = "keys"
+        self.model["volumes"]["keys"]["name"] = "other_keys"
+        self.check(False)
+
+    def test_runner_storage_overrides(self):
+        for mount in [dict(type="volume", source="pgdata", target="/etc"),
+                      dict(type="volume", target="/tmp"), dict(type="tmpfs", target="/run")]:
+            self.runner.append(mount)
+            self.check(False)
+            self.runner.pop()
+        env = self.model["services"]["artex-runner"]["environment"]
+        for key in ("ARTEX_HOST_WORKSPACE_ROOT", "ARTEX_HOST_AUDIT_ROOT"):
+            value = env.pop(key)
+            self.check(False)
+            env[key] = ""
+            self.check(False)
+            env[key] = value
+        self.check()
+
+    def test_privileged_commands(self):
+        self.model = self.render("docker-compose.yml", "docker-compose.egress.yml")
+        for name in ("artex-runner", "egress-guard"):
+            service = self.model["services"][name]
+            for key, value in [("command", []), ("entrypoint", ["other"]),
+                               ("build", {"context": "/"}), ("tmpfs", ["/run"]),
+                               ("healthcheck", {"test": ["CMD", "other"]}),
+                               ("post_start", [{"command": "other", "privileged": True}]),
+                               ("pre_stop", [{"command": "other"}]), ("configs", ["other"])]:
+                with self.subTest(name=name, key=key):
+                    self.model["services"][name] = {**service, key: value}
+                    self.check(False)
+            self.model["services"][name] = service
+        self.check()
+
     def test_host_overrides(self):
         services = self.model["services"]
         for key, value in [("network_mode", "host"), ("cap_add", ["NET_ADMIN"]),

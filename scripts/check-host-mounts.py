@@ -10,6 +10,15 @@ import sys
 
 
 SOCKET = "/var/run/docker.sock"
+VOLUMES = {
+    "postgres": {"/var/lib/postgresql/data": "pgdata"},
+    "artex": {"/app/" + name: name for name in ("data", "keys", "skills")},
+    "ghidra": {"/data/ghidra_projects": "ghidra-data"},
+}
+RUNNER_HEALTH = [
+    "CMD-SHELL",
+    'curl -fsS -H "Authorization: Bearer $$ARTEX_RUNNER_TOKEN" http://127.0.0.1:8789/v1/health',
+]
 ROOTS = {
     "artex": {"data", "keys", "skills"},
     "artex-runner": {"data/tasks", "data/egress-audit"},
@@ -38,9 +47,8 @@ def check_directory(base, relative):
 def check(model, socket, base):
     runner = model["services"]["artex-runner"]
     env = runner.get("environment", {})
-    if (runner.get("entrypoint") is not None or runner.get("command") is not None
-            or runner.get("user") or runner.get("configs") or runner.get("secrets")
-            or runner.get("group_add") or runner.get("links")
+    if (runner.get("healthcheck", {}).get("test") != RUNNER_HEALTH
+            or runner.get("links")
             or set(runner.get("security_opt", [])) != {"no-new-privileges:true"}
             or env.get("ARTEX_WORKSPACE_ROOT") != "/app/data/tasks"
             or env.get("ARTEX_AUDIT_ROOT") != "/app/data/egress-audit"):
@@ -81,7 +89,19 @@ def check(model, socket, base):
         if (service.get("devices") or service.get("pid") or service.get("ipc") == "host"
                 or service.get("userns_mode") or service.get("uts") == "host"):
             refuse(f"Unexpected host access on {name}")
+        if (service.get("post_start") or service.get("pre_stop") or service.get("configs")
+                or service.get("secrets") or service.get("device_cgroup_rules")
+                or (service.get("tmpfs") and name != "ghidra")):
+            refuse(f"Unexpected lifecycle hooks, devices or storage on {name}")
+        if name in ("artex-runner", "egress-guard"):
+            if (service.get("entrypoint") is not None or service.get("command") is not None
+                    or service.get("user") or service.get("group_add") or service.get("runtime")):
+                refuse(f"Unexpected command or identity on {name}")
         if name == "egress-guard":
+            check_directory(base, "egress-guard")
+            if (service.get("build") != {"context": str(base / "egress-guard"), "dockerfile": "Dockerfile"}
+                    or service.get("healthcheck") or service.get("security_opt")):
+                refuse("Unexpected firewall build or execution settings")
             if (service.get("network_mode") != "host"
                     or set(service.get("cap_add", [])) != {"NET_ADMIN", "NET_RAW"}
                     or service.get("image") != "artex-egress-guard:local"):
@@ -112,11 +132,13 @@ def check(model, socket, base):
                 found = True
                 continue
             if kind == "volume":
-                volume = model.get("volumes", {}).get(source) or {}
+                if not source or VOLUMES.get(name, {}).get(target) != source:
+                    refuse(f"Unexpected volume mapping on {name}")
+                volume = model["volumes"][source]
+                if volume.get("name") != model["name"] + "_" + source:
+                    refuse("Unexpected volume name")
                 if volume.get("external") or volume.get("driver_opts") or volume.get("driver", "local") != "local":
                     refuse("Custom volume drivers and host-backed volume options require review")
-                continue
-            if kind == "tmpfs":
                 continue
             if kind != "bind" or not source:
                 refuse(f"Unknown storage on {name}")
@@ -164,7 +186,9 @@ def check(model, socket, base):
     for key, path in (("ARTEX_HOST_WORKSPACE_ROOT", "data/tasks"),
                       ("ARTEX_HOST_AUDIT_ROOT", "data/egress-audit"),
                       ("ARTEX_HOST_KEYS_ROOT", "keys")):
-        if env.get(key) and Path(env[key]) not in (Path(path), base / path):
+        if key == "ARTEX_HOST_KEYS_ROOT" and not env.get(key):
+            continue
+        if not env.get(key) or Path(env[key]) not in (Path(path), base / path):
             refuse(f"{key} points outside the expected location")
 
     # Avoid Docker's default world-traversable directory mode on first install.
