@@ -153,15 +153,17 @@ class SupportTests(unittest.TestCase):
                 startup(launch, Mock())
         launch.assert_called_once_with(["gitleaks", "version"])
 
-    def test_darwin_profile(self):
+    def _mac_launch(self, tool: str, binary: Path) -> tuple[dict[str, str], str]:
         with patch("subprocess.run", side_effect=FileNotFoundError) as launch, \
              patch.dict(os.environ, {"PRIVATE": "hidden"}):
             before = Path.cwd()
             try:
                 os.chdir(self.home)
-                Path("candidate").mkdir()
+                Path("candidate").mkdir(exist_ok=True)
+                for name in ("rules.toml", "empty.ignore", "osv.toml"):
+                    Path(name).touch()
                 with self.assertRaises(FileNotFoundError):
-                    support["mac_scanner"](["shellcheck", "--version"], Path("/bin/shellcheck"))
+                    support["mac_scanner"]([tool, "--version"], binary)
             finally:
                 os.chdir(before)
         launch.assert_called_once()
@@ -174,8 +176,65 @@ class SupportTests(unittest.TestCase):
         self.assertIn('(allow file-read-data (literal "/"))', profile)
         self.assertNotIn('(subpath "/")', profile)
         self.assertNotIn('(allow file-write* (literal "/"))', profile)
+        self.assertNotIn("/Cellar/", profile)
+        self.assertNotIn("/opt/homebrew", profile)
+        self.assertNotIn("/usr/local", profile)
         self.assertNotIn("PRIVATE", launch.call_args.kwargs["env"])
         self.assertEqual(launch.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        return dict(arg.split("=", 1) for arg in argv[2:argv.index("-p"):2]), profile
+
+    def test_darwin_profile(self) -> None:
+        params, profile = self._mac_launch("shellcheck", Path("/bin/shellcheck"))
+        self.assertNotIn("GMP", profile)
+        self.assertNotIn("GMP_LIB", params)
+
+    def test_only_homebrew_shellcheck_can_load_its_gmp(self) -> None:
+        prefix = self.home / "brew"
+        binary = prefix / "Cellar/shellcheck/0.12.0/bin/shellcheck"
+        link = prefix / "opt/gmp"
+        link.parent.mkdir(parents=True)
+        link.symlink_to("../Cellar/gmp/6.3.0_1")
+        library = prefix / "Cellar/gmp/6.3.0_1/lib/libgmp.10.dylib"
+        library.parent.mkdir(parents=True)
+        library.touch()
+        with patch.dict(prepare.__globals__, HOMEBREW_PREFIXES=(prefix,)):
+            params, profile = self._mac_launch("shellcheck", binary)
+            self.assertEqual(params["GMP_LINK"], str(link))
+            self.assertEqual(params["GMP_LIB"], str(library))
+            self.assertEqual([line for line in profile.splitlines() if "GMP" in line], [
+                '(allow file-read* (literal (param "GMP_LINK")))',
+                '(allow file-read* file-map-executable (literal (param "GMP_LIB")))',
+            ])
+            for tool in support["TOOLS"]:
+                with self.subTest(tool=tool):
+                    # Vary one condition at a time: executable location or tool identity.
+                    path = prefix / "bin/other" if tool == "shellcheck" else binary
+                    params, profile = self._mac_launch(tool, path)
+                    self.assertNotIn("GMP", profile)
+                    self.assertNotIn("GMP_LIB", params)
+
+    def test_redirected_or_missing_gmp_gets_no_library_access(self) -> None:
+        prefix = self.home / "brew"
+        binary = prefix / "Cellar/shellcheck/0.12.0/bin/shellcheck"
+        link = prefix / "opt/gmp"
+        link.parent.mkdir(parents=True)
+        other = prefix / "Cellar/other/6.3.0/lib/libgmp.10.dylib"
+        other.parent.mkdir(parents=True)
+        other.touch()
+        keg = prefix / "Cellar/gmp/6.3.0"
+        keg.mkdir(parents=True)
+        with patch.dict(prepare.__globals__, HOMEBREW_PREFIXES=(prefix,)):
+            for target in ("../Cellar/other/6.3.0", "../Cellar/gmp/6.3.0"):
+                link.symlink_to(target)
+                self.assertNotIn("GMP", self._mac_launch("shellcheck", binary)[1])
+                link.unlink()
+            link.symlink_to("../Cellar/gmp/6.3.0")
+            (keg / "lib").symlink_to(other.parent)
+            self.assertNotIn("GMP", self._mac_launch("shellcheck", binary)[1])
+            (keg / "lib").unlink()
+            (keg / "lib").mkdir()
+            (keg / "lib/libgmp.10.dylib").symlink_to(other)
+            self.assertNotIn("GMP", self._mac_launch("shellcheck", binary)[1])
 
 
 if __name__ == "__main__":

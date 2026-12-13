@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import zipfile
 
 ECOSYSTEMS = ("Go", "npm", "PyPI")
 TOOLS = ("gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose")
+HOMEBREW_PREFIXES = (Path("/opt/homebrew"), Path("/usr/local"))
 WEEK = 7 * 86400
 
 
@@ -176,8 +178,7 @@ MAC_PROFILE = """
     (literal (param "TOOL"))
     (subpath "/usr/lib") (subpath "/System/Library")
     (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib")
-    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
-    (regex #"^/(opt/homebrew|usr/local)/Cellar/[^/]+/[^/]+/lib/"))
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld"))
 (allow file-read* (literal "/dev/null") (literal "/dev/urandom")
     (literal "/dev/random") (literal "/dev/zero")
     (subpath (param "INPUT")))
@@ -185,6 +186,35 @@ MAC_PROFILE = """
 (allow file-read* file-write* (subpath (param "TEMP")))
 (allow file-write-data (literal "/dev/null"))
 """
+
+
+def _shellcheck_gmp(binary: Path) -> dict[str, str]:
+    """Pin Homebrew ShellCheck's GMP dependency without following arbitrary links."""
+    # The launcher supplies the resolved executable, so the prefix and Cellar
+    # are already canonical. Only opt/gmp itself should be a symlink.
+    prefix = next((p for p in HOMEBREW_PREFIXES if binary.is_relative_to(p)), None)
+    if prefix is None or not re.fullmatch(r"Cellar/shellcheck/[^/]+/bin/shellcheck",
+                                          str(binary.relative_to(prefix))):
+        return {}
+    link = prefix / "opt/gmp"
+    try:
+        if not stat.S_ISDIR(link.parent.lstat().st_mode):
+            return {}
+        target = link.readlink()
+        if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:_[0-9]+)?", target.name):
+            return {}
+        keg = prefix / "Cellar/gmp" / target.name
+        if target not in (Path("../Cellar/gmp") / target.name, keg):
+            return {}
+        for directory in (keg.parent, keg, keg / "lib"):
+            if not stat.S_ISDIR(directory.lstat().st_mode):
+                return {}
+        library = keg / "lib/libgmp.10.dylib"
+        if not stat.S_ISREG(library.lstat().st_mode):
+            return {}
+    except OSError:
+        return {}
+    return {"GMP_LINK": str(link), "GMP_LIB": str(library)}
 
 
 def mac_scanner(command, binary):
@@ -214,6 +244,13 @@ def mac_scanner(command, binary):
                 (temp / "bench/.env").touch()
         elif tool == "gitleaks":
             inputs = ["rules.toml", "empty.ignore"]
+        elif tool == "shellcheck":
+            # dyld reads the opt symlink. Only its validated Cellar file may be mapped.
+            gmp = _shellcheck_gmp(binary)
+            if gmp:
+                params.update(gmp)
+                profile += '(allow file-read* (literal (param "GMP_LINK")))\n'
+                profile += '(allow file-read* file-map-executable (literal (param "GMP_LIB")))\n'
         elif tool == "trivy":
             shutil.copytree(database("trivy"), cache / "trivy/policy", symlinks=True)
         elif tool == "osv-scanner":
