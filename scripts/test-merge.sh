@@ -8,7 +8,7 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
-cp merge.sh scripts/merge_guard.py scripts/compose_policy.py "$temp"
+cp merge.sh scripts/merge_guard.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
 # These shell fixtures simulate scanner exits and reports. Only replace the
 # sandbox in the disposable copy. test-scanner-isolation.py tests real bwrap.
 sed -i 's/result = isolated_scanner(command)/result = subprocess.run(command, capture_output=True)/' "$temp/merge_guard.py"
@@ -52,7 +52,7 @@ cd "$temp"
   test "$(git rev-parse :file)" = "$(git rev-parse "$tip:file")"
   grep -q "$tip" "$MERGE_LOG"
 )
-export PATH="$temp:$PATH" TMPDIR="$temp"
+export MERGE_OFFLINE_CACHE=1 PATH="$temp:$PATH" TMPDIR="$temp"
 export XDG_CACHE_HOME="$temp/cache" TRIVY_CACHE_DIR="$temp/cache/trivy"
 python3 -I - <<'CACHE'
 from pathlib import Path
@@ -198,11 +198,11 @@ git remote set-url origin "$url"
 git remote add upstream "$temp/upstream"
 git switch -qc custom
 mkdir -p scripts
-cp ../merge_guard.py ../compose_policy.py scripts/
+cp ../merge_guard.py ../scanner_support.py ../compose_policy.py scripts/
 cp ../merge.sh .
 echo custom > feature
 touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
-git add merge.sh feature scripts/merge_guard.py scripts/compose_policy.py docker-compose*.yml
+git add merge.sh feature scripts/merge_guard.py scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
 base=$(git rev-parse HEAD)
@@ -247,7 +247,7 @@ reject 'Save staged'
 mv unsaved ../
 git switch -q main
 mkdir -p scripts
-cp ../merge_guard.py ../compose_policy.py scripts/
+cp ../merge_guard.py ../scanner_support.py ../compose_policy.py scripts/
 cp ../merge.sh .
 if ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Switch to custom' ../log
@@ -286,7 +286,7 @@ done
 RESULT=auth_fail reject 'Codex preflight failed [codex-auth]'
 RESULT=github_fail reject 'GitHub authentication failed'
 touch -t 200101010101 "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
-reject 'Security or regression check failed'
+reject 'Go cache missing, expired or invalid'
 touch "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
 for RESULT in misconfig hostnet; do
   reject 'Fork sync blocked'

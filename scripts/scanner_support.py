@@ -1,0 +1,227 @@
+"""Trusted scanner dependencies, cache preparation and macOS isolation."""
+from datetime import datetime
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+import zipfile
+
+ECOSYSTEMS = ("Go", "npm", "PyPI")
+TOOLS = ("gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose")
+WEEK = 7 * 86400
+
+
+class SetupError(ValueError):
+    """Fixed diagnostic suitable for showing on the terminal."""
+
+
+def executable(tool):
+    if tool not in TOOLS:
+        raise SetupError("Unrecognised scanner")
+    if tool == "docker-compose":
+        for name in ("/usr/libexec/docker/cli-plugins/docker-compose",
+                     "/usr/local/lib/docker/cli-plugins/docker-compose",
+                     "/Applications/Docker.app/Contents/Resources/cli-plugins/docker-compose",
+                     "/opt/homebrew/lib/docker/cli-plugins/docker-compose"):
+            if os.access(name, os.X_OK) and Path(name).is_file():
+                return name
+    return shutil.which(tool)
+
+
+def dependencies():
+    if sys.platform not in ("linux", "darwin"):
+        raise SetupError("Scanner isolation requires Linux or macOS.")
+    if os.geteuid() == 0:
+        raise SetupError("Run scanner checks as an unprivileged user.")
+    sandbox = "/usr/bin/sandbox-exec" if sys.platform == "darwin" else "/usr/bin/bwrap"
+    missing = [tool for tool in TOOLS if not executable(tool)]
+    if not os.access(sandbox, os.X_OK):
+        missing.append(sandbox)
+    if missing:
+        hint = ("Check Homebrew PATH and Docker Compose v2. If sandbox-exec is unavailable use Linux."
+                if sys.platform == "darwin" else "Install Bubblewrap and trusted static scanners including Compose v2.")
+        raise SetupError("Missing scanner requirements: " + ", ".join(missing) + ". " + hint)
+
+
+def roots():
+    home = Path.home()
+    native = home / "Library/Caches" if sys.platform == "darwin" else home / ".cache"
+    primary = Path(os.environ.get("XDG_CACHE_HOME") or native)
+    return list(dict.fromkeys([primary, native, home / ".cache"] if sys.platform == "darwin" else [primary]))
+
+
+def locations(name):
+    bases = roots()
+    if name == "trivy":
+        explicit = os.environ.get("TRIVY_CACHE_DIR")
+        dirs = [Path(explicit)] if explicit else [base / "trivy" for base in bases]
+        return [dirs[0] / "artex-review/policy", *(base / "policy" for base in dirs)]
+    suffix = Path("osv-scalibr") / name / "all.zip"
+    return [bases[0] / "artex-review" / suffix, *(base / suffix for base in bases)]
+
+
+def validate(name, path, downloaded=False):
+    if name == "trivy":
+        stamp = json.loads((path / "metadata.json").read_bytes())["DownloadedAt"]
+        if not isinstance(stamp, str):
+            raise ValueError("invalid timestamp")
+        # Go emits nanoseconds. Python before 3.11 accepts microseconds.
+        stamp = re.sub(r"\.([0-9]{1,9})(?=Z|[+-])", lambda m: "." + m[1][:6].ljust(6, "0"), stamp)
+        date = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if not date.tzinfo or not any(p.is_file() for p in (path / "content").rglob("*.rego")):
+            raise ValueError("missing checks")
+        modified = date.timestamp()
+    else:
+        modified = path.stat().st_mtime
+        with zipfile.ZipFile(path) as archive:
+            if not archive.filelist or (downloaded and
+                    (not any(f.filename.endswith(".json") for f in archive.filelist) or archive.testzip())):
+                raise ValueError("invalid archive")
+    if not 0 <= time.time() - modified <= WEEK:
+        raise ValueError("expired or future timestamp")
+
+
+def database(name):
+    for path in locations(name):
+        try:
+            validate(name, path)
+            return path.resolve()
+        except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile):
+            continue
+    raise SetupError(f"{name} cache missing, expired or invalid. Run ./merge.sh --check-scanners.")
+
+
+def refresh(name):
+    # Only replace the managed copy. Never overwrite the operator's native cache.
+    target = locations(name)[0]
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as folder:
+        stage = Path(folder).resolve()
+        if name == "trivy":
+            (stage / "empty").mkdir()
+            env = {"HOME": str(stage), "PATH": "/usr/bin:/bin"}
+            for key in ("HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR"):
+                if key in os.environ:
+                    env[key] = os.environ[key]
+            subprocess.run([str(Path(executable("trivy")).resolve()), "config", "--disable-telemetry",
+                            "--cache-dir", str(stage), "empty"], cwd=stage, env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, check=True, timeout=300)
+            source = stage / "policy"
+        else:
+            source = stage / "all.zip"
+            url = f"https://storage.googleapis.com/osv-vulnerabilities/{name}/all.zip"
+            with urllib.request.urlopen(url, timeout=90) as response, source.open("xb") as stream:
+                if response.geturl() != url or response.status != 200:
+                    raise ValueError("unexpected OSV response")
+                while chunk := response.read(1024 * 1024):
+                    if stream.tell() + len(chunk) > 1024**3:
+                        raise ValueError("oversize database")
+                    stream.write(chunk)
+        validate(name, source, downloaded=True)
+        if name == "trivy" and target.exists():
+            old = stage / "previous"
+            target.rename(old)
+            try:
+                source.rename(target)
+            except OSError:
+                old.rename(target)
+                raise
+        else:
+            source.replace(target)
+
+
+def prepare(record, online):
+    dependencies()
+    if any(not path.is_absolute() for key in (*ECOSYSTEMS, "trivy") for path in locations(key)):
+        raise SetupError("Set absolute cache paths for XDG_CACHE_HOME and TRIVY_CACHE_DIR.")
+    for name in (*ECOSYSTEMS, "trivy"):
+        record("checking-cache", database=name)
+        try:
+            database(name)
+        except SetupError:
+            if not online or os.environ.get("MERGE_OFFLINE_CACHE") == "1":
+                raise
+            print(f"Refreshing missing, invalid or stale {name} cache.", file=sys.stderr)
+            record("preflight", value="refresh-" + name)
+            try:
+                refresh(name)
+                database(name)
+            except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile,
+                    subprocess.SubprocessError, http.client.HTTPException) as exc:
+                service = "Trivy checks registry" if name == "trivy" else "storage.googleapis.com"
+                raise SetupError(f"{name} refresh failed ({type(exc).__name__}). Check {service}, cache permissions and disk space.") from None
+
+
+# Paths are sandbox parameters, never interpolated into profile source.
+# Each scanner sees a private working area and only its own inputs.
+MAC_PROFILE = """
+(version 1)
+(deny default)
+(deny network*)
+(allow process-exec (literal (param "TOOL")))
+(allow sysctl-read)
+(allow file-read-metadata (literal "/"))
+(allow file-read* file-map-executable
+    (literal (param "TOOL"))
+    (subpath "/usr/lib") (subpath "/System/Library")
+    (regex #"^/(opt/homebrew|usr/local)/Cellar/[^/]+/[^/]+/lib/"))
+(allow file-read* (literal "/dev/null") (literal "/dev/urandom")
+    (literal "/dev/random") (literal "/dev/zero")
+    (subpath (param "INPUT")))
+(deny file-read* (subpath (param "GIT")))
+(allow file-read* file-write* (subpath (param "TEMP")))
+(allow file-write-data (literal "/dev/null"))
+"""
+
+
+def mac_scanner(command, binary):
+    tool = command[0]
+    candidate = Path("candidate").resolve(strict=True)
+    args = list(command[1:])
+    with tempfile.TemporaryDirectory(prefix="artex-scan-") as folder:
+        work = Path(folder).resolve()
+        temp = work / "tmp"
+        temp.mkdir()
+        home = work / "home"
+        home.mkdir()
+        cache = home / "Library/Caches"
+        cache.mkdir(parents=True)
+        env = {"HOME": str(home), "TMPDIR": str(temp), "XDG_CACHE_HOME": str(cache),
+               "TRIVY_CACHE_DIR": str(cache / "trivy"), "PATH": "/usr/bin:/bin"}
+        params = {"TOOL": str(binary), "INPUT": str(candidate), "GIT": str(candidate / ".git"),
+                  "TEMP": str(temp), "HOME": str(home)}
+        profile = MAC_PROFILE + '(allow file-read* (subpath (param "HOME")))\n'
+        inputs = []
+        if tool == "docker-compose":
+            env.update(POSTGRES_PASSWORD="fixture", ARTEX_RUNNER_TOKEN="fixture",
+                       ARTEX_DOCKER_SOCK="/run/fixture.sock")
+            if "--project-directory" in args:
+                args[args.index("--project-directory") + 1] = str(temp)
+                (temp / "bench").mkdir()
+                (temp / "bench/.env").touch()
+        elif tool == "gitleaks":
+            inputs = ["rules.toml", "empty.ignore"]
+        elif tool == "trivy":
+            shutil.copytree(database("trivy"), cache / "trivy/policy", symlinks=True)
+        elif tool == "osv-scanner":
+            inputs = ["osv.toml"]
+            for name in ECOSYSTEMS:
+                dest = cache / "osv-scalibr" / name / "all.zip"
+                dest.parent.mkdir(parents=True)
+                shutil.copyfile(database(name), dest)
+        for i, name in enumerate(inputs):
+            params[f"FILE{i}"] = str(Path(name).resolve(strict=True))
+            profile += f'(allow file-read* (literal (param "FILE{i}")))\n'
+        argv = ["/usr/bin/sandbox-exec"]
+        for key, value in params.items():
+            argv.extend(["-D", key + "=" + value])
+        return subprocess.run([*argv, "-p", profile, str(binary), *args], env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=600)

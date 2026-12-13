@@ -11,6 +11,7 @@ workflow, script and dependency manifest changes. See the
 
 | Command | Effect |
 | --- | --- |
+| `./merge.sh --check-scanners` | Check dependencies, refresh missing or stale caches and start each scanner in isolation. No Codex, Git sync or repository scan. |
 | `./merge.sh --check-codex` | Test only the live Codex preflight. No scanner, fetch, sync, commit or push. |
 | `./merge.sh --audit-only` | Check the current commit without fetching or applying fixes. |
 | `./merge.sh --dry-run` | Fetch and review the proposed merge, including repairs, inside the disposable clone. Fail if the fork and upstream have diverged. |
@@ -106,18 +107,25 @@ It performs no builds, repairs, merges or runtime tests. Exit 0 means no
 open scanner findings, 1 means findings remain and 2 means an incomplete
 check, including a blocked secrets check. Treat all nonzero exits as failures.
 
-Both this command and the merge workflow now require unprivileged Linux
-user namespaces, Bubblewrap at `/usr/bin/bwrap` with `--disable-userns`,
-and standalone statically linked scanner binaries in trusted PATH directories.
-Each scanner gets a separate network namespace, a clean environment, a
-read-only snapshot, its own tool and required policy inputs, and temporary
-storage. Host sockets, home directories and Git metadata are excluded.
-Failure to create a sandbox stops the scan. The surrounding Git and Codex
-workflow still needs its own permissions and network access. Deployment
-continues to require a dedicated VM.
+### Scanner isolation
 
-Run `python3 -I scripts/test-scanner-isolation.py` with Python 3.11+
-and a C compiler with static libc to test the sandbox using synthetic data.
+* Linux requires unprivileged user namespaces, Bubblewrap at
+  `/usr/bin/bwrap` with `--disable-userns` and static scanner binaries.
+  Each scanner runs in its own network namespace.
+* macOS uses Apple's deprecated `/usr/bin/sandbox-exec` with a default-deny
+  profile. Network operations are denied, the candidate is read-only, Git
+  metadata is denied and filesystem writes are limited to private scratch
+  storage and the null device. The profile allows the tool and system or
+  Homebrew runtime libraries. No Docker socket or running daemon is needed.
+  This backend is experimental. Native macOS isolation requires verification
+  on your machine. If the profile or toolchain fails, use a supported Linux
+  environment. There is no unsandboxed fallback.
+
+Run `python3 -I scripts/test-scanner-isolation.py` with Python 3.11+ and a
+C compiler (static libc on Linux) to test real file and network restrictions
+with harmless fixtures. Run `python3 -I scripts/test-scanner-support.py` for
+cache and simulated platform tests. A startup check alone does not verify
+all restrictions or guarantee that a full scan will pass.
 
 ## Requirements
 
@@ -129,17 +137,34 @@ in the preview modes. Use an account authorised for that code.
 
 Install these tools on PATH from verified releases. Versions exercised on
 a small fixture were Gitleaks 8.30.1, ShellCheck 0.12.0, Trivy 0.77.0 and
-OSV-Scanner 2.7.1. The script never downloads tools or updates scanner databases.
-Keep Trivy's checks and OSV's offline databases current separately. Prepare
-the OSV cache from trusted manifests covering all ecosystems in the checkout
-using `osv-scanner scan source --offline-vulnerabilities --download-offline-databases --x-plugins lockfile --recursive PATH`.
-Preflight requires nonempty Go, npm and PyPI ZIP archives under
-`$XDG_CACHE_HOME/osv-scalibr/<ecosystem>/all.zip` and Trivy policy metadata
-and Rego checks under `$TRIVY_CACHE_DIR/policy`. Defaults use `~/.cache`
-and its `trivy` directory. The maximum local age is seven days. File
-modification times for OSV and the Trivy download timestamp indicate cache
-age only. They cannot prove upstream freshness, authenticity or coverage of
-every manifest. Refresh from trusted sources, including any new ecosystems.
+OSV-Scanner 2.7.1. Also provide the standalone Compose v2 executable.
+On macOS, Homebrew packages include `shellcheck gitleaks trivy osv-scanner
+docker-compose`. Ensure the binaries are on PATH. Tools are never installed
+automatically.
+
+### Scanner databases
+
+Run `./merge.sh --check-scanners` before the first dry run. Normal, audit
+and dry runs perform the same database preparation before the Codex probe.
+A cold cache requires several hundred MiB and can take several minutes.
+The individual scanners run offline. Only the separate preparation step
+downloads scanner data. It uses fixed HTTPS OSV URLs for Go, npm and PyPI
+and invokes Trivy on an empty directory to fetch checks. This step never
+uses a candidate manifest. Trivy fallback to embedded checks alone fails
+validation. Failed downloads stop the review.
+
+* Linux defaults to `~/.cache`. macOS checks `~/Library/Caches` and
+  `~/.cache`. An absolute `XDG_CACHE_HOME` selects the primary cache.
+* OSV archives use `osv-scalibr/<ecosystem>/all.zip`. Trivy uses
+  `trivy/policy` or `$TRIVY_CACHE_DIR/policy`. Refreshed copies go into a
+  separate `artex-review` subdirectory of the primary cache and Trivy cache
+  respectively. Valid managed copies take precedence over existing caches.
+* Only use trusted cache locations. ZIP modification times and Trivy's
+  download timestamp must be within seven days. Freshness cannot establish
+  authenticity or complete coverage.
+* `MERGE_OFFLINE_CACHE=1 ./merge.sh --check-scanners` prohibits refresh.
+  The standalone Python `offline` command never downloads databases.
+  Other merge stages still need GitHub and Codex connectivity.
 
 ## Troubleshooting Codex on macOS and Linux
 
@@ -165,9 +190,8 @@ interpretations of the CLI error, which can vary by version.
 | `codex-reply` | The reply contained unexpected data. Retry the check. |
 | `codex-command` | The CLI failed without a recognised cause. Check `codex --version` and the recorded exit code. |
 
-The standalone probe can run on macOS. The full workflow still requires
-Linux scanner isolation, including for dry runs. A successful probe does
-not authorise a merge or establish that the scanner or GitHub checks pass.
+A successful probe does not authorise a merge or establish that scanner
+or GitHub checks pass.
 
 Each run requests a short live response from Codex before cloning. Normal
 mode also checks GitHub CLI authentication and runs scanners against the

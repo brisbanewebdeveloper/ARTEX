@@ -1,7 +1,6 @@
 """Trusted side of merge.sh. Never import or execute modules from the candidate."""
 import ast
 import contextlib
-from datetime import datetime
 import zipfile
 import hashlib
 import json
@@ -9,7 +8,6 @@ import os
 import re
 from pathlib import Path
 import runpy
-import shutil
 import signal
 import subprocess
 import sys
@@ -17,6 +15,8 @@ import tempfile
 import time
 
 
+SUPPORT = runpy.run_path(str(Path(__file__).resolve().with_name("scanner_support.py")))
+SetupError = SUPPORT["SetupError"]
 POLICY = runpy.run_path(str(Path(__file__).resolve().with_name("compose_policy.py")))
 
 
@@ -80,12 +80,13 @@ def isolated_scanner(command):
     if os.geteuid() == 0:
         raise ValueError("Run offline checks as an unprivileged user")
     tool = command[0]
-    executable = ("/usr/libexec/docker/cli-plugins/docker-compose" if tool == "docker-compose"
-                  else shutil.which(tool))
-    if not executable or tool not in {"gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose"}:
-        raise ValueError("Missing scanner")
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    trivy = Path(os.environ.get("TRIVY_CACHE_DIR") or cache / "trivy")
+    executable = SUPPORT["executable"](tool)
+    if not executable:
+        raise SetupError("Missing scanner " + tool)
+    if sys.platform == "darwin":
+        return SUPPORT["mac_scanner"](command, Path(executable).resolve())
+    if sys.platform != "linux":
+        raise SetupError("Unsupported scanner platform")
     argv = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--new-session",
             "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
             "--setenv", "HOME", "/tmp", "--setenv", "XDG_CACHE_HOME", "/cache",
@@ -104,12 +105,12 @@ def isolated_scanner(command):
         for name in ("rules.toml", "empty.ignore"):
             argv += ["--ro-bind", name, "/work/" + name]
     elif tool == "trivy":
-        argv += ["--ro-bind", str(trivy / "policy"), "/cache/trivy/policy"]
+        argv += ["--ro-bind", str(SUPPORT["database"]("trivy")), "/cache/trivy/policy"]
     elif tool == "osv-scanner":
         argv += ["--ro-bind", "osv.toml", "/work/osv.toml"]
         for ecosystem in ("Go", "npm", "PyPI"):
             db = "osv-scalibr/" + ecosystem + "/all.zip"
-            argv += ["--ro-bind", str(cache / db), "/cache/" + db]
+            argv += ["--ro-bind", str(SUPPORT["database"](ecosystem)), "/cache/" + db]
     return subprocess.run([*argv, "--", *command], env={}, stdin=subprocess.DEVNULL,
                           capture_output=True, timeout=600)
 
@@ -118,7 +119,7 @@ def run(command, allowed=(0,)):
     record("running", tool=command[0])
     result = isolated_scanner(command)
     if result.returncode not in allowed:
-        raise ValueError("Scanner or sandbox failed")
+        raise SetupError(f"{command[0]} failed in isolation (exit {result.returncode}). Check scanner versions and sandbox support.")
     return result.returncode, json.loads(result.stdout)
 
 
@@ -624,26 +625,8 @@ def codex_check(directory, status):
     return 1
 
 
-def preflight():
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    policy = Path(os.environ.get("TRIVY_CACHE_DIR") or cache / "trivy") / "policy"
-    for ecosystem in ("Go", "npm", "PyPI"):
-        record("checking-cache", database=ecosystem)
-        db = cache / "osv-scalibr" / ecosystem / "all.zip"
-        with zipfile.ZipFile(db) as archive:
-            if not archive.namelist() or not 0 <= time.time() - db.stat().st_mtime <= 7 * 86400:
-                raise ValueError("Empty or stale OSV cache")
-    record("checking-cache", database="trivy")
-    metadata = json.loads((policy / "metadata.json").read_bytes())
-    downloaded = metadata["DownloadedAt"]
-    if not isinstance(downloaded, str):
-        raise ValueError("Invalid Trivy download time")
-    stamp = datetime.fromisoformat(downloaded.replace("Z", "+00:00"))
-    if stamp.tzinfo is None:
-        raise ValueError("Missing Trivy time zone")
-    age = time.time() - stamp.timestamp()
-    if not 0 <= age <= 7 * 86400 or not any((policy / "content").rglob("*.rego")):
-        raise ValueError("Missing or stale Trivy checks")
+def preflight(online=False):
+    SUPPORT["prepare"](record, online)
     record("cache", result="passed")
     Path("review-schema.json").write_text(json.dumps(schema()))
 
@@ -678,7 +661,7 @@ def export_reports(path):
             lines.append(f"- {kind} — {event['value']}")
         elif kind in ("gitleaks", "static-regression", "cache", "check-failed", "checking-cache", "running"):
             lines.append(f"- {kind} — " + str(event.get("result") or event.get("database")
-                                               or event.get("tool") or event.get("stage")))
+                                               or event.get("tool") or event.get("error") or event.get("stage")))
     (directory / "summary.md").write_text("\n".join(lines) + "\n")
     print("Review summary", directory / "summary.md", file=sys.stderr)
 
@@ -688,6 +671,9 @@ if __name__ == "__main__":
     if task == "offline":
         try:
             sys.exit(offline())
+        except SetupError as error:
+            print(f"Offline check incomplete. {error}", file=sys.stderr)
+            sys.exit(2)
         except (ValueError, TypeError, KeyError, OSError, zipfile.BadZipFile,
                 subprocess.SubprocessError) as error:
             print("Offline check incomplete. Check scanner isolation, databases and inputs.",
@@ -698,8 +684,19 @@ if __name__ == "__main__":
     if task == "run":
         sys.exit(supervise(params))
     try:
-        if task == "preflight":
-            preflight()
+        if task in ("preflight", "check-scanners"):
+            preflight(online=True)
+            if task == "check-scanners":
+                Path("candidate").mkdir()
+                Path("empty.ignore").touch()
+                Path("osv.toml").touch()
+                Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
+                for tool in SUPPORT["TOOLS"]:
+                    option = "version" if tool == "docker-compose" else "--version"
+                    record("running", tool=tool)
+                    if isolated_scanner([tool, option]).returncode:
+                        raise SetupError(f"{tool} could not start in isolation. Check the tool and sandbox.")
+                print("Scanner caches and isolated tool startup checks passed. No repository scan or merge performed.")
         elif task == "verdict":
             verdict(*params)
         elif task == "secrets":
@@ -708,6 +705,9 @@ if __name__ == "__main__":
             scan(*params)
         else:
             raise ValueError("Unknown task")
+    except SetupError as error:
+        record("check-failed", stage=task, error=str(error))
+        sys.exit(f"Security or regression check failed. {error}")
     except (zipfile.BadZipFile, ValueError, KeyError, TypeError, OSError, SyntaxError, subprocess.SubprocessError) as error:
         record("check-failed", stage=task, error=type(error).__name__)
         sys.exit("Security or regression check failed. Verify the tools, reports and offline databases.")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ./merge.sh [--check-codex | --push | --dry-run | --audit-only] [--max-iterations N]
+# ./merge.sh [--check-scanners | --check-codex | --push | --dry-run | --audit-only] [--max-iterations N]
 # Normal mode updates the GitHub fork and local main BEFORE security review.
 # --push controls only publication of custom. Requires authenticated gh and Codex.
 # Text conflicts and by default up to five defensive fixes are attempted automatically.
@@ -243,8 +243,15 @@ PROMPT
 }
 
 main(){
-  local push=no root base url tip candidate name email guard tool parents
+  local push=no root base url tip candidate name email guard parents
   local mode=merge limit=5 scratch=$MERGE_SCRATCH
+  if [[ ${1:-} == --check-scanners ]]; then
+    [[ $# == 1 ]] || die "--check-scanners must be used alone."
+    event mode check-scanners
+    guard=$PWD/scripts/merge_guard.py
+    (cd "$scratch" && python3 -I "$guard" check-scanners)
+    return
+  fi
   if [[ ${1:-} == --check-codex ]]; then
     [[ $# == 1 ]] || die "--check-codex must be used alone."
     event mode check-codex
@@ -263,7 +270,7 @@ main(){
         shift
         [[ ${1:-} =~ ^([1-9]|1[0-9]|20)$ ]] || die "Expected 1–20 iterations."
         limit=$1 ;;
-      *) die "Usage: ./merge.sh [--check-codex | --push | --audit-only | --dry-run] [--max-iterations N]" ;;
+      *) die "Usage: ./merge.sh [--check-scanners | --check-codex | --push | --audit-only | --dry-run] [--max-iterations N]" ;;
     esac
     shift
   done
@@ -274,9 +281,6 @@ main(){
   guard=$root/scripts/merge_guard.py
   base=$(git rev-parse HEAD)
   event base "$base"
-  for tool in codex shellcheck gitleaks trivy osv-scanner; do
-    command -v "$tool" >/dev/null || { event failure "missing-$tool"; die "Missing required tool $tool"; }
-  done
   event preflight scanner-cache
   (cd "$scratch" && python3 -I "$guard" preflight)
   check_codex
