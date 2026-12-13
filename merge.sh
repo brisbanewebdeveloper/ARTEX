@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ./merge.sh [--push | --dry-run | --audit-only] [--max-iterations N]
+# ./merge.sh [--check-codex | --push | --dry-run | --audit-only] [--max-iterations N]
 # Normal mode updates the GitHub fork and local main BEFORE security review.
 # --push controls only publication of custom. Requires authenticated gh and Codex.
 # Text conflicts and by default up to five defensive fixes are attempted automatically.
@@ -26,10 +26,19 @@ ask_codex(){
   local output=$1
   shift
   (
-    cd "$scratch"
+    cd "$scratch" || exit 1
     codex exec --ephemeral --ignore-user-config --skip-git-repo-check \
       -c 'model_reasoning_effort="xhigh"' --sandbox read-only "$@" --output-last-message "$output" - >"$scratch/codex.log" 2>&1
   )
+}
+
+check_codex(){
+  local status=0
+  event preflight codex-auth
+  command -v codex >/dev/null || { event failure missing-codex; die "Missing required tool codex"; }
+  ask_codex "$scratch/ready" <<< 'Reply exactly READY without using tools.' || status=$?
+  python3 -I "$guard" codex-check "$scratch" "$status" || exit 1
+  event preflight codex-ready
 }
 
 # Network fetches can use the operator's credential helper. Tree operations
@@ -236,6 +245,14 @@ PROMPT
 main(){
   local push=no root base url tip candidate name email guard tool parents
   local mode=merge limit=5 scratch=$MERGE_SCRATCH
+  if [[ ${1:-} == --check-codex ]]; then
+    [[ $# == 1 ]] || die "--check-codex must be used alone."
+    event mode check-codex
+    guard=$PWD/scripts/merge_guard.py
+    check_codex
+    printf 'Codex preflight passed. No merge or scanner checks performed.\n'
+    return 0
+  fi
   while (( $# )); do
     case "$1" in
       --push) push=yes ;;
@@ -246,7 +263,7 @@ main(){
         shift
         [[ ${1:-} =~ ^([1-9]|1[0-9]|20)$ ]] || die "Expected 1–20 iterations."
         limit=$1 ;;
-      *) die "Usage: ./merge.sh [--push | --audit-only | --dry-run] [--max-iterations N]" ;;
+      *) die "Usage: ./merge.sh [--check-codex | --push | --audit-only | --dry-run] [--max-iterations N]" ;;
     esac
     shift
   done
@@ -262,11 +279,7 @@ main(){
   done
   event preflight scanner-cache
   (cd "$scratch" && python3 -I "$guard" preflight)
-  event preflight codex-auth
-  ask_codex "$scratch/ready" <<< 'Reply exactly READY without using tools.' &&
-    [[ $(cat "$scratch/ready") == READY ]] ||
-    { event failure codex-preflight; die "Codex preflight failed. Check sign-in, model access and network."; }
-  event preflight codex-ready
+  check_codex
   touch "$scratch/seen" "$scratch/issues"
   (
     name=preview email=preview@localhost

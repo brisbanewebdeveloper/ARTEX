@@ -11,6 +11,7 @@ workflow, script and dependency manifest changes. See the
 
 | Command | Effect |
 | --- | --- |
+| `./merge.sh --check-codex` | Test only the live Codex preflight. No scanner, fetch, sync, commit or push. |
 | `./merge.sh --audit-only` | Check the current commit without fetching or applying fixes. |
 | `./merge.sh --dry-run` | Fetch and review the proposed merge, including repairs, inside the disposable clone. Fail if the fork and upstream have diverged. |
 | `./merge.sh` | Sync the GitHub fork, fast-forward local main and apply approved changes to local custom. |
@@ -139,6 +140,34 @@ and its `trivy` directory. The maximum local age is seven days. File
 modification times for OSV and the Trivy download timestamp indicate cache
 age only. They cannot prove upstream freshness, authenticity or coverage of
 every manifest. Refresh from trusted sources, including any new ecosystems.
+
+## Troubleshooting Codex on macOS and Linux
+
+Run `./merge.sh --check-codex` by itself from the trusted checkout. It sends
+the same fixed READY request as the merge through stdin from a private
+temporary directory. It uses the same read-only sandbox, ignored user
+configuration, xhigh reasoning and last-message file. A successful CLI exit
+and a single READY response are required. Surrounding spaces, tabs and
+line endings are tolerated. A warning on stderr alone does not fail the test.
+
+The diagnostic writes a report under `.git/merge-reports`. The script keeps
+only a fixed failure category and CLI exit code for a failed probe. Raw CLI
+logs and replies stay in the disposable directory. Categories are best-effort
+interpretations of the CLI error, which can vary by version.
+
+| Category | Check |
+| --- | --- |
+| `codex-auth` | Sign in again with `codex login` on the machine running the script. |
+| `codex-options` | Compare `codex exec --help` with the options above and update the CLI if needed. |
+| `codex-model`, `codex-access`, `codex-limit` | Check the default model, reasoning support, account permissions and quota. |
+| `codex-network` | Check connectivity, proxy settings and trusted certificates. |
+| `codex-storage`, `codex-output` | Check write access to Codex state, available temporary space and last-message support. |
+| `codex-reply` | The reply contained unexpected data. Retry the check. |
+| `codex-command` | The CLI failed without a recognised cause. Check `codex --version` and the recorded exit code. |
+
+The standalone probe can run on macOS. The full workflow still requires
+Linux scanner isolation, including for dry runs. A successful probe does
+not authorise a merge or establish that the scanner or GitHub checks pass.
 
 Each run requests a short live response from Codex before cloning. Normal
 mode also checks GitHub CLI authentication and runs scanners against the

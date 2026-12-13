@@ -43,7 +43,7 @@ def supervise(args):
 
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix="artex-merge-") as scratch:
-        env = dict(os.environ, MERGE_SCRATCH=scratch)
+        env = dict(os.environ, MERGE_SCRATCH=str(Path(scratch).resolve()))
         proc = subprocess.Popen(["bash", "-c", 'source ./merge.sh; main "$@"', "merge-worker", *args],
                                 env=env, start_new_session=True)
         try:
@@ -571,6 +571,59 @@ def verdict(path, commit, phase, count):
     print(effective, fingerprint(json.dumps(sorted(f["id"] for f in safe))))
 
 
+def codex_check(directory, status):
+    """Classify the fixed READY probe. Never print the CLI log or reply."""
+    scratch = Path(directory)
+    reply = scratch / "ready"
+    if status == 0:
+        try:
+            with reply.open("rb") as stream:
+                data = stream.read(257)
+        except OSError:
+            data = b""
+        if len(data) <= 256 and data.strip(b" \t\r\n") == b"READY":
+            return 0
+        if not data:
+            reason, hint = "output", "No readable last message. Check temporary storage and --output-last-message support."
+        else:
+            reason, hint = "reply", "Expected only READY in the last message. Retry ./merge.sh --check-codex."
+    else:
+        try:
+            with (scratch / "codex.log").open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 65536))
+                log = stream.read().decode("utf-8", "replace").lower()
+        except OSError:
+            log = ""
+        # Prefer the final error over earlier model refresh warnings.
+        rules = (
+            ("auth", r"401 unauthorized|access token could not be refreshed|authentication token|please (?:sign|log) in|not logged in|invalid api key",
+             "Authentication failed. Sign in again with codex login on this machine."),
+            ("options", r"unexpected argument|unrecognized (?:argument|option)|unknown (?:flag|option)|found argument .*wasn't expected",
+             "Unsupported CLI option. Check codex --version and codex exec --help."),
+            ("model", r"model.*(?:not supported|not found|does not exist|unavailable)|reasoning.effort.*(?:unsupported|invalid|not supported)|unsupported value.*xhigh|do not have access to (?:the )?model",
+             "Check model access and support for xhigh reasoning with --ignore-user-config."),
+            ("storage", r"read-only file system|permission denied|no space left|failed to write|operation not permitted",
+             "Check permissions and space for Codex state and temporary files."),
+            ("network", r"timed out|timeout|connection (?:failed|refused|reset)|dns error|error sending request|certificate verify failed",
+             "Check connectivity, proxy settings and TLS certificates."),
+            ("limit", r"429 too many requests|usage limit|rate limit|quota exceeded",
+             "Check quota and rate limits before retrying."),
+            ("access", r"403 forbidden|access denied",
+             "Check account, organization and provider access."),
+        )
+        reason, hint = "command", "Check codex --version and retry ./merge.sh --check-codex."
+        for line in reversed(log.splitlines()):
+            match = next(((code, message) for code, pattern, message in rules
+                          if re.search(pattern, line)), None)
+            if match:
+                reason, hint = match
+                break
+    code = "codex-" + reason
+    record("failure", value=code, exit_code=status)
+    print(f"Codex preflight failed [{code}] (CLI exit {status}). {hint}", file=sys.stderr)
+    return 1
+
+
 def preflight():
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     policy = Path(os.environ.get("TRIVY_CACHE_DIR") or cache / "trivy") / "policy"
@@ -640,6 +693,8 @@ if __name__ == "__main__":
             print("Offline check incomplete. Check scanner isolation, databases and inputs.",
                   type(error).__name__, file=sys.stderr)
             sys.exit(2)
+    if task == "codex-check":
+        sys.exit(codex_check(params[0], int(params[1])))
     if task == "run":
         sys.exit(supervise(params))
     try:

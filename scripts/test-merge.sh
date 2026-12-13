@@ -106,7 +106,20 @@ exec > "$2"
 echo "${prompt%%$'\n'*}" >> "$TMPDIR/calls"
 case "$prompt" in
   'Reply exactly READY'*)
-    [[ $RESULT != auth_fail ]] || exit 1
+    case "$RESULT" in
+      auth_fail) echo '401 Unauthorized PRIVATE_CANARY' >&2; exit 1 ;;
+      network) echo 'request timed out PRIVATE_CANARY' >&2; exit 1 ;;
+      model) echo 'model not supported PRIVATE_CANARY' >&2; exit 1 ;;
+      options) echo 'unexpected argument PRIVATE_CANARY' >&2; exit 2 ;;
+      storage) echo 'Read-only file system PRIVATE_CANARY' >&2; exit 1 ;;
+      limit) echo '429 Too Many Requests PRIVATE_CANARY' >&2; exit 1 ;;
+      access) echo '403 Forbidden PRIVATE_CANARY' >&2; exit 1 ;;
+      command) echo READY; echo 'PRIVATE_CANARY' >&2; exit 1 ;;
+      output) exit 0 ;;
+      reply) echo 'READY PRIVATE_CANARY'; exit 0 ;;
+      nul) printf 'READY\0'; exit 0 ;;
+      crlf) printf ' READY\r\n'; exit 0 ;;
+    esac
     echo READY
     exit 0 ;;
   'Task: conflicts'*)
@@ -207,6 +220,28 @@ reject(){
   test "$(remote custom)" = "$base"
 }
 export RESULT=pass
+# A live-style check uses the same stdin and output file as a normal run.
+before=$(git show-ref)
+mkdir "$temp/temp space"
+ln -s "$temp/temp space" "$temp/alias"
+TMPDIR="$temp/alias" RESULT=crlf ./merge.sh --check-codex >../log 2>&1 || { cat ../log; exit 1; }
+grep -q 'Codex preflight passed' ../log
+if ./merge.sh --check-codex --push >../log 2>&1; then exit 1; fi
+for failure in auth_fail network model options storage limit access command output reply nul; do
+  if RESULT=$failure ./merge.sh --check-codex >../log 2>&1; then exit 1; fi
+  case "$failure" in
+    auth_fail) code=auth ;;
+    nul) code=reply ;;
+    *) code=$failure ;;
+  esac
+  grep -Fq "[codex-$code]" ../log || { cat ../log; exit 1; }
+  summary=$(sed -n 's/^Review summary //p' ../log)
+  grep -Fq "failure — codex-$code" "$summary"
+  if grep -rFq PRIVATE_CANARY ../log .git/merge-reports; then exit 1; fi
+done
+test "$before" = "$(git show-ref)"
+test "$(remote main)" = "$original"
+test "$(remote custom)" = "$base"
 touch unsaved
 reject 'Save staged'
 mv unsaved ../
@@ -248,7 +283,7 @@ for sensitive in scripts/test-host-safety.sh deploy/helm/example.yaml .github/wo
   test "$(remote main)" = "$original"
   git -C ../upstream revert --no-edit HEAD >/dev/null
 done
-RESULT=auth_fail reject 'Codex preflight failed'
+RESULT=auth_fail reject 'Codex preflight failed [codex-auth]'
 RESULT=github_fail reject 'GitHub authentication failed'
 touch -t 200101010101 "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
 reject 'Security or regression check failed'
@@ -345,7 +380,12 @@ for report in reports:
     assert events[-1]["event"] == "complete"
     if events[-1]["result"] == "passed":
         approvals = [x["value"] for x in events if x["event"] == "approved"]
-        assert len(approvals) == 2 and approvals[0] == approvals[1]
+        if any(e["event"] == "mode" and e["value"] == "check-codex" for e in events):
+            assert not approvals
+            assert [e["event"] for e in events] == ["start", "mode", "preflight", "preflight", "complete"]
+            assert events[-2]["value"] == "codex-ready"
+        else:
+            assert len(approvals) == 2 and approvals[0] == approvals[1]
 assert {"model_verdict", "unsafe_or_final_repair", "scanner_disagreement"} <= reasons
 CHECK
 echo 'Merge checks passed'
