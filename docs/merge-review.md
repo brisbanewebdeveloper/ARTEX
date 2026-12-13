@@ -142,6 +142,21 @@ On macOS, Homebrew packages include `shellcheck gitleaks trivy osv-scanner
 docker-compose`. Ensure the binaries are on PATH. Tools are never installed
 automatically.
 
+### Troubleshooting scanner startup
+
+Run `MERGE_OFFLINE_CACHE=1 ./merge.sh --check-scanners` to reuse valid
+databases without downloading anything. On macOS, the check first launches
+`/usr/bin/true` with the same restrictions and input paths as the Gitleaks
+probe. If that fails, the scanner has not run. If it succeeds, the next
+step runs `gitleaks version` inside the sandbox. A passing system probe
+does not imply that a third-party tool can load its own libraries.
+
+The failure message includes the process status and a best-effort category.
+Only fixed descriptions appear in the report. For a macOS startup failure,
+share the category, status, `sw_vers -productVersion`, `uname -m` and
+`brew list --versions gitleaks` if installed through Homebrew. Keep the
+sandbox enabled.
+
 ### Scanner databases
 
 Run `./merge.sh --check-scanners` before the first dry run. Normal, audit

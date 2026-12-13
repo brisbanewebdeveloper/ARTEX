@@ -119,7 +119,7 @@ def run(command, allowed=(0,)):
     record("running", tool=command[0])
     result = isolated_scanner(command)
     if result.returncode not in allowed:
-        raise SetupError(f"{command[0]} failed in isolation (exit {result.returncode}). Check scanner versions and sandbox support.")
+        raise SUPPORT["scanner_error"](command[0], result)
     return result.returncode, json.loads(result.stdout)
 
 
@@ -691,11 +691,7 @@ if __name__ == "__main__":
                 Path("empty.ignore").touch()
                 Path("osv.toml").touch()
                 Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
-                for tool in SUPPORT["TOOLS"]:
-                    option = "version" if tool == "docker-compose" else "--version"
-                    record("running", tool=tool)
-                    if isolated_scanner([tool, option]).returncode:
-                        raise SetupError(f"{tool} could not start in isolation. Check the tool and sandbox.")
+                SUPPORT["check_startup"](isolated_scanner, record)
                 print("Scanner caches and isolated tool startup checks passed. No repository scan or merge performed.")
         elif task == "verdict":
             verdict(*params)

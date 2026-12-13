@@ -168,10 +168,12 @@ MAC_PROFILE = """
 (deny network*)
 (allow process-exec (literal (param "TOOL")))
 (allow sysctl-read)
-(allow file-read-metadata (literal "/"))
+(allow file-read-metadata (literal "/") (literal (param "WORK")))
 (allow file-read* file-map-executable
     (literal (param "TOOL"))
     (subpath "/usr/lib") (subpath "/System/Library")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/usr/lib")
+    (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")
     (regex #"^/(opt/homebrew|usr/local)/Cellar/[^/]+/[^/]+/lib/"))
 (allow file-read* (literal "/dev/null") (literal "/dev/urandom")
     (literal "/dev/random") (literal "/dev/zero")
@@ -196,7 +198,7 @@ def mac_scanner(command, binary):
         cache.mkdir(parents=True)
         env = {"HOME": str(home), "TMPDIR": str(temp), "XDG_CACHE_HOME": str(cache),
                "TRIVY_CACHE_DIR": str(cache / "trivy"), "PATH": "/usr/bin:/bin"}
-        params = {"TOOL": str(binary), "INPUT": str(candidate), "GIT": str(candidate / ".git"),
+        params = {"WORK": str(Path.cwd()), "TOOL": str(binary), "INPUT": str(candidate), "GIT": str(candidate / ".git"),
                   "TEMP": str(temp), "HOME": str(home)}
         profile = MAC_PROFILE + '(allow file-read* (subpath (param "HOME")))\n'
         inputs = []
@@ -225,3 +227,58 @@ def mac_scanner(command, binary):
             argv.extend(["-D", key + "=" + value])
         return subprocess.run([*argv, "-p", profile, str(binary), *args], env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+
+
+def scanner_error(tool, result):
+    """Map process failures to fixed messages without replaying untrusted output."""
+    err = (result.stderr or b"")[-16384:].lower()
+    status = result.returncode
+    detail = f"signal {-status}" if status < 0 else f"exit {status}"
+    rules = (
+        ("profile", (b"syntax error", b"unbound variable", b"unknown operation",
+                     b"unknown filter", b"invalid profile", b"error loading profile",
+                     b"error compiling", b"invalid regex", b"unbound symbol"),
+         "The sandbox profile was rejected. Check the macOS version and profile compatibility."),
+        ("architecture", (b"bad cpu type", b"wrong architecture", b"incompatible architecture",
+                          b"exec format error"),
+         "Install a native build for the machine architecture."),
+        ("loader", (b"dyld", b"library not loaded", b"shared library", b"symbol not found"),
+         "Check the scanner's dynamic library dependencies and installation."),
+        ("options", (b"unknown flag", b"unknown command", b"unrecognized option", b"invalid option"),
+         "Check the installed scanner version and supported CLI options."),
+        ("isolation", (b"sandbox_apply", b"sandbox initialization", b"setting up uid map",
+                       b"creating new namespace", b"creating new user namespace"),
+         "The operating system refused sandbox setup. Check isolation support."),
+        ("exec", (b"execvp", b"execve", b"failed to exec", b"posix_spawn"),
+         "The sandbox could not execute the tool. Check its location and executable permissions."),
+        ("permission", (b"permission denied", b"operation not permitted", b"read-only file system"),
+         "Access was denied. Check the installation and sandbox permissions."),
+        ("runtime", (b"fatal error:", b"panic:"), "The scanner runtime failed during execution."),
+    )
+    for category, patterns, hint in rules:
+        if any(pattern in err for pattern in patterns):
+            break
+    else:
+        if b"sandbox-exec:" in err:
+            category, hint = "sandbox-exec", "The macOS sandbox launcher reported an error."
+        else:
+            category, hint = "process", "Check the tool version and sandbox compatibility."
+    return SetupError(f"{tool} failed in isolation [{category}, {detail}]. {hint}")
+
+
+def check_startup(launch, record):
+    # Independently exercise the profile, including the extra Gitleaks inputs,
+    # before attributing a problem to any third-party executable.
+    if sys.platform == "darwin":
+        record("running", tool="sandbox-exec")
+        result = mac_scanner(["gitleaks"], Path("/usr/bin/true"))
+        if result.returncode:
+            raise scanner_error("macOS sandbox probe", result)
+        record("preflight", value="macos-profile-ready")
+        print("macOS sandbox startup passed.", flush=True)
+    for tool in TOOLS:
+        option = "version" if tool in ("docker-compose", "gitleaks") else "--version"
+        record("running", tool=tool)
+        result = launch([tool, option])
+        if result.returncode:
+            raise scanner_error(tool, result)

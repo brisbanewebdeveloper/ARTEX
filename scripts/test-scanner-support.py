@@ -117,6 +117,42 @@ class SupportTests(unittest.TestCase):
             prepare(Mock(), True)
         self.assertEqual(run.call_args.args[0][-1], "empty")
 
+    def test_diagnostics_never_echo_stderr(self):
+        for message, expected in [
+            (b"sandbox-exec: syntax error", "profile"),
+            (b"sandbox-exec: execvp() of /private/tool", "exec"),
+            (b"dyld: Library not loaded", "loader"),
+            (b"bad CPU type", "architecture"),
+            (b"unknown flag: --version", "options"),
+            (b"setting up uid map: Read-only file system", "isolation"),
+            (b"operation not permitted", "permission"),
+            (b"fatal error: runtime", "runtime"),
+            (b"", "process"),
+        ]:
+            failed = subprocess.CompletedProcess([], -9, stderr=message + b" PRIVATE_CANARY")
+            error = str(support["scanner_error"]("gitleaks", failed))
+            self.assertIn(f"[{expected}, signal 9]", error)
+            self.assertNotIn("PRIVATE_CANARY", error)
+
+    def test_macos_profile_failure_stops_before_tools(self):
+        startup = support["check_startup"]
+        probe = Mock(return_value=subprocess.CompletedProcess([], 1, stderr=b"sandbox-exec: syntax error"))
+        launch = Mock()
+        with patch.object(sys, "platform", "darwin"), patch.dict(startup.__globals__, mac_scanner=probe):
+            with self.assertRaisesRegex(SetupError, "macOS sandbox probe.*profile"):
+                startup(launch, Mock())
+        probe.assert_called_once_with(["gitleaks"], Path("/usr/bin/true"))
+        launch.assert_not_called()
+
+    def test_macos_tool_failure_after_profile(self):
+        startup = support["check_startup"]
+        probe = Mock(return_value=subprocess.CompletedProcess([], 0))
+        launch = Mock(return_value=subprocess.CompletedProcess([], 1, stderr=b"dyld: missing"))
+        with patch.object(sys, "platform", "darwin"), patch.dict(startup.__globals__, mac_scanner=probe):
+            with self.assertRaisesRegex(SetupError, "gitleaks.*loader"):
+                startup(launch, Mock())
+        launch.assert_called_once_with(["gitleaks", "version"])
+
     def test_darwin_profile(self):
         with patch("subprocess.run", side_effect=FileNotFoundError) as launch, \
              patch.dict(os.environ, {"PRIVATE": "hidden"}):
