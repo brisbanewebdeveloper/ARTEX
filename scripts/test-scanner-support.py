@@ -171,6 +171,9 @@ class SupportTests(unittest.TestCase):
         for term in ("(deny default)", "(deny network*)", '(deny file-read* (subpath (param "GIT")))',
                      '(allow file-read* file-write* (subpath (param "TEMP")))'):
             self.assertIn(term, profile)
+        self.assertIn('(allow file-read-data (literal "/"))', profile)
+        self.assertNotIn('(subpath "/")', profile)
+        self.assertNotIn('(allow file-write* (literal "/"))', profile)
         self.assertNotIn("PRIVATE", launch.call_args.kwargs["env"])
         self.assertEqual(launch.call_args.kwargs["stdin"], subprocess.DEVNULL)
 

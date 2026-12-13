@@ -151,6 +151,12 @@ probe. If that fails, the scanner has not run. If it succeeds, the next
 step runs `gitleaks version` inside the sandbox. A passing system probe
 does not imply that a third-party tool can load its own libraries.
 
+On macOS 27 the system loader can abort with SIGABRT if it cannot open
+the root directory during startup. The profile grants read access to the
+literal directory `/`, which can expose top-level names. Reading files
+underneath still requires separate rules. See the
+[macOS 27.2.1 reproduction](https://github.com/openai/codex/issues/65997).
+
 The failure message includes the process status and a best-effort category.
 Only fixed descriptions appear in the report. For a macOS startup failure,
 share the category, status, `sw_vers -productVersion`, `uname -m` and

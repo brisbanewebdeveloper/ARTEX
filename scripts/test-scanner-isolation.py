@@ -13,6 +13,7 @@ from unittest.mock import patch
 guard = runpy.run_path(str(Path(__file__).with_name("merge_guard.py")))
 
 PROBE = r"""
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <errno.h>
@@ -27,6 +28,11 @@ int main(int argc, char **argv) {
     if (!access("candidate/.git/config", F_OK)) return 4;
     if (!access(argv[1], F_OK) || !access(argv[2], F_OK)) return 5;
     if (!access("/var/run/docker.sock", F_OK)) return 6;
+    int root = open("/", O_RDONLY | O_DIRECTORY);
+    if (root < 0) return 11;
+    if (openat(root, "etc/hosts", O_RDONLY) >= 0) return 12;
+    if (argv[1][0] != '/' || openat(root, argv[1] + 1, O_RDONLY) >= 0) return 13;
+    close(root);
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

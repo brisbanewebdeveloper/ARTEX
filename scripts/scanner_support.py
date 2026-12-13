@@ -162,12 +162,15 @@ def prepare(record, online):
 
 # Paths are sandbox parameters, never interpolated into profile source.
 # Each scanner sees a private working area and only its own inputs.
+# macOS 27 libignition opens the root directory during process startup.
+# Match only the directory itself. A subpath rule would expose host files.
 MAC_PROFILE = """
 (version 1)
 (deny default)
 (deny network*)
 (allow process-exec (literal (param "TOOL")))
 (allow sysctl-read)
+(allow file-read-data (literal "/"))
 (allow file-read-metadata (literal "/") (literal (param "WORK")))
 (allow file-read* file-map-executable
     (literal (param "TOOL"))
