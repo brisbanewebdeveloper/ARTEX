@@ -15,19 +15,66 @@ guard = runpy.run_path(str(Path(__file__).with_name("merge_guard.py")))
 PROBE = r"""
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <netinet/in.h>
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <net/if.h>
 #include <string.h>
+
+#ifdef __APPLE__
+static int permission_denied(int error) {
+    return error == EPERM || error == EACCES;
+}
+
+static int stat_denied(const char *path, const char *description, int optional) {
+    struct stat metadata;
+    if (stat(path, &metadata) == 0) {
+        fprintf(stderr, "macOS sandbox allowed stat of %s\n", description);
+        return 0;
+    }
+    int error = errno;
+    if (permission_denied(error) || (optional && error == ENOENT)) return 1;
+    fprintf(stderr, "macOS sandbox stat of %s failed unexpectedly with %s\n",
+            description, strerror(error));
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     if (argc != 4 || getuid() == 0 || getenv("TEST_CREDENTIAL")) return 1;
     if (access("candidate/visible", R_OK)) return 2;
     if (!access("candidate/visible", W_OK)) return 3;
+#ifdef __APPLE__
+    const char *git_config = "candidate/.git/config";
+    const char *docker_socket = "/var/run/docker.sock";
+    // F_OK can disclose existence independently of metadata and read access.
+    if (!access(git_config, F_OK) || !access(argv[1], F_OK) ||
+        !access(argv[2], F_OK) || !access(docker_socket, F_OK)) puts("f-ok-visible");
+
+    int config_fd = open(git_config, O_RDONLY);
+    if (config_fd >= 0) {
+        close(config_fd);
+        fputs("macOS sandbox allowed opening the Git config fixture for reading\n", stderr);
+        return 14;
+    }
+    int error = errno;
+    if (!permission_denied(error)) {
+        fprintf(stderr, "macOS sandbox open of the Git config fixture failed unexpectedly with %s\n",
+                strerror(error));
+        return 14;
+    }
+    if (!stat_denied(git_config, "the Git config fixture", 0)) return 4;
+    if (!stat_denied(argv[1], "the private file fixture", 0) ||
+        !stat_denied(argv[2], "the private Unix socket fixture", 0)) return 5;
+    if (!stat_denied(docker_socket, "the optional Docker socket", 1)) return 6;
+#else
     if (!access("candidate/.git/config", F_OK)) return 4;
     if (!access(argv[1], F_OK) || !access(argv[2], F_OK)) return 5;
     if (!access("/var/run/docker.sock", F_OK)) return 6;
+#endif
     int root = open("/", O_RDONLY | O_DIRECTORY);
     if (root < 0) return 11;
     if (openat(root, "etc/hosts", O_RDONLY) >= 0) return 12;
@@ -72,6 +119,9 @@ class ScannerBoundary(unittest.TestCase):
                            input=PROBE, text=True, check=True)
             with patch.dict(os.environ, PATH=tmp, TEST_CREDENTIAL="canary"):
                 result = guard["isolated_scanner"](["shellcheck", str(private), endpoint, port])
+            if sys.platform == "darwin" and result.stdout == b"f-ok-visible\n":
+                print("On macOS, F_OK revealed the existence of a protected path.",
+                      file=sys.stderr)
             self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_missing_sandbox_stops_scan(self):
