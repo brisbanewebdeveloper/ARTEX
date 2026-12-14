@@ -153,7 +153,7 @@ class SupportTests(unittest.TestCase):
                 startup(launch, Mock())
         launch.assert_called_once_with(["gitleaks", "version"])
 
-    def _mac_launch(self, tool: str, binary: Path) -> tuple[dict[str, str], str, dict[str, str]]:
+    def _mac_launch(self, tool: str, binary: Path, *args: str) -> tuple[dict[str, str], str, dict[str, str]]:
         with patch("subprocess.run", side_effect=FileNotFoundError) as launch, \
              patch.dict(os.environ, {"PRIVATE": "hidden", "PWD": str(self.root)}):
             before = Path.cwd()
@@ -163,7 +163,7 @@ class SupportTests(unittest.TestCase):
                 for name in ("rules.toml", "empty.ignore", "osv.toml"):
                     Path(name).touch()
                 with self.assertRaises(FileNotFoundError):
-                    support["mac_scanner"]([tool, "--version"], binary)
+                    support["mac_scanner"]([tool, *(args or ("--version",))], binary)
             finally:
                 os.chdir(before)
         launch.assert_called_once()
@@ -190,9 +190,16 @@ class SupportTests(unittest.TestCase):
         self.assertNotIn("GMP_LIB", params)
         self.assertNotIn("PWD", env)
 
-    def test_macos_osv_uses_real_working_directory(self) -> None:
-        _, _, env = self._mac_launch("osv-scanner", Path("/bin/osv-scanner"))
-        self.assertEqual(env.get("PWD"), str(self.home))
+    def test_macos_compose_and_osv_use_real_working_directory(self) -> None:
+        for tool, args in (
+            ("docker-compose", ("-f", "candidate/compose.yml", "config")),
+            ("docker-compose", ("--project-directory", "/tmp", "-f", "candidate/compose.bench.yml", "config")),
+            ("osv-scanner", ("--version",)),
+        ):
+            with self.subTest(tool=tool, args=args):
+                params, _, env = self._mac_launch(tool, Path("/bin") / tool, *args)
+                self.assertEqual(params["WORK"], str(self.home))
+                self.assertEqual(env.get("PWD"), params["WORK"])
 
     def test_only_homebrew_shellcheck_can_load_its_gmp(self) -> None:
         prefix = self.home / "brew"

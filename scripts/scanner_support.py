@@ -233,6 +233,9 @@ def mac_scanner(command, binary):
                "TRIVY_CACHE_DIR": str(cache / "trivy"), "PATH": "/usr/bin:/bin"}
         params = {"WORK": str(Path.cwd()), "TOOL": str(binary), "INPUT": str(candidate), "GIT": str(candidate / ".git"),
                   "TEMP": str(temp), "HOME": str(home)}
+        if tool in ("docker-compose", "osv-scanner"):
+            # Go checks PWD against the current directory before walking its parents.
+            env["PWD"] = params["WORK"]
         profile = MAC_PROFILE + '(allow file-read* (subpath (param "HOME")))\n'
         inputs = []
         if tool == "docker-compose":
@@ -254,8 +257,6 @@ def mac_scanner(command, binary):
         elif tool == "trivy":
             shutil.copytree(database("trivy"), cache / "trivy/policy", symlinks=True)
         elif tool == "osv-scanner":
-            # Go checks PWD against the current directory before walking its parents.
-            env["PWD"] = params["WORK"]
             inputs = ["osv.toml"]
             for name in ECOSYSTEMS:
                 dest = cache / "osv-scalibr" / name / "all.zip"
