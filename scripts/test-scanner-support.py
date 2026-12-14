@@ -153,9 +153,9 @@ class SupportTests(unittest.TestCase):
                 startup(launch, Mock())
         launch.assert_called_once_with(["gitleaks", "version"])
 
-    def _mac_launch(self, tool: str, binary: Path) -> tuple[dict[str, str], str]:
+    def _mac_launch(self, tool: str, binary: Path) -> tuple[dict[str, str], str, dict[str, str]]:
         with patch("subprocess.run", side_effect=FileNotFoundError) as launch, \
-             patch.dict(os.environ, {"PRIVATE": "hidden"}):
+             patch.dict(os.environ, {"PRIVATE": "hidden", "PWD": str(self.root)}):
             before = Path.cwd()
             try:
                 os.chdir(self.home)
@@ -179,14 +179,20 @@ class SupportTests(unittest.TestCase):
         self.assertNotIn("/Cellar/", profile)
         self.assertNotIn("/opt/homebrew", profile)
         self.assertNotIn("/usr/local", profile)
-        self.assertNotIn("PRIVATE", launch.call_args.kwargs["env"])
+        env = launch.call_args.kwargs["env"]
+        self.assertNotIn("PRIVATE", env)
         self.assertEqual(launch.call_args.kwargs["stdin"], subprocess.DEVNULL)
-        return dict(arg.split("=", 1) for arg in argv[2:argv.index("-p"):2]), profile
+        return dict(arg.split("=", 1) for arg in argv[2:argv.index("-p"):2]), profile, env
 
     def test_darwin_profile(self) -> None:
-        params, profile = self._mac_launch("shellcheck", Path("/bin/shellcheck"))
+        params, profile, env = self._mac_launch("shellcheck", Path("/bin/shellcheck"))
         self.assertNotIn("GMP", profile)
         self.assertNotIn("GMP_LIB", params)
+        self.assertNotIn("PWD", env)
+
+    def test_macos_osv_uses_real_working_directory(self) -> None:
+        _, _, env = self._mac_launch("osv-scanner", Path("/bin/osv-scanner"))
+        self.assertEqual(env.get("PWD"), str(self.home))
 
     def test_only_homebrew_shellcheck_can_load_its_gmp(self) -> None:
         prefix = self.home / "brew"
@@ -198,7 +204,7 @@ class SupportTests(unittest.TestCase):
         library.parent.mkdir(parents=True)
         library.touch()
         with patch.dict(prepare.__globals__, HOMEBREW_PREFIXES=(prefix,)):
-            params, profile = self._mac_launch("shellcheck", binary)
+            params, profile, _ = self._mac_launch("shellcheck", binary)
             self.assertEqual(params["GMP_LINK"], str(link))
             self.assertEqual(params["GMP_LIB"], str(library))
             self.assertEqual([line for line in profile.splitlines() if "GMP" in line], [
@@ -209,7 +215,7 @@ class SupportTests(unittest.TestCase):
                 with self.subTest(tool=tool):
                     # Vary one condition at a time: executable location or tool identity.
                     path = prefix / "bin/other" if tool == "shellcheck" else binary
-                    params, profile = self._mac_launch(tool, path)
+                    params, profile, _ = self._mac_launch(tool, path)
                     self.assertNotIn("GMP", profile)
                     self.assertNotIn("GMP_LIB", params)
 

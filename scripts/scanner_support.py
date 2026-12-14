@@ -254,6 +254,8 @@ def mac_scanner(command, binary):
         elif tool == "trivy":
             shutil.copytree(database("trivy"), cache / "trivy/policy", symlinks=True)
         elif tool == "osv-scanner":
+            # Go checks PWD against the current directory before walking its parents.
+            env["PWD"] = params["WORK"]
             inputs = ["osv.toml"]
             for name in ECOSYSTEMS:
                 dest = cache / "osv-scalibr" / name / "all.zip"
