@@ -3,6 +3,7 @@ import json
 import os
 import runpy
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -32,15 +33,15 @@ class HostMountTests(unittest.TestCase):
                    ARTEX_EGRESS_PROXY_IMAGE="")
         return json.loads(subprocess.check_output(command, cwd=self.base, env=env))
 
-    def check(self, ok=True):
+    def check(self, ok: bool = True, message: str = "Host storage check failed") -> None:
         result = subprocess.run(["python3", "-I", ROOT / "scripts/check-host-mounts.py", SOCKET],
                                 input=json.dumps(self.model), text=True, cwd=self.base,
                                 capture_output=True)
         if ok:
             self.assertEqual(result.returncode, 0, result.stderr)
         else:
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("Host storage check failed", result.stderr)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertIn(message, result.stderr)
 
     def test_no_implicit_socket(self):
         for file in ("docker-compose.yml", "docker-compose.ghcr.yml"):
@@ -70,6 +71,64 @@ class HostMountTests(unittest.TestCase):
             with self.subTest(files=files):
                 self.model = self.render(*files)
                 self.check()
+
+    def test_panel_startup_requires_isolation(self):
+        services = self.model["services"]
+        panel = services["artex"]
+        cases = [("environment", env) for env in (
+            {}, {"ARTEX_SANDBOX": "off"}, {"ARTEX_SANDBOX": " required "},
+            {"ARTEX_SANDBOX": None}, {"ARTEX_SANDBOX": True},
+            *({"ARTEX_SANDBOX": "required", "ARTEX_ALLOW_UNISOLATED": value}
+              for value in ("", "0", None)),
+        )]
+        cases.extend((key, value) for key in ("command", "entrypoint")
+                     for value in ([], "", ["other"], "other"))
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                services["artex"] = {**panel, key: value}
+                self.check(False, "Unexpected panel startup settings")
+        services["artex"] = {key: value for key, value in panel.items() if key != "environment"}
+        self.check(False, "Unexpected panel startup settings")
+        services["artex"] = {**panel, "command": None, "entrypoint": None}
+        self.check()
+
+    def test_panel_inherits_identity(self):
+        services = self.model["services"]
+        panel = services["artex"]
+        for overrides in (dict(user="0:0"), dict(user="1000:1000"), dict(user=""),
+                          dict(group_add=["1000"]), dict(runtime="other")):
+            with self.subTest(overrides=overrides):
+                services["artex"] = {**panel, **overrides}
+                self.check(False, "Unexpected panel identity override")
+
+    def test_panel_local_build_requires_reviewed_inputs(self):
+        services = self.model["services"]
+        panel = services["artex"]
+        build = panel["build"]
+        for label, change in (
+            ("image", dict(image="fixture:local")),
+            ("build omitted", dict(build=None)),
+            ("pulled local tag", dict(pull_policy="always")),
+            ("context", dict(build={**build, "context": str(self.base / "other")})),
+            ("dockerfile", dict(build={**build, "dockerfile": "Dockerfile.other"})),
+            ("stage", dict(build={**build, "target": "other"})),
+            ("unreviewed argument", dict(build={**build, "args": {"OTHER": "value"}})),
+        ):
+            with self.subTest(label=label):
+                services["artex"] = {**panel, **change}
+                self.check(False, "Unreviewed panel image" if label == "build omitted"
+                           else "Unexpected panel build source")
+        services["artex"] = {**panel, "build": {**build, "dockerfile": "Dockerfile"}}
+        self.check()
+
+    def test_panel_published_image_requires_reviewed_digest(self):
+        self.model = self.render("docker-compose.ghcr.yml")
+        panel = self.model["services"]["artex"]
+        self.check()
+        panel["image"] = panel["image"].split("@")[0]
+        self.check(False, "Unreviewed panel image")
+        panel["image"] += "@sha256:" + "0" * 64
+        self.check(False, "Unreviewed panel image")
 
     def test_compose_resource_controls(self):
         policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
@@ -324,6 +383,69 @@ class HostMountTests(unittest.TestCase):
                     """], cwd=self.base, stdin=subprocess.DEVNULL, capture_output=True,
                         env=dict(os.environ, SECURITY=security, MOUNTED=mounted, DOCKER_HOST="", DOCKER_CONTEXT=""))
                     self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+    def test_installer_and_updater_check_panel_before_build_and_startup(self):
+        # Use the shell functions and real checker. Stub the VM, engine and
+        # setup boundaries so no install, build, restart or network can occur.
+        hostguard = self.base / "internal" / "hostguard"
+        hostguard.mkdir(parents=True)
+        (hostguard / "check-vm.py").write_text("# Inert VM fixture\n")
+        scripts = self.base / "scripts"
+        scripts.mkdir()
+        for file in ("check-host-mounts.py", "compose_policy.py"):
+            shutil.copyfile(ROOT / "scripts" / file, scripts / file)
+        (self.base / ".env").touch()
+        valid = json.dumps(self.model)
+        canary = "fixture-invalid-sandbox-value-must-stay-private"
+        self.model["services"]["artex"]["environment"]["ARTEX_SANDBOX"] = canary
+        invalid = json.dumps(self.model)
+
+        for file, function in (("install.sh", "install_docker"), ("update.sh", "update_docker")):
+            functions = (ROOT / file).read_text().split('echo "====', 1)[0]
+            (self.base / "functions").write_text(functions)
+            for before, after, actions in ((invalid, valid, []),
+                                           (valid, invalid, ["build", "build-only"]),
+                                           (valid, valid, ["build", "build-only", "up"])):
+                with self.subTest(file=file, actions=actions):
+                    (self.base / "before.json").write_text(before)
+                    (self.base / "after.json").write_text(after)
+                    calls = self.base / "calls"
+                    calls.write_text("")
+                    result = subprocess.run(["bash", "-c", r"""
+                        source ./functions
+                        ensure_docker(){ :; }
+                        ensure_buildx(){ :; }
+                        ensure_docker_engine(){ :; }
+                        normalize_env(){ :; }
+                        stamp_version(){ :; }
+                        ensure_runner_token(){ :; }
+                        persist_docker_sock(){ :; }
+                        detect_compose(){ :; }
+                        docker(){ [[ $* == 'buildx version' ]]; }
+                        compose_fixture(){
+                            case "$*" in
+                                '--profile * config --format json')
+                                    if [[ -s calls ]]; then cat after.json; else cat before.json; fi ;;
+                                'build artex artex-runner') echo build >> calls ;;
+                                '--profile build-only build artex-worker artex-egress-proxy')
+                                    echo build-only >> calls ;;
+                                'up -d'|'up -d artex artex-runner') echo up >> calls ;;
+                                *) return 96 ;;
+                            esac
+                        }
+                        COMPOSE_CMD=(compose_fixture)
+                        DOCKER_SOCK_RESOLVED=$2
+                        "$1"
+                    """, "fixture", function, SOCKET], cwd=self.base, stdin=subprocess.DEVNULL,
+                        capture_output=True, text=True, timeout=10, env={"PATH": os.environ["PATH"]})
+                    if "up" in actions:
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stderr)
+                        self.assertIn("Unexpected panel startup settings", result.stderr)
+                        self.assertIn("Refusing to continue", result.stderr)
+                        self.assertNotIn(canary, result.stdout + result.stderr)
+                    self.assertEqual(calls.read_text().splitlines(), actions)
 
 
 if __name__ == "__main__":

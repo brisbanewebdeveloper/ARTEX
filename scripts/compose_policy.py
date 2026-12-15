@@ -1,4 +1,4 @@
-"""Strict release policy for resolved Compose JSON. Never emit configuration values."""
+"""Release policy and shared checks for resolved Compose JSON. Never emit values."""
 import math
 import posixpath
 import re
@@ -93,10 +93,15 @@ def _user_ids(user: object) -> Optional[Tuple[int, int]]:
     return uid, gid
 
 
-def _panel_identity_settings_valid(service: dict, identity: Tuple[int, int], worker: dict) -> bool:
+def panel_startup_valid(service: dict) -> bool:
+    """Require sandboxing and inherit the image command and entrypoint."""
     env = service.get("environment", {})
-    if (env.get("ARTEX_SANDBOX") != "required" or "ARTEX_ALLOW_UNISOLATED" in env
-            or any(service.get(key) is not None for key in ("command", "entrypoint"))):
+    return (env.get("ARTEX_SANDBOX") == "required" and "ARTEX_ALLOW_UNISOLATED" not in env
+            and all(service.get(key) is None for key in ("command", "entrypoint")))
+
+
+def _panel_identity_settings_valid(service: dict, identity: Tuple[int, int], worker: dict) -> bool:
+    if not panel_startup_valid(service):
         return False
     uid, gid = identity
     # The runner's worker identity applies even when Compose only declares an image build profile.

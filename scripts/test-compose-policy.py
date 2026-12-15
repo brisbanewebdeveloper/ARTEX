@@ -141,6 +141,7 @@ class PolicyTests(unittest.TestCase):
         for invalid in ({}, {"ARTEX_SANDBOX": "off"}, {"ARTEX_SANDBOX": None},
                         {"ARTEX_SANDBOX": " required "}, {"ARTEX_SANDBOX": True},
                         dict(environment, ARTEX_ALLOW_UNISOLATED=" 1 "),
+                        dict(environment, ARTEX_ALLOW_UNISOLATED=""),
                         dict(environment, ARTEX_ALLOW_UNISOLATED="0"),
                         dict(environment, ARTEX_ALLOW_UNISOLATED=None)):
             with self.subTest(environment=invalid):

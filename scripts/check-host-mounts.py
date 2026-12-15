@@ -1,4 +1,4 @@
-"""Check resolved Compose storage before allowing a build or service restart.
+"""Check resolved Compose startup and storage before a build or service restart.
 
 Read JSON from a pipe. Never print the model, which contains credentials.
 """
@@ -12,6 +12,8 @@ import sys
 
 
 SOCKET = "/var/run/docker.sock"
+PANEL_IMAGE = ("ghcr.io/baarai/artex:0.7.1@sha256:"
+               "4ff590c3234af26bfcfe0854456c5a99f19d66b81ba3c8853b3282a41f69c436")
 # The installer uses Python isolated mode, which excludes sibling imports.
 POLICY = runpy.run_path(str(Path(__file__).resolve().with_name("compose_policy.py")))
 VOLUMES = {
@@ -79,8 +81,34 @@ def check_firewall(model, env):
         refuse("Invalid firewall DNS setting")
 
 
+def check_panel(service: dict, base: Path) -> None:
+    """Limit inherited identity to the reviewed educational Compose inputs."""
+    if not POLICY["panel_startup_valid"](service):
+        refuse("Unexpected panel startup settings")
+    if any(service.get(key) is not None for key in ("user", "group_add", "runtime")):
+        refuse("Unexpected panel identity override")
+
+    build = service.get("build")
+    if build is None:
+        if service.get("image") != PANEL_IMAGE:
+            refuse("Unreviewed panel image")
+        return
+
+    args = build.get("args", {})
+    # A pull of the mutable local tag could substitute a different image.
+    if (service.get("image") != "artex:local" or build.get("context") != str(base)
+            or build.get("dockerfile", "Dockerfile") != "Dockerfile"
+            or service.get("pull_policy", "missing") not in ("missing", "if_not_present", "never", "build")
+            or set(build) - {"context", "dockerfile", "args"}
+            or not isinstance(args, dict) or set(args) - {"ARTEX_VERSION", "ARTEX_REVISION"}
+            or any(not isinstance(value, str) for value in args.values())):
+        refuse("Unexpected panel build source")
+
+
 def check(model, socket, base):
-    runner = model["services"]["artex-runner"]
+    services = model["services"]
+    check_panel(services["artex"], base)
+    runner = services["artex-runner"]
     env = runner.get("environment", {})
     # Do not accept alternate engine endpoints, loader variables or shell
     # startup settings in the service that holds the engine socket.
