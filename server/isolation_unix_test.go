@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -115,12 +117,22 @@ func TestCheckIsolationReportsEachExposure(t *testing.T) {
 }
 
 func TestSecretOpenFailureReportsUnexpectedError(t *testing.T) {
-	link := filepath.Join(t.TempDir(), "key")
-	if err := os.Symlink(link, link); err != nil {
-		t.Fatal(err)
+	root := t.TempDir()
+	absent := filepath.Join(root, "not-created")
+	for _, tc := range []struct{ name, target string }{
+		{"loop", filepath.Join(root, "loop")},
+		{"dangling", absent},
+	} {
+		link := filepath.Join(root, tc.name)
+		if err := os.Symlink(tc.target, link); err != nil {
+			t.Fatal(err)
+		}
+		if msg := secretOpenFailure("probe", link); msg != "probe could not verify read isolation for a protected path" {
+			t.Fatalf("unexpected diagnostic for %s symlink: %q", tc.name, msg)
+		}
 	}
-	if msg := secretOpenFailure("probe", link); !strings.HasPrefix(msg, "probe could not check "+link) {
-		t.Fatalf("unexpected diagnostic for a symlink loop: %q", msg)
+	if msg := secretOpenFailure("probe", absent); msg != "" {
+		t.Fatalf("first-start absence was reported as a failure: %q", msg)
 	}
 }
 
@@ -131,6 +143,103 @@ func TestSecretOpenFailureDetectsReadableKeyDir(t *testing.T) {
 	}
 	if msg := secretOpenFailure("Bash", dir); !strings.Contains(msg, "Bash opened "+dir+" for reading (mode=d") {
 		t.Fatalf("unexpected diagnostic for readable key dir: %q", msg)
+	}
+}
+
+func TestIsolationFailsWhenDirectoryWriteCheckIsInconclusive(t *testing.T) {
+	root := t.TempDir()
+	absent := filepath.Join(root, "not-created")
+	loop := filepath.Join(root, "loop")
+	if err := os.Symlink(loop, loop); err != nil {
+		t.Fatal(err)
+	}
+	dangling := filepath.Join(root, "dangling")
+	if err := os.Symlink(absent, dangling); err != nil {
+		t.Fatal(err)
+	}
+	const diagnostic = "Bash could not verify write isolation for a protected directory"
+	for _, tc := range []struct {
+		name string
+		dir  string
+	}{
+		{"missing required directory", absent},
+		{"symlink loop", loop},
+		{"dangling symlink", dangling},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failures := checkIsolationAsExecutor(isolationProbeSpec{Unwritable: []string{tc.dir}})
+			if !hasFailure(failures, diagnostic) {
+				t.Fatal("expected an inconclusive write check to fail verification")
+			}
+		})
+	}
+}
+
+func TestDirectoryCreationDenialRequiresPermissionOrReadOnlyFilesystem(t *testing.T) {
+	for _, tc := range []struct {
+		err  syscall.Errno
+		want bool
+	}{
+		{syscall.EACCES, true},
+		{syscall.EPERM, true},
+		{syscall.EROFS, true},
+		{syscall.ENOENT, false},
+		{syscall.ENOSPC, false},
+		{syscall.EIO, false},
+	} {
+		err := &fs.PathError{Op: "open", Path: "synthetic", Err: tc.err}
+		if got := directoryCreationDenied(err); got != tc.want {
+			t.Errorf("confirmed denial for %v = %t, want %t", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestServerProcFailsWhenIsolationCannotBeVerified(t *testing.T) {
+	proc := t.TempDir()
+	const pid = 123
+	if got := serverProcFailures(proc, pid); len(got) != 1 || got[0] != "Bash could not verify server process isolation through procfs" {
+		t.Fatal("expected absent procfs to be inconclusive")
+	}
+	if err := os.Mkdir(filepath.Join(proc, "self"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	server := filepath.Join(proc, "123")
+	if err := os.Mkdir(server, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(server, "mem"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := serverProcFailures(proc, pid)
+	if len(got) != 2 || got[0] != "Bash could not verify isolation of server process environ" || !hasFailure(got, "Bash can read the server's ") {
+		t.Fatalf("expected one inconclusive and one exposed procfs entry, got %q", got)
+	}
+}
+
+func TestPasswordlessDatabaseRequiresConfirmedAuthenticationDenial(t *testing.T) {
+	passwordDenied := &pgconn.PgError{Code: "28P01"}
+	authDenied := &pgconn.PgError{Code: "28000"}
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"session opened", nil, false},
+		{"invalid password", passwordDenied, true},
+		{"wrapped authentication denial", fmt.Errorf("startup: %w", authDenied), true},
+		{"all attempts denied", errors.Join(passwordDenied, fmt.Errorf("fallback: %w", authDenied)), true},
+		{"mixed errors nested under a wrapper", fmt.Errorf("connect: %w", errors.Join(passwordDenied, context.DeadlineExceeded)), false},
+		{"connection refused", syscall.ECONNREFUSED, false},
+		{"lookup failure", &net.DNSError{Err: "synthetic lookup failure"}, false},
+		{"unrelated PostgreSQL rejection", &pgconn.PgError{Code: "3D000"}, false},
+		{"text mentioning a denial", errors.New("28P01"), false},
+		{"typed nil PostgreSQL error", (*pgconn.PgError)(nil), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := databaseAuthenticationDenied(tc.err); got != tc.want {
+				t.Fatalf("confirmed denial = %t, want %t", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -223,6 +332,17 @@ func TestParentReplaceable(t *testing.T) {
 	}
 }
 
+func TestReplaceableDirFailsWhenParentCannotBeChecked(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "parent")
+	if err := os.WriteFile(parent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dirs := []string{filepath.Join(parent, "protected")}
+	if got := replaceableDirFailures(dirs, 10001, 10001); len(got) != 1 || got[0] != "could not verify an isolation directory's parent" {
+		t.Fatal("expected a parent verification failure")
+	}
+}
+
 // A skill tree is judged from owners and mode bits: an entry the executor owns, or
 // can write through its group or as other, is reported; a symlink by its target.
 // Runs without root: the test user stands in for the executor or for root.
@@ -273,6 +393,39 @@ func TestSkillTreeFailures(t *testing.T) {
 	}
 	if got := skillTreeFailures(filepath.Join(root, "absent"), me, me); got != nil {
 		t.Fatalf("a missing skill directory: %q", got)
+	}
+}
+
+func TestSkillTreeFailsWhenAnEntryCannotBeChecked(t *testing.T) {
+	root := t.TempDir()
+	link := filepath.Join(root, "linked")
+	if err := os.Symlink(filepath.Join(root, "missing"), link); err != nil {
+		t.Fatal(err)
+	}
+	other := uint32(os.Getuid()) + 54321
+	for _, path := range []string{root, link} {
+		if got := skillTreeFailures(path, other, other); len(got) != 1 || got[0] != "could not verify the skill tree" {
+			t.Fatal("expected a skill tree verification failure")
+		}
+	}
+}
+
+func TestSkillTreeChecksChildrenOfASymlinkedRoot(t *testing.T) {
+	root := t.TempDir()
+	entry := filepath.Join(root, "skill.md")
+	if err := os.WriteFile(entry, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(entry, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "skills")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	other := uint32(os.Getuid()) + 54321
+	if got := skillTreeFailures(link, other, other); len(got) != 1 || !hasFailure(got, "writable by others") {
+		t.Fatal("expected the writable child of the symlink target to fail verification")
 	}
 }
 

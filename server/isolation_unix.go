@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/traffic"
@@ -230,19 +232,23 @@ func configDir(configPath string) string {
 // directories themselves; their parents are checked here from the owners and mode
 // bits, since a sticky world-writable parent such as /tmp is writable yet safe.
 func replaceableDirFailures(dirs []string, execUID, execGID uint32) []string {
+	const uncheckedParent = "could not verify an isolation directory's parent"
 	var failures []string
 	for _, dir := range dirs {
 		abs, err := filepath.Abs(dir)
 		if err != nil {
+			failures = append(failures, uncheckedParent)
 			continue
 		}
 		parent := filepath.Dir(abs)
 		fi, err := os.Stat(parent)
-		if err != nil {
+		if err != nil || !fi.IsDir() {
+			failures = append(failures, uncheckedParent)
 			continue
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
 		if !ok {
+			failures = append(failures, uncheckedParent)
 			continue
 		}
 		if why := parentReplaceable(fi.Mode(), st.Uid, st.Gid, execUID, execGID); why != "" {
@@ -274,27 +280,38 @@ const skillTreeMaxFailures = 20
 // update_skill_file need (intercept/persistence.go). It decides from the owners and
 // mode bits, without writing anything: an entry owned by the executor uid, or
 // writable by the executor gid or by others, is reported. A symlink is judged by its
-// target and not descended. The probe checks the directory itself for writes and
-// replaceableDirFailures its parent.
+// target and not descended unless it is the configured root. The probe checks the
+// directory itself for writes and replaceableDirFailures its parent.
 func skillTreeFailures(root string, execUID, execGID uint32) []string {
+	const uncheckedTree = "could not verify the skill tree"
 	if root == "" {
 		return nil
 	}
-	if _, err := os.Stat(root); err != nil {
+	info, err := os.Lstat(root)
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
-	var failures []string
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	if err != nil {
+		return []string{uncheckedTree}
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		root, err = filepath.EvalSymlinks(root)
 		if err != nil {
-			return nil
+			return []string{uncheckedTree}
+		}
+	}
+	var failures []string
+	err = filepath.WalkDir(root, func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
 		}
 		fi, err := os.Stat(path)
 		if err != nil {
-			return nil
+			return err
 		}
 		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok {
-			return nil
+		if !ok || (path == root && !fi.IsDir()) {
+			return fs.ErrInvalid
 		}
 		if why := normaTaskDirExecWrite(fi.Mode().Perm(), st.Uid, st.Gid, execUID, execGID); why != "" {
 			failures = append(failures, fmt.Sprintf("an agent process can change the skill entry %s, bypassing the skill approval: %s", path, why))
@@ -304,24 +321,37 @@ func skillTreeFailures(root string, execUID, execGID uint32) []string {
 		}
 		return nil
 	})
+	if err != nil {
+		failures = append(failures, uncheckedTree)
+	}
 	return failures
+}
+
+// A missing path can be normal before the server creates it. A dangling link
+// at that path does not establish absence.
+func isolationPathAbsent(path string, err error) bool {
+	if !errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	_, err = os.Lstat(path)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // secretOpenFailure checks the open under the caller's identity. Inspect the
 // descriptor so the diagnostic describes the object at the time of the probe.
 func secretOpenFailure(actor, path string) string {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
-	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+	if errors.Is(err, fs.ErrPermission) || isolationPathAbsent(path, err) {
 		return ""
 	}
 	if err != nil {
-		return fmt.Sprintf("%s could not check %s: %v", actor, path, err)
+		return fmt.Sprintf("%s could not verify read isolation for a protected path", actor)
 	}
 	defer f.Close()
 	msg := fmt.Sprintf("%s opened %s for reading", actor, path)
 	info, err := f.Stat()
 	if err != nil {
-		return fmt.Sprintf("%s (stat failed: %v)", msg, err)
+		return fmt.Sprintf("%s (metadata unavailable)", msg)
 	}
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		return fmt.Sprintf("%s (mode=%s uid=%d gid=%d)", msg, info.Mode(), st.Uid, st.Gid)
@@ -417,23 +447,19 @@ func checkIsolationAsExecutor(spec isolationProbeSpec) []string {
 			failures = append(failures, failure)
 		}
 	}
-	if spec.ServerPID > 0 {
-		if _, err := os.Stat("/proc/self"); err == nil {
-			for _, name := range []string{"environ", "mem"} {
-				path := "/proc/" + strconv.Itoa(spec.ServerPID) + "/" + name
-				if f, err := os.Open(path); err == nil {
-					f.Close()
-					fail("Bash can read the server's %s", path)
-				}
-			}
-		}
+	if runtime.GOOS == "linux" && spec.ServerPID > 0 {
+		failures = append(failures, serverProcFailures("/proc", spec.ServerPID)...)
 	}
 	for _, dir := range spec.Unwritable {
-		if f, err := os.CreateTemp(dir, ".artex-isolation-probe-*"); err == nil {
+		f, err := os.CreateTemp(dir, ".artex-isolation-probe-*")
+		switch {
+		case err == nil:
 			name := f.Name()
 			f.Close()
 			os.Remove(name)
 			fail("Bash can create files in %s", dir)
+		case !directoryCreationDenied(err):
+			fail("Bash could not verify write isolation for a protected directory")
 		}
 	}
 	for _, kv := range os.Environ() {
@@ -444,11 +470,57 @@ func checkIsolationAsExecutor(spec isolationProbeSpec) []string {
 	}
 	for i := range spec.DB {
 		db := &spec.DB[i]
-		if err := connectWithoutPassword(db); err == nil {
+		err := connectWithoutPassword(db)
+		switch {
+		case err == nil:
 			fail("Bash opened a database session as %q on %s:%d without the server's password", db.User, db.Host, db.Port)
+		case !databaseAuthenticationDenied(err):
+			fail("Bash could not verify passwordless database access was denied for target %d", i+1)
 		}
 	}
 	return failures
+}
+
+func directoryCreationDenied(err error) bool {
+	return errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.EROFS)
+}
+
+func serverProcFailures(proc string, serverPID int) []string {
+	if info, err := os.Stat(filepath.Join(proc, "self")); err != nil || !info.IsDir() {
+		return []string{"Bash could not verify server process isolation through procfs"}
+	}
+	var failures []string
+	for _, name := range []string{"environ", "mem"} {
+		path := filepath.Join(proc, strconv.Itoa(serverPID), name)
+		f, err := os.Open(path)
+		switch {
+		case err == nil:
+			f.Close()
+			failures = append(failures, fmt.Sprintf("Bash can read the server's %s", path))
+		case !errors.Is(err, fs.ErrPermission):
+			failures = append(failures, fmt.Sprintf("Bash could not verify isolation of server process %s", name))
+		}
+	}
+	return failures
+}
+
+// pgx can join errors from several connection attempts. Each must establish a
+// PostgreSQL authentication denial for the check to pass.
+func databaseAuthenticationDenied(err error) bool {
+	switch err := err.(type) {
+	case *pgconn.PgError:
+		return err != nil && (err.Code == "28P01" || err.Code == "28000")
+	case interface{ Unwrap() []error }:
+		causes := err.Unwrap()
+		for _, cause := range causes {
+			if !databaseAuthenticationDenied(cause) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	default:
+		return err != nil && databaseAuthenticationDenied(errors.Unwrap(err))
+	}
 }
 
 // connectWithoutPassword tries a session on the server's database with its user
