@@ -21,6 +21,7 @@ class PolicyTests(unittest.TestCase):
         self.service = dict(user="1000:1000", read_only=True, cap_drop=["ALL"],
                             security_opt=["no-new-privileges:true"], cpus=1,
                             mem_limit="67108864", pids_limit=64,
+                            environment={"ARTEX_SANDBOX": "required"},
                             volumes=[self.volume, self.marker])
         self.model = dict(name="test", services={"artex": self.service},
                           volumes={"data": {"name": "test_data"}})
@@ -82,19 +83,19 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.service["volumes"] = [self.volume, self.marker, extra]
                 self.assertEqual(self.rules(), {"CP-001"})
-        self.service["environment"] = {"DOCKER_HOST": "fixture"}
+        self.service["environment"]["DOCKER_HOST"] = "fixture"
         self.assertEqual(self.rules(), {"CP-001", "CP-002"})
 
     def test_service_controls(self):
         cases = {
             "CP-001": [dict(volumes=[dict(type="bind", source="/etc", target="/etc", read_only=True)]),
                        dict(volumes=[dict(type="volume", target="/tmp")]), dict(volumes_from=["other"])],
-            "CP-002": [dict(use_api_socket=True), dict(environment={"DOCKER_HOST": "hidden"}),
+            "CP-002": [dict(use_api_socket=True),
+                       dict(environment={"ARTEX_SANDBOX": "required", "DOCKER_HOST": "fixture"}),
                        dict(volumes=[dict(type="bind", source="/run/docker.sock", target="/other")])],
             "CP-003": [dict(network_mode="host"), dict(pid="host"), dict(ipc="host"), dict(uts="host")],
             "CP-004": [dict(privileged=True), dict(devices=["other"]), dict(post_start=[{}]),
                        dict(build={"network": "host"}), dict(build={"entitlements": ["security.insecure"]})],
-            "CP-005": [dict(user=v) for v in ("", "0", "0:100", "100:0", "root", "00:00", "4294967295:1")],
             "CP-006": [dict(cap_add=["NET_ADMIN"]), dict(cap_drop=[]), dict(security_opt=[]),
                        dict(security_opt=["no-new-privileges:true", "seccomp:unconfined"])],
             "CP-007": [dict(read_only=False)],
@@ -106,6 +107,61 @@ class PolicyTests(unittest.TestCase):
                 with self.subTest(rule=rule, change=change):
                     self.model["services"]["artex"] = {**self.service, **change}
                     self.assertIn(rule, self.rules())
+
+    def test_requires_explicit_non_root_numeric_ids(self):
+        invalid_users = (None, True, 1000, ["1:1"], "", "0", "0:100", "100:0", "root",
+                         "00:00", "1000", "-1:2", "1:+2", "1:2 ", "１:2", "1:2:3",
+                         "2147483648:1", "1:2147483648", "4294967295:1")
+        for name, volumes in (("artex", [self.volume, self.marker]), ("artex-worker", [self.volume])):
+            service = {**self.service, "volumes": volumes}
+            self.model["services"] = {name: service}
+            for user in invalid_users:
+                with self.subTest(service=name, user=user):
+                    service["user"] = user
+                    self.assertEqual(list(policy["violations"](self.model)), [("CP-005", name)])
+            del service["user"]
+            self.assertEqual(list(policy["violations"](self.model)), [("CP-005", name)])
+            service["user"] = "1:2147483647"
+            self.assertEqual(self.rules(), set())
+
+    def test_panel_ids_must_differ_from_executor_and_worker(self):
+        services = self.model["services"]
+        for profiles in ([], ["build-only"]):
+            services["artex-worker"] = dict(self.service, user="2000:3000", profiles=profiles,
+                                            volumes=[self.volume])
+            for user in ("10001:10001", "10001:1000", "1000:10001", "2000:3000", "2000:4000", "4000:3000"):
+                with self.subTest(profiles=profiles, user=user):
+                    self.service["user"] = user
+                    self.assertEqual(list(policy["violations"](self.model)), [("CP-005", "artex")])
+            self.service["user"] = "3000:2000"
+            self.assertEqual(self.rules(), set())
+
+    def test_panel_requires_explicit_sandbox_without_development_escape(self):
+        environment = {"ARTEX_SANDBOX": "required"}
+        for invalid in ({}, {"ARTEX_SANDBOX": "off"}, {"ARTEX_SANDBOX": None},
+                        {"ARTEX_SANDBOX": " required "}, {"ARTEX_SANDBOX": True},
+                        dict(environment, ARTEX_ALLOW_UNISOLATED=" 1 "),
+                        dict(environment, ARTEX_ALLOW_UNISOLATED="0"),
+                        dict(environment, ARTEX_ALLOW_UNISOLATED=None)):
+            with self.subTest(environment=invalid):
+                self.service["environment"] = invalid
+                self.assertEqual(self.rules(), {"CP-005"})
+        del self.service["environment"]
+        self.assertEqual(self.rules(), {"CP-005"})
+        self.service["environment"] = environment
+        self.assertEqual(self.rules(), set())
+
+    def test_panel_rejects_command_and_entrypoint_overrides(self):
+        for field in ("command", "entrypoint"):
+            for value in ([], "", ["other"], "other"):
+                with self.subTest(field=field, value=value):
+                    self.service[field] = value
+                    self.assertEqual(self.rules(), {"CP-005"})
+            self.service[field] = None
+            self.assertEqual(self.rules(), set())
+        del self.service["user"]
+        self.service["command"] = ["other"]
+        self.assertEqual(list(policy["violations"](self.model)), [("CP-005", "artex")])
 
     def test_network_aliases(self):
         for network in (dict(external=True), dict(name="host"), dict(driver="macvlan")):

@@ -2,7 +2,7 @@
 import math
 import posixpath
 import re
-from typing import Optional
+from typing import Optional, Tuple
 
 BASE = "docker-compose.yml"
 STANDALONE = (BASE, "docker-compose.ghcr.yml", "docker-compose.bench.yml")
@@ -14,12 +14,14 @@ SERVICES = {"artex", "artex-runner", "artex-worker", "artex-egress-proxy", "post
 VM_APPROVAL_SERVICES = {"artex", "artex-runner", "postgres", "ghidra", "egress-guard"}
 VM_APPROVAL_SOURCE = "/etc/artex/isolated-vm"
 VM_APPROVAL_TARGET = "/run/artex-isolated-vm"
+DEFAULT_EXECUTOR_IDENTITY = (10001, 10001)  # server/execpriv.go
+RUNTIME_WORKER_IDENTITY = (10001, 10001)  # sandbox/types.go
 RULES = {
     "CP-001": "Host, inherited, anonymous or unmanaged storage",
     "CP-002": "Container engine access or socket mapping",
     "CP-003": "Host or shared namespaces or unapproved network driver",
     "CP-004": "Privileged service, device, hook or build entitlement",
-    "CP-005": "Explicit non-root numeric UID and GID required",
+    "CP-005": "Non-root numeric identity or panel isolation settings failed review",
     "CP-006": "Drop ALL capabilities and enable no-new-privileges",
     "CP-007": "Read-only root filesystem required",
     "CP-008": "Positive CPU, memory and process limits required",
@@ -82,6 +84,26 @@ def vm_approval_problem(name: str, service: dict) -> Optional[str]:
     return None
 
 
+def _user_ids(user: object) -> Optional[Tuple[int, int]]:
+    if not isinstance(user, str) or not re.fullmatch(r"[1-9][0-9]{0,9}:[1-9][0-9]{0,9}", user):
+        return None
+    uid, gid = map(int, user.split(":"))
+    if max(uid, gid) > 2147483647:
+        return None
+    return uid, gid
+
+
+def _panel_identity_settings_valid(service: dict, identity: Tuple[int, int], worker: dict) -> bool:
+    env = service.get("environment", {})
+    if (env.get("ARTEX_SANDBOX") != "required" or "ARTEX_ALLOW_UNISOLATED" in env
+            or any(service.get(key) is not None for key in ("command", "entrypoint"))):
+        return False
+    uid, gid = identity
+    # The runner's worker identity applies even when Compose only declares an image build profile.
+    other_identities = (DEFAULT_EXECUTOR_IDENTITY, RUNTIME_WORKER_IDENTITY, _user_ids(worker.get("user")))
+    return all(uid != other[0] and gid != other[1] for other in other_identities if other is not None)
+
+
 def violations(model):
     """Only accept normalized 'compose config --format json' models."""
     services = model["services"]
@@ -124,9 +146,9 @@ def violations(model):
                 or build.get("network") == "host" or build.get("entitlements")
                 or build.get("privileged") or build.get("ssh") or build.get("secrets")):
             yield "CP-004", name
-        user = service.get("user", "")
-        if (not re.fullmatch(r"[1-9][0-9]{0,9}:[1-9][0-9]{0,9}", user)
-                or any(int(n) > 2147483647 for n in user.split(":"))):
+        identity = _user_ids(service.get("user"))
+        if (identity is None or (name == "artex" and not _panel_identity_settings_valid(
+                service, identity, services.get("artex-worker", {})))):
             yield "CP-005", name
         if (set(service.get("cap_drop", [])) != {"ALL"} or service.get("cap_add")
                 or set(service.get("security_opt", [])) != {"no-new-privileges:true"}):

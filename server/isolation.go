@@ -16,13 +16,9 @@ import (
 // file tools cannot read the secrets. EnforceIsolation then decides the start:
 //
 //   - The self-test passes: the server starts isolated.
-//   - Linux with the privilege drop on (the server is root, as in the Docker image):
-//     isolation is expected there and the self-test shows it is broken, so the start
-//     stops. The development escape -dev-insecure-no-isolation, off by default, lets
-//     it go on degraded.
-//   - Anywhere else (not Linux, the server is not root, or -exec-uid=-1): isolation
-//     cannot be built on that host, so the server starts degraded without any flag.
-//     The systemd unit (non-root), dev.sh, Windows and macOS start as before.
+//   - The self-test fails: the server stops on every platform, including when the
+//     privilege drop is unavailable. An explicit ARTEX_ALLOW_UNISOLATED=1 or
+//     -dev-insecure-no-isolation permits a degraded start for development only.
 //
 // A degraded start logs a warning banner that says what is exposed, and reports the
 // state in GET /api/health to a signed-in caller, which the web UI shows as a

@@ -56,11 +56,13 @@ Run `python3 -IB scripts/test-compose-policy.py` for policy regression tests.
 | CP-002 | No container engine socket, API socket injection or engine environment settings. |
 | CP-003 | No host or shared namespaces, external networks or custom network drivers. |
 | CP-004 | No privileged services, device grants, lifecycle hooks or privileged build settings. |
-| CP-005 | Explicit positive numeric UID and GID. |
+| CP-005 | Require an explicit positive numeric UID and GID. The panel must use a different UID and GID from the executor and worker, require sandboxing and preserve the reviewed startup settings. |
 | CP-006 | Drop all capabilities, add none and enforce no new privileges. |
 | CP-007 | Read-only container root filesystem. |
 | CP-008 | Positive CPU, memory and process limits. |
 | CP-009 | Only reviewed Compose inputs and service names. |
+
+CP-005 checks the rendered Compose configuration. Both the default executor and the runtime worker use `10001:10001`, and a declared `artex-worker` identity adds a separate comparison even in the `build-only` profile. A matching UID or GID is enough to block the panel. The panel must declare `ARTEX_SANDBOX=required`, omit `ARTEX_ALLOW_UNISOLATED`, and inherit the image command and entrypoint. A pass covers the declarations only. Runtime identity, access to panel secrets and deployment eligibility require independent verification.
 
 The panel, runner, PostgreSQL, Ghidra and egress guard each require exactly one read-only bind from `/etc/artex/isolated-vm` to `/run/artex-isolated-vm` when present. Use long syntax with `create_host_path: false`. No other service may use this exception. The release and installer checks require the rendered model to preserve the explicit Boolean `false`. Renderers that omit `bind` or `create_host_path` fail this check. The guest check must independently verify virtualization and the administrator-owned file. The panel and runner also check the mounted file at startup. A valid declaration alone cannot establish VM isolation or authorise deployment.
 
