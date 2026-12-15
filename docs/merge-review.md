@@ -52,7 +52,7 @@ Run `python3 -IB scripts/test-compose-policy.py` for policy regression tests.
 
 | Rule | Required outcome |
 | --- | --- |
-| CP-001 | Only project-scoped named local volumes. No bind mounts, inherited storage, driver options or extra filesystem mounts. |
+| CP-001 | Require project-scoped named local volumes for storage. The only permitted bind is the VM approval file described below. Reject inherited storage, driver options and extra filesystem mounts. |
 | CP-002 | No container engine socket, API socket injection or engine environment settings. |
 | CP-003 | No host or shared namespaces, external networks or custom network drivers. |
 | CP-004 | No privileged services, device grants, lifecycle hooks or privileged build settings. |
@@ -62,11 +62,9 @@ Run `python3 -IB scripts/test-compose-policy.py` for policy regression tests.
 | CP-008 | Positive CPU, memory and process limits. |
 | CP-009 | Only reviewed Compose inputs and service names. |
 
-These are release requirements. They include build-only profiles and reject
-even read-only approval bind mounts. Inherited failures are counted once per
-rule and service in each base configuration. Policy findings are unrated
-blockers, separate from Trivy severity ratings. A configuration check cannot
-prove that code never contacts an engine over the network.
+The panel, runner, PostgreSQL, Ghidra and egress guard each require exactly one read-only bind from `/etc/artex/isolated-vm` to `/run/artex-isolated-vm` when present. Use long syntax with `create_host_path: false`. No other service may use this exception. The release and installer checks require the rendered model to preserve the explicit Boolean `false`. Renderers that omit `bind` or `create_host_path` fail this check. The guest check must independently verify virtualization and the administrator-owned file. The panel and runner also check the mounted file at startup. A valid declaration alone cannot establish VM isolation or authorise deployment.
+
+These release requirements include build-only profiles. Inherited failures are counted once per rule and service in each base configuration. Policy findings are unrated blockers, separate from Trivy severity ratings. A configuration check cannot prove that code never contacts an engine over the network.
 
 ### Resource limits
 

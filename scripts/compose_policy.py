@@ -1,6 +1,8 @@
 """Strict release policy for resolved Compose JSON. Never emit configuration values."""
 import math
+import posixpath
 import re
+from typing import Optional
 
 BASE = "docker-compose.yml"
 STANDALONE = (BASE, "docker-compose.ghcr.yml", "docker-compose.bench.yml")
@@ -9,6 +11,9 @@ OVERLAYS = tuple(f"docker-compose.{name}.yml" for name in
 FILES = STANDALONE + OVERLAYS
 SERVICES = {"artex", "artex-runner", "artex-worker", "artex-egress-proxy", "postgres",
             "egress-guard", "ghidra", "artex-bench"}
+VM_APPROVAL_SERVICES = {"artex", "artex-runner", "postgres", "ghidra", "egress-guard"}
+VM_APPROVAL_SOURCE = "/etc/artex/isolated-vm"
+VM_APPROVAL_TARGET = "/run/artex-isolated-vm"
 RULES = {
     "CP-001": "Host, inherited, anonymous or unmanaged storage",
     "CP-002": "Container engine access or socket mapping",
@@ -38,6 +43,45 @@ def managed(model, name):
             and volume.get("driver", "local") == "local")
 
 
+def _overlaps(path: object, expected: str) -> bool:
+    if not isinstance(path, str) or not path.startswith("/"):
+        return False
+    # Container paths are POSIX even when the offline review runs on another OS.
+    path = posixpath.normpath("/" + path.lstrip("/"))
+    return (path == expected or path.startswith(expected + "/")
+            or expected.startswith(path.rstrip("/") + "/"))
+
+
+def vm_approval_problem(name: str, service: dict) -> Optional[str]:
+    """Validate the marker declaration without opening the administrator's file."""
+    required = name in VM_APPROVAL_SERVICES
+    found = False
+    for mount in service.get("volumes", []):
+        target = mount.get("target")
+        source = mount.get("source")
+        if target == VM_APPROVAL_TARGET:
+            bind = mount.get("bind")
+            # A renderer that drops explicit false cannot certify this bind.
+            if (not required or found or set(mount) != {"type", "source", "target", "read_only", "bind"}
+                    or mount.get("type") != "bind" or source != VM_APPROVAL_SOURCE
+                    or mount.get("read_only") is not True or not isinstance(bind, dict)
+                    or set(bind) != {"create_host_path"} or bind["create_host_path"] is not False):
+                return "Invalid VM approval mount"
+            found = True
+        elif (_overlaps(target, VM_APPROVAL_TARGET) or
+              (mount.get("type") == "bind" and _overlaps(source, VM_APPROVAL_SOURCE))):
+            return "Storage overlaps the VM approval mount"
+    tmpfs = service.get("tmpfs", [])
+    if not isinstance(tmpfs, list) or any(
+        not isinstance(entry, str) or _overlaps(entry.partition(":")[0], VM_APPROVAL_TARGET)
+        for entry in tmpfs
+    ):
+        return "Invalid tmpfs storage at the VM approval mount"
+    if required and not found:
+        return "Missing VM approval mount"
+    return None
+
+
 def violations(model):
     """Only accept normalized 'compose config --format json' models."""
     services = model["services"]
@@ -55,8 +99,10 @@ def violations(model):
             name = "unknown"
         mounts = service.get("volumes", [])
         if (any(service.get(k) for k in ("volumes_from", "configs", "secrets", "tmpfs"))
+                or vm_approval_problem(name, service)
                 or any(m["type"] != "volume" or not m.get("source")
-                       or not managed(model, m["source"]) for m in mounts)):
+                       or not managed(model, m["source"]) for m in mounts
+                       if m.get("target") != VM_APPROVAL_TARGET)):
             yield "CP-001", name
         env = service.get("environment", {})
         if (service.get("use_api_socket") or any(key in env for key in

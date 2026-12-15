@@ -81,7 +81,7 @@ case "$(basename "$0")" in
     if [[ $RESULT == badcompose ]]; then exit 1; fi
     extra=''
     if [[ $RESULT == hostnet ]]; then extra=',"network_mode":"host"'; fi
-    printf '{"services":{"postgres":{"user":"999:999","read_only":true,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"cpus":1,"pids_limit":50,"mem_limit":"1024"%s}}}\n' "$extra" ;;
+    printf '{"services":{"postgres":{"user":"999:999","read_only":true,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"cpus":1,"pids_limit":50,"mem_limit":"1024","volumes":[{"type":"bind","source":"/etc/artex/isolated-vm","target":"/run/artex-isolated-vm","read_only":true,"bind":{"create_host_path":false}}]%s}}}\n' "$extra" ;;
   shellcheck) echo '[]' ;;
   trivy)
     if [[ $RESULT == malformed ]]; then echo '{}'; exit; fi

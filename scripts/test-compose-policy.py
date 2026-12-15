@@ -9,27 +9,81 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
+MARKER_SOURCE = "/etc/artex/isolated-vm"
+MARKER_TARGET = "/run/artex-isolated-vm"
 
 
 class PolicyTests(unittest.TestCase):
     def setUp(self):
+        self.marker = dict(type="bind", source=MARKER_SOURCE, target=MARKER_TARGET,
+                           read_only=True, bind={"create_host_path": False})
+        self.volume = dict(type="volume", source="data", target="/data")
         self.service = dict(user="1000:1000", read_only=True, cap_drop=["ALL"],
                             security_opt=["no-new-privileges:true"], cpus=1,
                             mem_limit="67108864", pids_limit=64,
-                            volumes=[dict(type="volume", source="data", target="/data")])
+                            volumes=[self.volume, self.marker])
         self.model = dict(name="test", services={"artex": self.service},
                           volumes={"data": {"name": "test_data"}})
 
     def rules(self):
         return {rule for rule, _ in policy["violations"](self.model)}
 
-    def test_named_volume_only(self):
+    def test_managed_volumes(self):
         self.assertEqual(self.rules(), set())
         for change in (dict(name="other_data"), dict(external=True), dict(driver="other"),
                        dict(driver_opts={"type": "none", "o": "bind", "device": "/"})):
             with self.subTest(change=change):
                 self.model["volumes"]["data"] = {"name": "test_data", **change}
                 self.assertIn("CP-001", self.rules())
+
+    def test_required_vm_marker(self):
+        for name in ("artex", "artex-runner", "postgres", "ghidra", "egress-guard"):
+            with self.subTest(service=name):
+                self.model["services"] = {name: {**self.service, "volumes": [self.volume]}}
+                self.assertEqual(self.rules(), {"CP-001"})
+                self.model["services"][name]["volumes"].append(self.marker)
+                self.assertEqual(self.rules(), set())
+
+    def test_vm_marker_forbidden_on_other_services(self):
+        for name in ("artex-worker", "artex-egress-proxy", "artex-bench", "unknown"):
+            with self.subTest(service=name):
+                self.model["services"] = {name: {**self.service, "volumes": [self.volume]}}
+                other_rules = {"CP-009"} if name == "unknown" else set()
+                self.assertEqual(self.rules(), other_rules)
+                self.model["services"][name]["volumes"].append(self.marker)
+                self.assertEqual(self.rules(), other_rules | {"CP-001"})
+
+    def test_vm_marker_strict_options(self):
+        for change in (dict(type="volume", source="data"), dict(source="/etc/artex/other"),
+                       dict(target="/run/other"), dict(read_only=False), dict(read_only="true"),
+                       dict(read_only=1), dict(bind=None), dict(bind=[]), dict(bind={}),
+                       dict(bind={"create_host_path": True}), dict(bind={"create_host_path": 0}),
+                       dict(bind={"create_host_path": None}), dict(bind={"create_host_path": ""}),
+                       dict(bind={"create_host_path": False, "propagation": "rprivate"}),
+                       dict(bind={"create_host_path": False, "selinux": "z"}),
+                       dict(bind={"create_host_path": False, "recursive": "disabled"}),
+                       dict(consistency="cached"), dict(volume={})):
+            with self.subTest(change=change):
+                self.service["volumes"] = [self.volume, {**self.marker, **change}]
+                self.assertEqual(self.rules(), {"CP-001"})
+        for key in ("type", "source", "target", "read_only", "bind"):
+            with self.subTest(missing=key):
+                marker = self.marker.copy()
+                del marker[key]
+                self.service["volumes"] = [self.volume, marker]
+                self.assertEqual(self.rules(), {"CP-001"})
+
+    def test_vm_marker_and_extra_storage(self):
+        for extra in (self.marker, dict(type="bind", source=MARKER_SOURCE, target="/approval"),
+                      dict(type="bind", source="/etc/artex", target="/approval"),
+                      dict(type="bind", source="/elsewhere", target="/extra", read_only=True),
+                      *({**self.volume, "target": target} for target in
+                        ("/", "/run", "//run/./artex-isolated-vm", MARKER_TARGET + "/child"))):
+            with self.subTest(extra=extra):
+                self.service["volumes"] = [self.volume, self.marker, extra]
+                self.assertEqual(self.rules(), {"CP-001"})
+        self.service["environment"] = {"DOCKER_HOST": "fixture"}
+        self.assertEqual(self.rules(), {"CP-001", "CP-002"})
 
     def test_service_controls(self):
         cases = {

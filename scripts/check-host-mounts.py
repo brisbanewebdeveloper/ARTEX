@@ -6,11 +6,14 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import runpy
 import stat
 import sys
 
 
 SOCKET = "/var/run/docker.sock"
+# The installer uses Python isolated mode, which excludes sibling imports.
+POLICY = runpy.run_path(str(Path(__file__).resolve().with_name("compose_policy.py")))
 VOLUMES = {
     "postgres": {"/var/lib/postgresql/data": "pgdata"},
     "artex": {"/app/" + name: name for name in ("data", "keys", "skills")},
@@ -147,23 +150,15 @@ def check(model, socket, base):
             refuse(f"Unexpected network mode or capabilities on {name}")
         if any("unconfined" in option for option in service.get("security_opt", [])):
             refuse(f"Unconfined service {name}")
-        approved = False
+        if problem := POLICY["vm_approval_problem"](name, service):
+            refuse(f"{problem} on {name}")
         for mount in service.get("volumes", []):
             source = mount.get("source")
             target = mount["target"]
             kind = mount["type"]
             if mount.get("bind", {}).get("propagation", "rprivate") not in ("private", "rprivate"):
                 refuse("Shared mount propagation is not allowed")
-            if target == "/run/artex-isolated-vm":
-                # Newer Compose renderers emit the explicit create_host_path
-                # option; only that option is allowed, and it must be falsy.
-                bind = mount.get("bind", {})
-                if (approved or kind != "bind" or source != "/etc/artex/isolated-vm"
-                        or not mount.get("read_only")
-                        or set(bind) - {"create_host_path"}
-                        or bind.get("create_host_path")):
-                    refuse("Invalid VM approval mount")
-                approved = True
+            if target == POLICY["VM_APPROVAL_TARGET"]:
                 continue
             if target == SOCKET:
                 if (name != "artex-runner" or kind != "bind" or source != socket
@@ -217,8 +212,6 @@ def check(model, socket, base):
             check_directory(base, relative)
             if relative in ("data", "keys"):
                 private.add(base / relative)
-        if name not in {"artex-worker", "artex-egress-proxy"} and not approved:
-            refuse(f"Missing VM approval mount on {name}")
     if required:
         refuse("Missing runner storage")
     if extras:

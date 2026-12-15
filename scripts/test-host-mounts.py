@@ -9,6 +9,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SOCKET = "/var/run/docker.sock"
+MARKER_TARGET = "/run/artex-isolated-vm"
 
 
 class HostMountTests(unittest.TestCase):
@@ -233,15 +234,67 @@ class HostMountTests(unittest.TestCase):
             self.runner.pop()
 
     def test_vm_marker(self):
-        for volumes in (self.panel, self.runner):
-            marker = next(m for m in volumes if m["target"] == "/run/artex-isolated-vm")
-            marker["read_only"] = False
-            self.check(False)
-            marker["read_only"] = True
-            volumes.remove(marker)
-            self.check(False)
-            volumes.append(marker)
         self.check()
+        for name in ("artex", "artex-runner", "postgres"):
+            volumes = self.model["services"][name]["volumes"]
+            marker = next(m for m in volumes if m["target"] == MARKER_TARGET)
+            volumes.remove(marker)
+            with self.subTest(missing=name):
+                self.check(False)
+            volumes.append(marker)
+        marker = next(m for m in self.panel if m["target"] == MARKER_TARGET)
+        self.panel.remove(marker)
+        for change in (dict(read_only=False), dict(read_only="true"), dict(read_only=1),
+                       dict(bind={}), dict(bind={"create_host_path": True}),
+                       dict(bind={"create_host_path": 0}), dict(bind={"create_host_path": None}),
+                       dict(bind={"create_host_path": ""}), dict(bind={"create_host_path": False,
+                                                                      "propagation": "rprivate"}),
+                       dict(bind={"create_host_path": False, "selinux": "Z"}),
+                       dict(consistency="cached"), dict(volume={})):
+            self.panel.append({**marker, **change})
+            with self.subTest(change=change):
+                self.check(False)
+            self.panel.pop()
+        without_bind = marker.copy()
+        del without_bind["bind"]
+        self.panel.append(without_bind)
+        self.check(False)
+        self.panel.pop()
+        self.panel.append(marker)
+
+        self.panel.append(marker.copy())
+        self.check(False)
+        self.panel.pop()
+        for name in ("artex-worker", "artex-egress-proxy"):
+            with self.subTest(forbidden=name):
+                service = self.model["services"][name]
+                service["volumes"] = [marker]
+                self.check(False)
+                del service["volumes"]
+        self.check()
+
+    def test_vm_marker_tmpfs_overlap(self):
+        self.model = self.render("docker-compose.yml", "docker-compose.ghidra.yml")
+        self.check()
+        scratch = self.model["services"]["ghidra"]["tmpfs"]
+        scratch.append("/run:rw,size=128m")
+        self.check(False)
+
+    def test_vm_marker_renderer(self):
+        policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
+        fixture = self.base / "compose-fixture.yml"
+        marker = "      - type: bind\n        source: /etc/artex/isolated-vm\n"
+        marker += "        target: /run/artex-isolated-vm\n        read_only: true\n"
+        for label, volumes, valid in (
+                ("disabled", marker + "        bind:\n          create_host_path: false\n", True),
+                ("enabled", marker + "        bind:\n          create_host_path: true\n", False),
+                ("implicit", marker, False),
+                ("short syntax", "      - /etc/artex/isolated-vm:/run/artex-isolated-vm:ro\n", False)):
+            with self.subTest(syntax=label):
+                fixture.write_text("services:\n  artex:\n    image: fixture\n    volumes:\n" + volumes)
+                model = self.render(fixture)
+                rejected = ("CP-001", "artex") in policy["violations"](model)
+                self.assertEqual(rejected, not valid)
 
     def test_missing_runner_mount(self):
         self.runner[:] = [m for m in self.runner if m["target"] != "/app/data/tasks"]
