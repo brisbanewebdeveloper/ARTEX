@@ -72,6 +72,19 @@ class HostMountTests(unittest.TestCase):
                 self.model = self.render(*files)
                 self.check()
 
+    def test_postgres_identity_and_privileges(self) -> None:
+        policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
+        base = policy["BASE"]
+        variants = [(base,), ("docker-compose.ghcr.yml",)]
+        variants.extend((base, overlay) for overlay in policy["OVERLAYS"])
+        for files in variants:
+            with self.subTest(files=files):
+                model = self.render(*files)
+                rules = {rule for rule, service in policy["violations"](model)
+                         if service == "postgres"}
+                self.assertLessEqual(rules, {"CP-007"}, "Unexpected PostgreSQL policy findings")
+                self.assertEqual(model["services"]["postgres"]["user"], "70:70")
+
     def test_panel_startup_requires_isolation(self):
         services = self.model["services"]
         panel = services["artex"]
