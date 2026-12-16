@@ -1,9 +1,6 @@
 # Host security review of custom
 
-**Deployment remains blocked.** The shipped Compose definitions and empty
-images cannot run ARTEX. A passing quarantine check establishes only that the
-reviewed files retain their restrictions. This source review did not exercise
-a running service, render Helm, inspect a live cluster or verify published binaries.
+**Production deployment remains blocked.** The [educational installation paths](merge-review.md#deployment-hold) still require a dedicated VM. This source review did not exercise a running service, render Helm, inspect a live cluster or verify published binaries.
 
 ## Findings and release criteria
 
@@ -13,7 +10,9 @@ a running service, render Helm, inspect a live cluster or verify published binar
 | Kubernetes | The [panel](../deploy/helm/artex/templates/panel.yaml) and [runner](../deploy/helm/artex/templates/runner.yaml) specify UID 0. The runner Role includes pod creation, exec and network policy changes. The task account disables token automount. | Keep Helm outside deployment approval. Independently verify effective identities, admission controls, denial of privileged workloads and inability to relax network restrictions. A namespace Role alone cannot establish containment. |
 | Native execution | The [example service](examples/artex.service) has a VM check and a dedicated user. [Build](../build.sh) disables npm install scripts but invokes a repository-defined build script. [Development](../dev.sh) also runs project code. | Treat build and maintenance scripts as host code. Verify isolation on a disposable builder without personal credentials, production data, shared writable caches or host control interfaces. |
 | Credentials and network | The [runner template](../deploy/helm/artex/templates/runner.yaml) reads a Kubernetes secret. The [update check](../server/update_check.go) queries GitHub release metadata when explicitly enabled, with a 24-hour cache. [Merge review](../merge.sh) uses Codex and can disclose repository content to the configured provider. | Use synthetic credentials. Verify denied access to host secrets, metadata endpoints and private networks, inspect logs and exports for disclosure, and require approval for outbound destinations and data. The update check covers one outbound path only. |
-| Releases | The [release workflow](../.github/workflows/release.yml) runs npm installation and includes jobs with package write access and registry credentials. | Separate untrusted builds from publication. Verify provenance and digests against the reviewed commit, limit publishing credentials to approved jobs, and repeat checks after every update. |
+| Releases | On revisions containing the [publication hold](../.github/workflows/release.yml), version tags matching `v*` and manual dispatch reach one job that requests no token permissions and exits with an error before any build or publication. | Keep publication disabled pending independent approval. Separate untrusted builds from publication, verify provenance and artifact digests against the reviewed commit, limit publishing credentials to approved jobs and repeat checks after every update. |
+
+Run `python3 -IB scripts/test-publication-hold.py -v` to check the exact workflow offline. The [CI Python job](../.github/workflows/ci.yml) runs this [regression test](../scripts/test-publication-hold.py) on relevant pull requests, pushes to `main` and manual CI runs. A passing test verifies the checked-out workflow only. It cannot enforce remote repository settings or protect other revisions.
 
 Require independent runtime evidence from an isolated test environment before
 lifting the hold. Use harmless fixtures to verify denied operations and verify
