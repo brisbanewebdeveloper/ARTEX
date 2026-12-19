@@ -38,7 +38,8 @@ each reviewed overlay with the local base, including inactive profiles. They
 use disposable settings, no daemon, no network and no real environment files.
 Arbitrary combinations of overlays and site-specific settings remain unverified.
 A missing input, failed renderer or unknown Compose file blocks approval.
-The documented release toolchain uses standalone static Compose v2 at `/usr/libexec/docker/cli-plugins/docker-compose`. The renderer must preserve the explicit Boolean `create_host_path: false`. Reject an incomplete rendering, even when the declaration is present in YAML. A local test with a different renderer does not certify the v2 toolchain.
+
+Use [Docker Compose 5.8.0 for static verification](#compose-for-static-verification). The rendered JSON must preserve the explicit Boolean `create_host_path: false` on every required VM approval bind. A missing value still fails CP-001 even when the source YAML declares it.
 
 Run `python3 -IB scripts/test-compose-policy.py` for the release rules and `python3 -IB scripts/test-host-mounts.py` for the full inventory, held service settings and negative cases. Neither command requires real credentials or a running engine.
 
@@ -122,12 +123,21 @@ CLI access to sync the fork. Configure a Git name and email for creating
 candidate commits. Codex can receive source code during review, including
 in the preview modes. Use an account authorised for that code.
 
-Install these tools on PATH from verified releases. Versions exercised on
-a small fixture were Gitleaks 8.30.1, ShellCheck 0.12.0, Trivy 0.77.0 and
-OSV-Scanner 2.7.1. Also provide the standalone Compose v2 executable.
-On macOS, Homebrew packages include `shellcheck gitleaks trivy osv-scanner
-docker-compose`. Ensure the binaries are on PATH. Tools are never installed
-automatically.
+Install the scanners on `PATH` from verified releases. Versions exercised on a small fixture were Gitleaks 8.30.1, ShellCheck 0.12.0, Trivy 0.77.0 and OSV-Scanner 2.7.1. On macOS, Homebrew packages include `shellcheck gitleaks trivy osv-scanner docker-compose`. Tools are never installed automatically.
+
+### Compose for static verification
+
+Offline and merge checks require the standalone **Docker Compose 5.8.0** executable. Linux requires a statically linked binary. This requirement applies only to static verification. The [deployment hold](#deployment-hold) and [publication hold](host-security-review.md) remain in force.
+
+The [scanner](../scripts/scanner_support.py) checks known executable paths before searching `PATH`. It does not enforce the version. On Linux, check its preferred executable directly.
+
+```bash
+/usr/libexec/docker/cli-plugins/docker-compose version --short
+```
+
+Expect `5.8.0` even if a missing-tool message suggests v2. If the scanner selects another path, run `version --short` on that executable. When the preferred file is absent, the [host mount tests](../scripts/test-host-mounts.py) fall back to `docker compose`. Check `docker compose version --short` separately in that case because it can select a different plugin.
+
+In the eight configurations reviewed at `3f30982b`, Compose 5.8.0 preserved `create_host_path: false` on all 23 approval mounts. Compose 2.40.3 omitted the field on all 23, producing eight grouped CP-001 findings. Compose 2.26.1 rejected the required `--no-env-resolution` option.
 
 ### Troubleshooting scanner startup
 

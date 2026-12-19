@@ -48,7 +48,7 @@ justify it, and every autonomous action passes through scope rules, approval gat
 
 ## Quick start
 
-On this branch, start with an offline review. Keep credentials, engine sockets and existing project data out of the checkout used for tests. See the [review requirements](docs/merge-review.md#deployment-hold) for renderer compatibility.
+Static verification requires [Docker Compose 5.8.0](docs/merge-review.md#compose-for-static-verification). Check the renderer version before running the offline tests. Keep credentials, engine sockets and existing project data out of the test checkout.
 
 ```bash
 python3 -IB scripts/test-compose-policy.py
