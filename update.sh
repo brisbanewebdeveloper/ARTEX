@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# ARTEX update script: (1) Docker update (rebuild the image from this checkout)  (2) local build update (rebuild the binary)
-# Counterpart of install.sh: install handles the first-time setup, update upgrades to a new version.
-# No manual DB migration needed — artex idempotently re-runs schema.sql on every start (with ADD COLUMN/CREATE
-# INDEX IF NOT EXISTS), so "restart equals migrate". Data (pgdata volume, ./data, ./skills) is not affected.
+# Deployment is on hold. Keep the legacy helpers for offline regression tests.
 set -euo pipefail
 original_umask="$(umask)"
 umask 077
@@ -320,13 +317,8 @@ update_local(){
 }
 
 echo "=============================="
+# VM approval alone cannot release the hold. Stop before any menu, Git,
+# credentials, engine discovery, dependency installation or build.
+echo "Deployment blocked pending security review. See docs/merge-review.md." >&2
 python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"
-echo "  ARTEX Update (educational purposes only; see docs/merge-review.md)"
-echo "  1) Docker update (rebuild from checkout)"
-echo "  2) Local update (rebuild with go)"
-echo "=============================="
-case "$(ask 'Choose' 1)" in
-  1) sync_repo; python3 -I internal/hostguard/check-vm.py; protect_secrets; stamp_version; update_docker ;;
-  2) sync_repo; python3 -I internal/hostguard/check-vm.py; protect_secrets; stamp_version; update_local ;;
-  *) die "invalid choice" ;;
-esac
+exit 1

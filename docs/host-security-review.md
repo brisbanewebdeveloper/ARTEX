@@ -1,6 +1,6 @@
 # Host security review of custom
 
-**Production deployment remains blocked.** The [educational installation paths](merge-review.md#deployment-hold) still require a dedicated VM. This source review did not exercise a running service, render Helm, inspect a live cluster or verify published binaries.
+**Deployment and publication remain blocked.** The [deployment hold](merge-review.md#deployment-hold) covers educational installation, updates and local startup even in a dedicated VM. The eight Compose inputs retain the service inventory for static review at zero replicas. These declarations do not verify runtime behavior, Helm, running clusters or published binaries.
 
 ## Findings and release criteria
 

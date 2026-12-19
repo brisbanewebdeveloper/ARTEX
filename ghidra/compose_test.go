@@ -4,123 +4,82 @@ import (
 	"encoding/json"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
 
-func TestComposeOverlayConfigHasInternalNetworkAndHardening(t *testing.T) {
-	root := filepath.Join("..")
-	baseFile := filepath.Join(root, "docker-compose.yml")
-	overlayFile := filepath.Join(root, "docker-compose.ghidra.yml")
-
-	raw, err := os.ReadFile(overlayFile)
+func TestComposeOverlayIsHeldAndDisconnected(t *testing.T) {
+	const overlay = "../docker-compose.ghidra.yml"
+	raw, err := os.ReadFile(overlay)
 	if err != nil {
-		t.Fatalf("read overlay: %v", err)
+		t.Fatal(err)
 	}
-	text := string(raw)
 	for _, needle := range []string{
-		"internal: true",
-		"ghidra-internal:",
-		"read_only: true",
-		"cap_drop:",
-		"- ALL",
-		"no-new-privileges:true",
-		"pids_limit:",
-		"mem_limit:",
-		"cpus:",
-		"tmpfs:",
-		"/home/ghidra:",
-		"uid=10001",
+		"network_mode: none", "scale: 0", "read_only: true", "cap_drop: [ALL]",
+		"no-new-privileges:true", "pids_limit:", "mem_limit:", "cpus:", `user: "10001:10001"`,
 	} {
-		if !strings.Contains(text, needle) {
-			t.Errorf("docker-compose.ghidra.yml missing %q", needle)
+		if !strings.Contains(string(raw), needle) {
+			t.Errorf("missing %q", needle)
 		}
 	}
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "- /home" || strings.HasPrefix(trimmed, "- /home:") {
-			t.Errorf("docker-compose.ghidra.yml must not mount /home tmpfs (masks /home/ghidra): %q", trimmed)
-		}
+	if strings.Contains(string(raw), "tmpfs:") || strings.Contains(string(raw), "/home") {
+		t.Error("the held overlay must not mount scratch storage or mask the image home directory")
 	}
-
 	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker CLI not available; static overlay assertions passed")
+		t.Skip("docker CLI unavailable, only static checks ran")
 	}
-	cmd := exec.Command("docker", "compose", "-f", baseFile, "-f", overlayFile, "config", "--format", "json")
-	cmd.Env = append(os.Environ(), "POSTGRES_PASSWORD=test", "ARTEX_RUNNER_TOKEN=testtoken", "ARTEX_DOCKER_SOCK=/var/run/docker.sock")
-	out, err := cmd.CombinedOutput()
+	dir := t.TempDir()
+	cmd := exec.Command("docker", "compose", "--env-file", os.DevNull, "--project-directory", dir,
+		"-f", "../docker-compose.yml", "-f", overlay, "config", "--format", "json")
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "DOCKER_CONFIG=" + dir,
+		"DOCKER_HOST=unix:///nonexistent", "POSTGRES_PASSWORD=fixture"}
+	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("docker compose config failed: %v\n%s", err, out)
+		t.Fatalf("render Compose model: %v", err)
 	}
 	var cfg struct {
-		Networks map[string]struct {
-			Internal bool `json:"internal"`
-		} `json:"networks"`
 		Services map[string]struct {
+			Scale       *int            `json:"scale"`
+			NetworkMode string          `json:"network_mode"`
 			Networks    map[string]any  `json:"networks"`
 			Ports       []any           `json:"ports"`
+			User        string          `json:"user"`
 			ReadOnly    bool            `json:"read_only"`
 			CapDrop     []string        `json:"cap_drop"`
+			CapAdd      []string        `json:"cap_add"`
 			SecurityOpt []string        `json:"security_opt"`
 			PidsLimit   int64           `json:"pids_limit"`
 			MemLimit    json.RawMessage `json:"mem_limit"`
 			CPUs        json.RawMessage `json:"cpus"`
 			Tmpfs       []string        `json:"tmpfs"`
+			Volumes     []struct {
+				Source   string `json:"source"`
+				Target   string `json:"target"`
+				ReadOnly bool   `json:"read_only"`
+			} `json:"volumes"`
 		} `json:"services"`
 	}
 	if err := json.Unmarshal(out, &cfg); err != nil {
-		t.Fatalf("parse compose json: %v\n%s", err, out)
+		t.Fatal(err)
 	}
-	net, ok := cfg.Networks["ghidra-internal"]
-	if !ok || !net.Internal {
-		t.Fatalf("expected networks.ghidra-internal.internal=true, got %+v", cfg.Networks)
-	}
-	ghidraSvc, ok := cfg.Services["ghidra"]
-	if !ok {
-		t.Fatalf("missing ghidra service in rendered compose config")
-	}
-	if _, hasGhidraNet := ghidraSvc.Networks["ghidra-internal"]; len(ghidraSvc.Networks) != 1 || !hasGhidraNet {
-		t.Fatalf("ghidra service must attach ONLY to ghidra-internal (no egress), got %+v", ghidraSvc.Networks)
-	}
-	if len(ghidraSvc.Ports) != 0 {
-		t.Fatalf("ghidra service must expose no host ports, got %+v", ghidraSvc.Ports)
-	}
-	if !ghidraSvc.ReadOnly {
-		t.Fatalf("ghidra service must set read_only: true")
-	}
-	if !slices.Contains(ghidraSvc.CapDrop, "ALL") {
-		t.Fatalf("ghidra service must drop ALL capabilities, got %v", ghidraSvc.CapDrop)
-	}
-	if !slices.Contains(ghidraSvc.SecurityOpt, "no-new-privileges:true") {
-		t.Fatalf("ghidra service must set no-new-privileges:true, got %v", ghidraSvc.SecurityOpt)
-	}
-	if ghidraSvc.PidsLimit <= 0 || len(ghidraSvc.MemLimit) == 0 || len(ghidraSvc.CPUs) == 0 {
-		t.Fatalf("ghidra service missing resource limits: pids=%d mem=%s cpus=%s", ghidraSvc.PidsLimit, ghidraSvc.MemLimit, ghidraSvc.CPUs)
-	}
-	if len(ghidraSvc.Tmpfs) == 0 {
-		t.Fatalf("ghidra service missing tmpfs mounts for read_only rootfs")
-	}
-	hasHomeGhidra := false
-	for _, entry := range ghidraSvc.Tmpfs {
-		if entry == "/home" || strings.HasPrefix(entry, "/home:") {
-			t.Fatalf("ghidra tmpfs must not mount /home (masks /home/ghidra): %q", entry)
-		}
-		if strings.HasPrefix(entry, "/home/ghidra:") && strings.Contains(entry, "uid=10001") {
-			hasHomeGhidra = true
+	for _, name := range []string{"artex", "ghidra"} {
+		svc, found := cfg.Services[name]
+		if !found || svc.Scale == nil || *svc.Scale != 0 || svc.NetworkMode != "none" ||
+			len(svc.Networks) != 0 || len(svc.Ports) != 0 {
+			t.Errorf("%s must be present, held and disconnected", name)
 		}
 	}
-	if !hasHomeGhidra {
-		t.Fatalf("ghidra service must mount /home/ghidra tmpfs with uid=10001, got %v", ghidraSvc.Tmpfs)
+	svc := cfg.Services["ghidra"]
+	if svc.User != "10001:10001" || !svc.ReadOnly || len(svc.CapAdd) != 0 ||
+		!slices.Equal(svc.CapDrop, []string{"ALL"}) || !slices.Equal(svc.SecurityOpt, []string{"no-new-privileges:true"}) {
+		t.Error("Ghidra must keep its explicit non-root identity, read-only root and privilege restrictions")
 	}
-	artexSvc, ok := cfg.Services["artex"]
-	if !ok {
-		t.Fatalf("missing artex service in rendered compose config")
+	if svc.PidsLimit <= 0 || len(svc.MemLimit) == 0 || len(svc.CPUs) == 0 {
+		t.Error("missing Ghidra resource limits")
 	}
-	_, hasDefault := artexSvc.Networks["default"]
-	_, hasInternal := artexSvc.Networks["ghidra-internal"]
-	if !hasDefault || !hasInternal {
-		t.Fatalf("artex service must attach to both default and ghidra-internal, got %+v", artexSvc.Networks)
+	if len(svc.Tmpfs) != 0 || len(svc.Volumes) != 1 || !svc.Volumes[0].ReadOnly ||
+		svc.Volumes[0].Source != "/etc/artex/isolated-vm" || svc.Volumes[0].Target != "/run/artex-isolated-vm" {
+		t.Error("only the read-only approval mount is permitted")
 	}
 }

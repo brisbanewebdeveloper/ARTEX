@@ -9,12 +9,13 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+POLICY = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
 SOCKET = "/var/run/docker.sock"
 MARKER_TARGET = "/run/artex-isolated-vm"
 
 
 class HostMountTests(unittest.TestCase):
-    def setUp(self):
+    def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.base = Path(tmp.name).resolve()
@@ -22,65 +23,109 @@ class HostMountTests(unittest.TestCase):
         self.panel = self.model["services"]["artex"]["volumes"]
         self.runner = self.model["services"]["artex-runner"]["volumes"]
 
-    def render(self, *files):
-        command = ["docker", "compose", "--project-directory", str(self.base),
-                   "--profile", "*", "--env-file", os.devnull]
+    def render(self, *files: str, socket: str = "/run/fixture.sock") -> dict:
+        renderer = Path("/usr/libexec/docker/cli-plugins/docker-compose")
+        command = [str(renderer)] if renderer.is_file() else ["docker", "compose"]
+        command.extend(["--project-directory", str(self.base), "--profile", "*",
+                        "--env-file", os.devnull])
         for file in files:
             command.extend(["-f", str(ROOT / file)])
-        command.extend(["config", "--format", "json"])
-        env = dict(os.environ, POSTGRES_PASSWORD="test", ARTEX_RUNNER_TOKEN="test",
-                   ARTEX_DOCKER_SOCK=SOCKET, ARTEX_IMAGE_TAG="", ARTEX_WORKER_IMAGE="",
-                   ARTEX_EGRESS_PROXY_IMAGE="")
-        return json.loads(subprocess.check_output(command, cwd=self.base, env=env))
+        command.extend(["config", "--format", "json", "--no-env-resolution"])
+        env = dict(PATH=os.environ["PATH"], HOME=str(self.base), DOCKER_CONFIG=str(self.base),
+                   DOCKER_HOST="unix:///nonexistent", POSTGRES_PASSWORD="test",
+                   ARTEX_RUNNER_TOKEN="test", ARTEX_DOCKER_SOCK=socket,
+                   ARTEX_SANDBOX="off", ARTEX_ALLOW_UNISOLATED="1")
+        return json.loads(subprocess.check_output(command, cwd=self.base, env=env, timeout=20))
 
-    def check(self, ok: bool = True, message: str = "Host storage check failed") -> None:
+    def test_all_reviewed_models_are_held_and_meet_release_policy(self) -> None:
+        self.assertCountEqual(POLICY["STANDALONE"], [
+            "docker-compose.yml", "docker-compose.ghcr.yml", "docker-compose.bench.yml",
+        ])
+        self.assertCountEqual(POLICY["OVERLAYS"], [
+            "docker-compose.desktop.yml", "docker-compose.egress.yml", "docker-compose.ghidra.yml",
+            "docker-compose.sandbox.yml", "docker-compose.selinux.yml",
+        ])
+        self.assertCountEqual(POLICY["FILES"], POLICY["STANDALONE"] + POLICY["OVERLAYS"])
+        main = {"postgres", "artex", "artex-runner", "artex-worker", "artex-egress-proxy"}
+        additions = {"docker-compose.ghidra.yml": {"ghidra"},
+                     "docker-compose.egress.yml": {"egress-guard"}}
+        for name in POLICY["FILES"]:
+            with self.subTest(model=name):
+                files = (POLICY["BASE"], name) if name in POLICY["OVERLAYS"] else (name,)
+                model = self.render(*files)
+                expected = ({"artex-bench"} if name == "docker-compose.bench.yml"
+                            else main | additions.get(name, set()))
+                self.assertEqual(set(model["services"]), expected)
+                self.assertEqual(list(POLICY["violations"](model)), [])
+                for service, config in model["services"].items():
+                    self.assertEqual(config.get("scale"), 0, service)
+                    profiles = ["build-only"] if service in {"artex-worker", "artex-egress-proxy"} else []
+                    self.assertEqual(config.get("profiles", []), profiles, service)
+                    if service != "postgres":
+                        self.assertEqual(config.get("network_mode"), "none", service)
+                        self.assertFalse(config.get("ports"), service)
+                        self.assertFalse(config.get("extra_hosts"), service)
+                        self.assertFalse(config.get("env_file"), service)
+                        self.assertTrue(all(m["target"] == MARKER_TARGET
+                                            for m in config.get("volumes", [])), service)
+
+    def check(self, valid: bool = True, message: str = "Host storage check failed") -> None:
+        """Invalid models must fail review. Even a valid model must fail deployment."""
         result = subprocess.run(["python3", "-I", ROOT / "scripts/check-host-mounts.py", SOCKET],
                                 input=json.dumps(self.model), text=True, cwd=self.base,
-                                capture_output=True)
-        if ok:
-            self.assertEqual(result.returncode, 0, result.stderr)
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("private-fixture", result.stderr)
+        if valid:
+            self.assertEqual(result.stderr, "Deployment blocked pending security review. "
+                             "See docs/merge-review.md.\n")
         else:
-            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(result.stderr.startswith("Host storage check failed."), result.stderr)
             self.assertIn(message, result.stderr)
 
-    def test_no_implicit_socket(self):
+    def test_incomplete_models_never_reach_the_valid_model_diagnostic(self) -> None:
+        for model in ({}, {"services": None}, {"services": {"private-fixture": {}}},
+                      {**self.model, "volumes": []}, {**self.model, "networks": None}):
+            with self.subTest(fields=list(model)):
+                self.model = model
+                self.check(False)
+
+    def test_no_implicit_socket(self) -> None:
         for file in ("docker-compose.yml", "docker-compose.ghcr.yml"):
-            result = subprocess.run(["docker", "compose", "--env-file", os.devnull,
-                                     "-f", ROOT / file, "config", "--quiet"],
-                                    env=dict(os.environ, POSTGRES_PASSWORD="test",
-                                             ARTEX_RUNNER_TOKEN="test", ARTEX_DOCKER_SOCK=""),
-                                    capture_output=True)
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn(b"ARTEX_DOCKER_SOCK", result.stderr)
+            for sock in ("", "/run/user/1000/podman/podman.sock", "/run/private-fixture"):
+                with self.subTest(file=file, socket_set=bool(sock)):
+                    self.model = self.render(file, socket=sock)
+                    self.check()
+                    for service in self.model["services"].values():
+                        self.assertNotIn("DOCKER_SOCK", service.get("environment", {}))
+                        self.assertFalse(any(m["target"] == SOCKET for m in service.get("volumes", [])))
 
-    def test_pinned_images(self):
-        model = self.render("docker-compose.ghcr.yml")["services"]
-        for service in model.values():
-            self.assertRegex(service["image"], r"@sha256:[a-f0-9]{64}$")
-        runner = model["artex-runner"]["environment"]
-        self.assertEqual(runner["ARTEX_WORKER_IMAGE"], model["artex-worker"]["image"])
-        self.assertEqual(runner["ARTEX_EGRESS_PROXY_IMAGE"], model["artex-egress-proxy"]["image"])
+    def test_pinned_images(self) -> None:
+        self.model = self.render("docker-compose.ghcr.yml")
+        for service in self.model["services"].values():
+            image = service["image"]
+            self.assertRegex(image, r"@sha256:[a-f0-9]{64}$")
+            service["image"] = image.split("@")[0] + "@sha256:" + "0" * 64
+            self.check(False, "Unreviewed published image")
+            service["image"] = image
+        self.check()
 
-    def test_variants(self):
-        for files in [("docker-compose.yml",), ("docker-compose.ghcr.yml",),
-                      ("docker-compose.yml", "docker-compose.sandbox.yml"),
-                      ("docker-compose.yml", "docker-compose.desktop.yml"),
-                      ("docker-compose.yml", "docker-compose.egress.yml"),
-                      ("docker-compose.yml", "docker-compose.ghidra.yml"),
-                      ("docker-compose.yml", "docker-compose.selinux.yml")]:
+    def test_every_valid_model_still_reaches_the_deployment_hold(self) -> None:
+        for file in POLICY["FILES"]:
+            files = (POLICY["BASE"], file) if file in POLICY["OVERLAYS"] else (file,)
             with self.subTest(files=files):
                 self.model = self.render(*files)
                 self.check()
 
     def test_postgres_identity_and_privileges(self) -> None:
-        policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
-        base = policy["BASE"]
+        base = POLICY["BASE"]
         variants = [(base,), ("docker-compose.ghcr.yml",)]
-        variants.extend((base, overlay) for overlay in policy["OVERLAYS"])
+        variants.extend((base, overlay) for overlay in POLICY["OVERLAYS"])
         for files in variants:
             with self.subTest(files=files):
                 model = self.render(*files)
-                rules = {rule for rule, service in policy["violations"](model)
+                rules = {rule for rule, service in POLICY["violations"](model)
                          if service == "postgres"}
                 self.assertFalse(rules, f"Unexpected PostgreSQL policy findings: {rules}")
                 postgres = model["services"]["postgres"]
@@ -133,14 +178,14 @@ class HostMountTests(unittest.TestCase):
                     self.check(False)
             volumes[source] = volume
             volumes["alias"] = volume
-            self.check(False, "PostgreSQL volume alias")
+            self.check(False, "PostgreSQL volume or alias")
             del volumes["alias"]
             self.panel.append(dict(type="volume", source=source, target="/app/data"))
-            self.check(False, "Unexpected volume mapping on artex")
+            self.check(False, "Unexpected application storage")
             self.panel.pop()
         self.check()
 
-    def test_panel_startup_requires_isolation(self):
+    def test_panel_startup_requires_isolation(self) -> None:
         services = self.model["services"]
         panel = services["artex"]
         cases = [("environment", env) for env in (
@@ -160,16 +205,17 @@ class HostMountTests(unittest.TestCase):
         services["artex"] = {**panel, "command": None, "entrypoint": None}
         self.check()
 
-    def test_panel_inherits_identity(self):
+    def test_panel_requires_separate_reviewed_identity(self) -> None:
         services = self.model["services"]
         panel = services["artex"]
         for overrides in (dict(user="0:0"), dict(user="1000:1000"), dict(user=""),
+                          dict(user="10002:10001"), dict(user="10001:10002"),
                           dict(group_add=["1000"]), dict(runtime="other")):
             with self.subTest(overrides=overrides):
                 services["artex"] = {**panel, **overrides}
-                self.check(False, "Unexpected panel identity override")
+                self.check(False, "Unexpected identity override")
 
-    def test_panel_local_build_requires_reviewed_inputs(self):
+    def test_panel_local_build_requires_reviewed_inputs(self) -> None:
         services = self.model["services"]
         panel = services["artex"]
         build = panel["build"]
@@ -184,31 +230,25 @@ class HostMountTests(unittest.TestCase):
         ):
             with self.subTest(label=label):
                 services["artex"] = {**panel, **change}
-                self.check(False, "Unreviewed panel image" if label == "build omitted"
-                           else "Unexpected panel build source")
+                self.check(False)
         services["artex"] = {**panel, "build": {**build, "dockerfile": "Dockerfile"}}
         self.check()
 
-    def test_panel_published_image_requires_reviewed_digest(self):
+    def test_panel_published_image_requires_reviewed_digest(self) -> None:
         self.model = self.render("docker-compose.ghcr.yml")
         panel = self.model["services"]["artex"]
         self.check()
         panel["image"] = panel["image"].split("@")[0]
-        self.check(False, "Unreviewed panel image")
+        self.check(False, "Unreviewed published image")
         panel["image"] += "@sha256:" + "0" * 64
-        self.check(False, "Unreviewed panel image")
+        self.check(False, "Unreviewed published image")
 
-    def test_compose_resource_controls(self):
-        policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
-        # The standalone benchmark references an environment file. Never read
-        # a developer's settings during model rendering.
-        (self.base / "bench").mkdir()
-        (self.base / "bench/.env").touch()
-        for name in policy["FILES"]:
-            files = (policy["BASE"], name) if name in policy["OVERLAYS"] else (name,)
+    def test_compose_resource_controls(self) -> None:
+        for name in POLICY["FILES"]:
+            files = (POLICY["BASE"], name) if name in POLICY["OVERLAYS"] else (name,)
             with self.subTest(files=files):
                 model = self.render(*files)
-                violations = list(policy["violations"](model))
+                violations = list(POLICY["violations"](model))
                 self.assertFalse([item for item in violations if item[0] == "CP-008"])
                 for service, config in model["services"].items():
                     self.assertLessEqual(float(config["cpus"]), 2)
@@ -217,84 +257,93 @@ class HostMountTests(unittest.TestCase):
                     if service in ("artex-worker", "artex-egress-proxy"):
                         self.assertFalse([item for item in violations if item[1] == service])
 
-    def test_private_creation(self):
+    def test_review_never_creates_or_alters_host_storage(self) -> None:
         self.check()
-        for name in ("keys", "data"):
-            self.assertEqual((self.base / name).stat().st_mode & 0o777, 0o700)
-        self.check()
-
-    def test_socket(self):
-        mount = next(m for m in self.runner if m["target"] == SOCKET)
-        mount["read_only"] = False
-        self.check(False)
-        mount["read_only"] = True
-        mount["source"] = "/other.sock"
-        self.check(False)
-        mount["source"] = SOCKET
-        self.panel.append(mount)
-        self.check(False)
-
-    def test_escape(self):
-        (self.base / "data").mkdir()
-        (self.base / "data/tasks").symlink_to(self.base.parent)
-        self.check(False)
-
-    def test_permissions(self):
+        for name in ("keys", "data", "skills"):
+            self.assertFalse((self.base / name).exists())
         keys = self.base / "keys"
         keys.mkdir(mode=0o700)
+        (self.base / "data").symlink_to(keys)
         self.check()
-        keys.chmod(0o777)
-        self.check(False)
+        self.assertTrue((self.base / "data").is_symlink())
+        self.assertEqual(keys.stat().st_mode & 0o777, 0o700)
 
-    def test_override(self):
-        next(m for m in self.panel if m["target"] == "/app/data")["source"] = "/"
-        self.check(False)
+    def test_socket(self) -> None:
+        for name, service in self.model["services"].items():
+            for source in (SOCKET, "/run/other.sock", "/run/private-fixture"):
+                for readonly in (True, False):
+                    with self.subTest(service=name, readonly=readonly):
+                        volumes = service.setdefault("volumes", [])
+                        volumes.append(dict(type="bind", source=source, target=SOCKET,
+                                            read_only=readonly, bind={"create_host_path": False}))
+                        self.check(False)
+                        volumes.pop()
+        self.check()
 
-    def test_runner_override(self):
-        self.model["services"]["artex-runner"]["environment"]["ARTEX_HOST_AUDIT_ROOT"] = "/"
-        self.check(False)
+    def test_no_host_bind_even_when_private_or_readonly(self) -> None:
+        keys = self.base / "keys"
+        keys.mkdir(mode=0o700)
+        alias = self.base / "alias"
+        alias.symlink_to(keys)
+        for source in (str(keys), str(alias), "/", "./data/tasks", "./egress-guard/lists"):
+            for mounts in (self.panel, self.runner):
+                for readonly in (True, False):
+                    mounts.append(dict(type="bind", source=source, target="/app/keys", read_only=readonly))
+                    self.check(False, "Unexpected application storage")
+                    mounts.pop()
+        self.check()
 
-    def test_isolation(self):
-        runner = self.model["services"]["artex-runner"]
-        for key, value in [("cap_add", ["CHOWN", "SYS_ADMIN"]), ("cap_drop", []),
-                           ("read_only", False), ("security_opt", []), ("privileged", True),
-                           ("ports", [8789]), ("image", "unknown"), ("command", ["other"]),
+    def test_isolation(self) -> None:
+        services = self.model["services"]
+        runner = services["artex-runner"]
+        for key, value in [("cap_add", ["CHOWN"]), ("cap_add", ["CHOWN", "SYS_ADMIN"]),
+                           ("cap_drop", []), ("read_only", False), ("security_opt", []),
+                           ("privileged", True), ("ports", [8789]), ("image", "unknown"),
+                           ("command", ["other"]), ("network_mode", "host"), ("user", "0:0"),
                            ("security_opt", ["no-new-privileges:true", "label:disable"]),
-                           ("build", {"context": "/"}), ("use_api_socket", True), ("pid", "host")]:
+                           ("build", {"context": "/"}), ("use_api_socket", True), ("pid", "host"),
+                           ("networks", {"runner-net": {}}), ("extra_hosts", ["host:host-gateway"])]:
             with self.subTest(key=key):
-                old = runner.get(key)
-                runner[key] = value
+                services["artex-runner"] = {**runner, key: value}
                 self.check(False)
-                runner[key] = old
-        self.model["networks"]["runner-net"]["internal"] = False
-        self.check(False)
+        services["artex-runner"] = runner
+        self.check()
 
-    def test_volume_aliases(self):
-        self.model = self.render("docker-compose.yml", "docker-compose.desktop.yml")
-        volumes = self.model["services"]["artex"]["volumes"]
-        keys = next(m for m in volumes if m["target"] == "/app/keys")
-        keys["source"] = "data"
-        self.check(False)
-        keys["source"] = "keys"
-        self.model["volumes"]["keys"]["name"] = "other_keys"
-        self.check(False)
+    def test_incomplete_inventory_refused(self) -> None:
+        services = self.model["services"]
+        for name in list(services):
+            with self.subTest(omitted=name):
+                service = services.pop(name)
+                self.check(False, "Unexpected Compose inventory")
+                services[name] = service
 
-    def test_runner_storage_overrides(self):
+    def test_hold_cannot_be_removed_or_overridden(self) -> None:
+        services = self.model["services"]
+        for name, service in list(services.items()):
+            for change in ({"scale": 1}, {"scale": False}, {"scale": "0"}, {"scale": None},
+                           {"deploy": {"replicas": 1}}, {"pre_start": [{"command": "other"}]}):
+                with self.subTest(name=name, change=change):
+                    services[name] = {**service, **change}
+                    self.check(False, "Unexpected launch settings")
+            services[name] = service
+        self.check()
+
+    def test_runner_storage_overrides(self) -> None:
         for mount in [dict(type="volume", source="pgdata", target="/etc"),
                       dict(type="volume", target="/tmp"), dict(type="tmpfs", target="/run")]:
             self.runner.append(mount)
             self.check(False)
             self.runner.pop()
-        env = self.model["services"]["artex-runner"]["environment"]
-        for key in ("ARTEX_HOST_WORKSPACE_ROOT", "ARTEX_HOST_AUDIT_ROOT"):
-            value = env.pop(key)
-            self.check(False)
-            env[key] = ""
-            self.check(False)
-            env[key] = value
+        runner = self.model["services"]["artex-runner"]
+        for key in ("ARTEX_HOST_WORKSPACE_ROOT", "ARTEX_HOST_AUDIT_ROOT", "ARTEX_HOST_KEYS_ROOT",
+                    "ARTEX_WORKER_EXTRA_BINDS", "ARTEX_WORKER_EXTRA_BIND_ROOTS"):
+            for value in ("", "/private-fixture"):
+                runner["environment"] = {key: value}
+                self.check(False, "Unexpected application environment")
+        del runner["environment"]
         self.check()
 
-    def test_privileged_commands(self):
+    def test_privileged_commands(self) -> None:
         self.model = self.render("docker-compose.yml", "docker-compose.egress.yml")
         for name in ("artex-runner", "egress-guard"):
             service = self.model["services"][name]
@@ -309,58 +358,56 @@ class HostMountTests(unittest.TestCase):
             self.model["services"][name] = service
         self.check()
 
-    def test_privileged_environment(self):
+    def test_privileged_environment(self) -> None:
+        self.model = self.render("docker-compose.yml", "docker-compose.egress.yml")
+        for name in ("artex-runner", "egress-guard"):
+            service = self.model["services"][name]
+            for key in ("DOCKER_SOCK", "DOCKER_HOST", "CONTAINER_HOST", "DOCKER_CONTEXT",
+                        "LD_PRELOAD", "BASH_ENV", "IPTABLES_BIN", "ARTEX_SUBNET",
+                        "ARTEX_SUBNET6", "ARTEX_GATEWAY", "UPSTREAM_DNS", "IPSET_TIMEOUT",
+                        "EGRESS_MODE", "ARTEX_DOCKER_SOCK"):
+                with self.subTest(service=name, key=key):
+                    service["environment"] = {key: "private-fixture"}
+                    self.check(False, "Unexpected application environment")
+            del service["environment"]
+        self.check()
+
+    def test_firewall_cannot_regain_host_access(self) -> None:
         self.model = self.render("docker-compose.yml", "docker-compose.egress.yml")
         services = self.model["services"]
-        firewall = services["egress-guard"]["environment"]
-        runner = services["artex-runner"]["environment"]
-        firewall.update(ARTEX_SUBNET6="fd12:3456::/64", EGRESS_FILTER_GATEWAY="1",
-                        IPSET_TIMEOUT="600", UPSTREAM_DNS="192.0.2.1,192.0.2.2")
-        self.check(False)
-        network = self.model["networks"]["default"]
-        network["enable_ipv6"] = True
-        network["ipam"]["config"].append({"subnet": "fd12:3456::/64"})
-        self.check()
-        for env, key, value in [(runner, "DOCKER_HOST", "other"), (runner, "LD_PRELOAD", "other"),
-                                (firewall, "BASH_ENV", "other"), (firewall, "IPTABLES_BIN", "other"),
-                                (firewall, "ARTEX_SUBNET", "0.0.0.0/0"), (firewall, "ARTEX_SUBNET6", "::/0"),
-                                (firewall, "ARTEX_SUBNET6", "fd12:3457::/64"),
-                                (firewall, "ARTEX_GATEWAY", "192.0.2.1"), (firewall, "UPSTREAM_DNS", "a\nb"),
-                                (firewall, "IPSET_TIMEOUT", "bad"), (firewall, "EGRESS_MODE", "bad")]:
-            with self.subTest(key=key):
-                original = env.copy()
-                env[key] = value
+        guard = services["egress-guard"]
+        for change in ({"network_mode": "host"}, {"cap_add": ["NET_ADMIN", "NET_RAW"]},
+                       {"dns": ["192.0.2.1"]}, {"user": "0:0"}, {"read_only": False},
+                       {"scale": 1}, {"privileged": True}, {"networks": {"default": {}}}):
+            with self.subTest(change=change):
+                services["egress-guard"] = {**guard, **change}
                 self.check(False)
-                env.clear()
-                env.update(original)
-        self.model["networks"]["default"]["ipam"]["config"][0]["subnet"] = "192.0.2.0/24"
-        self.check(False)
+        services["egress-guard"] = guard
+        self.check()
 
-    def test_host_overrides(self):
+    def test_host_overrides(self) -> None:
         services = self.model["services"]
+        postgres = services["postgres"]
         for key, value in [("network_mode", "host"), ("cap_add", ["NET_ADMIN"]),
                            ("security_opt", ["seccomp:unconfined"]), ("pid", "host")]:
             with self.subTest(key=key):
-                services["postgres"][key] = value
+                services["postgres"] = {**postgres, key: value}
                 self.check(False)
-                del services["postgres"][key]
+        services["postgres"] = postgres
+        self.check()
         services["other"] = {"image": "unknown"}
-        self.check(False)
+        self.check(False, "Unexpected Compose inventory")
 
-    def test_extra_storage(self):
-        env = self.model["services"]["artex-runner"]["environment"]
-        for name, ok in [("kb", True), ("keys", False)]:
-            path = self.base / name
-            path.mkdir(exist_ok=True)
-            env["ARTEX_WORKER_EXTRA_BIND_ROOTS"] = str(path)
-            self.check(False)
-            self.runner.append(dict(type="bind", source=str(path), target=str(path), read_only=True))
-            self.check(ok)
-            self.runner[-1]["read_only"] = False
-            self.check(False)
-            self.runner.pop()
+    def test_no_named_volume_adoption_on_desktop(self) -> None:
+        self.model = self.render("docker-compose.yml", "docker-compose.desktop.yml")
+        volumes = self.model["volumes"]
+        for name in ("data", "keys", "skills"):
+            volumes[name] = {"name": self.model["name"] + "_" + name}
+            self.check(False, "Unexpected PostgreSQL volume or alias")
+            del volumes[name]
+        self.check()
 
-    def test_vm_marker(self):
+    def test_vm_marker(self) -> None:
         self.check()
         for name in ("artex", "artex-runner", "postgres"):
             volumes = self.model["services"][name]["volumes"]
@@ -400,15 +447,14 @@ class HostMountTests(unittest.TestCase):
                 del service["volumes"]
         self.check()
 
-    def test_vm_marker_tmpfs_overlap(self):
+    def test_vm_marker_tmpfs_overlap(self) -> None:
         self.model = self.render("docker-compose.yml", "docker-compose.ghidra.yml")
         self.check()
-        scratch = self.model["services"]["ghidra"]["tmpfs"]
+        scratch = self.model["services"]["ghidra"].setdefault("tmpfs", [])
         scratch.append("/run:rw,size=128m")
         self.check(False)
 
-    def test_vm_marker_renderer(self):
-        policy = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
+    def test_vm_marker_renderer(self) -> None:
         fixture = self.base / "compose-fixture.yml"
         marker = "      - type: bind\n        source: /etc/artex/isolated-vm\n"
         marker += "        target: /run/artex-isolated-vm\n        read_only: true\n"
@@ -420,20 +466,50 @@ class HostMountTests(unittest.TestCase):
             with self.subTest(syntax=label):
                 fixture.write_text("services:\n  artex:\n    image: fixture\n    volumes:\n" + volumes)
                 model = self.render(fixture)
-                rejected = ("CP-001", "artex") in policy["violations"](model)
+                rejected = ("CP-001", "artex") in POLICY["violations"](model)
                 self.assertEqual(rejected, not valid)
 
-    def test_missing_runner_mount(self):
-        self.runner[:] = [m for m in self.runner if m["target"] != "/app/data/tasks"]
+    def test_no_approval_grants_on_benchmark(self) -> None:
+        self.model = self.render("docker-compose.bench.yml")
+        bench = self.model["services"]["artex-bench"]
+        bench["volumes"] = [self.panel[0]]
         self.check(False)
+        del bench["volumes"]
+        self.check()
 
-    def test_invalid_socket_options(self):
-        mount = next(m for m in self.runner if m["target"] == SOCKET)
+    def test_invalid_approval_options(self) -> None:
+        mount = next(m for m in self.runner if m["target"] == MARKER_TARGET)
         for key, value in [("create_host_path", True), ("selinux", "Z"), ("propagation", "shared")]:
             mount["bind"] = {key: value}
-            self.check(False)
+            self.check(False, "Compose release policy violation")
 
-    def test_noninteractive_engine(self):
+    def test_approved_vm_still_cannot_install_or_update(self) -> None:
+        guard = self.base / "internal/hostguard/check-vm.py"
+        guard.parent.mkdir(parents=True)
+        guard.write_text("raise SystemExit(0)\n")
+        for name in ("docker", "docker-compose", "git", "go", "npm", "curl", "sudo"):
+            stub = self.base / name
+            stub.write_text("#!/bin/sh\ntouch invoked\nexit 1\n")
+            stub.chmod(0o700)
+        config = self.base / "config.json"
+        config.write_text("private-fixture")
+        config.chmod(0o640)
+        for script in ("install.sh", "update.sh"):
+            shutil.copyfile(ROOT / script, self.base / script)
+            for choice in ("1", "2"):
+                with self.subTest(script=script, choice=choice):
+                    result = subprocess.run(["/bin/bash", script], cwd=self.base, input=choice + "\n",
+                                            env={"PATH": str(self.base) + ":/usr/bin:/bin"},
+                                            capture_output=True, text=True, timeout=5)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Deployment blocked", result.stderr)
+                    self.assertNotIn("private-fixture", result.stderr + result.stdout)
+                    self.assertFalse((self.base / "invoked").exists())
+                    self.assertFalse((self.base / ".env").exists())
+                    self.assertEqual(config.stat().st_mode & 0o777, 0o640)
+                    self.assertEqual(config.read_text(), "private-fixture")
+
+    def test_noninteractive_engine(self) -> None:
         for file in ("install.sh", "update.sh"):
             source = (ROOT / file).read_text().split('echo "====')[0]
             (self.base / "functions").write_text(source)
@@ -449,36 +525,31 @@ class HostMountTests(unittest.TestCase):
                         }
                         ensure_docker_engine
                     """], cwd=self.base, stdin=subprocess.DEVNULL, capture_output=True,
-                        env=dict(os.environ, SECURITY=security, MOUNTED=mounted, DOCKER_HOST="", DOCKER_CONTEXT=""))
+                        env=dict(PATH=os.environ["PATH"], SECURITY=security, MOUNTED=mounted,
+                                 HOME=str(self.base), DOCKER_HOST="", DOCKER_CONTEXT=""))
                     self.assertEqual(result.returncode == 0, ok, result.stderr)
 
-    def test_installer_and_updater_check_panel_before_build_and_startup(self):
-        # Use the shell functions and real checker. Stub the VM, engine and
-        # setup boundaries so no install, build, restart or network can occur.
-        hostguard = self.base / "internal" / "hostguard"
-        hostguard.mkdir(parents=True)
-        (hostguard / "check-vm.py").write_text("# Inert VM fixture\n")
+    def test_legacy_helpers_cannot_build_or_start_even_with_a_valid_model(self) -> None:
+        # The public commands stop earlier. Exercise their second gate with
+        # inert shell fixtures so an accidental menu restoration still fails.
+        guard = self.base / "internal/hostguard/check-vm.py"
+        guard.parent.mkdir(parents=True)
+        guard.write_text("raise SystemExit(0)\n")
         scripts = self.base / "scripts"
         scripts.mkdir()
         for file in ("check-host-mounts.py", "compose_policy.py"):
             shutil.copyfile(ROOT / "scripts" / file, scripts / file)
         (self.base / ".env").touch()
         valid = json.dumps(self.model)
-        canary = "fixture-invalid-sandbox-value-must-stay-private"
-        self.model["services"]["artex"]["environment"]["ARTEX_SANDBOX"] = canary
+        self.model["services"]["artex"]["environment"]["ARTEX_SANDBOX"] = "private-fixture"
         invalid = json.dumps(self.model)
-
         for file, function in (("install.sh", "install_docker"), ("update.sh", "update_docker")):
             functions = (ROOT / file).read_text().split('echo "====', 1)[0]
             (self.base / "functions").write_text(functions)
-            for before, after, actions in ((invalid, valid, []),
-                                           (valid, invalid, ["build", "build-only"]),
-                                           (valid, valid, ["build", "build-only", "up"])):
-                with self.subTest(file=file, actions=actions):
-                    (self.base / "before.json").write_text(before)
-                    (self.base / "after.json").write_text(after)
-                    calls = self.base / "calls"
-                    calls.write_text("")
+            for model, reason in ((invalid, "Unexpected panel startup settings"),
+                                  (valid, "Deployment blocked")):
+                with self.subTest(file=file, reason=reason):
+                    (self.base / "model.json").write_text(model)
                     result = subprocess.run(["bash", "-c", r"""
                         source ./functions
                         ensure_docker(){ :; }
@@ -491,29 +562,23 @@ class HostMountTests(unittest.TestCase):
                         detect_compose(){ :; }
                         docker(){ [[ $* == 'buildx version' ]]; }
                         compose_fixture(){
-                            case "$*" in
-                                '--profile * config --format json')
-                                    if [[ -s calls ]]; then cat after.json; else cat before.json; fi ;;
-                                'build artex artex-runner') echo build >> calls ;;
-                                '--profile build-only build artex-worker artex-egress-proxy')
-                                    echo build-only >> calls ;;
-                                'up -d'|'up -d artex artex-runner') echo up >> calls ;;
-                                *) return 96 ;;
-                            esac
+                            if [[ $* == '--profile * config --format json' ]]; then
+                                cat model.json
+                            else
+                                touch invoked
+                                return 96
+                            fi
                         }
                         COMPOSE_CMD=(compose_fixture)
                         DOCKER_SOCK_RESOLVED=$2
                         "$1"
                     """, "fixture", function, SOCKET], cwd=self.base, stdin=subprocess.DEVNULL,
                         capture_output=True, text=True, timeout=10, env={"PATH": os.environ["PATH"]})
-                    if "up" in actions:
-                        self.assertEqual(result.returncode, 0, result.stderr)
-                    else:
-                        self.assertNotEqual(result.returncode, 0, result.stderr)
-                        self.assertIn("Unexpected panel startup settings", result.stderr)
-                        self.assertIn("Refusing to continue", result.stderr)
-                        self.assertNotIn(canary, result.stdout + result.stderr)
-                    self.assertEqual(calls.read_text().splitlines(), actions)
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(reason, result.stderr)
+                    self.assertIn("Refusing to continue", result.stderr)
+                    self.assertNotIn("private-fixture", result.stdout + result.stderr)
+                    self.assertFalse((self.base / "invoked").exists())
 
 
 if __name__ == "__main__":

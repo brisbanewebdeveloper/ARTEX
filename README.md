@@ -1,10 +1,4 @@
-> **Deployment restored on `custom` for educational purposes.** The container
-> recipes, Compose files and install/update scripts are restored from upstream
-> main so the autonomous offensive capabilities can run in an evaluation
-> environment. This is not an approved production deployment: the release
-> criteria in the [deployment hold](docs/merge-review.md#deployment-hold)
-> (independent review of every deployment input, VM isolation and runtime
-> validation) remain the gate for production use.
+> **Deployment is blocked on `custom`, including educational use.** The installer, updater and local entrypoint refuse to launch even with VM approval. The Compose files are for [offline review](docs/merge-review.md#deployment-hold) only. Do not apply them to existing projects. Every service defaults to zero replicas and no migration is provided.
 
 <div align="center">
 
@@ -52,48 +46,17 @@ justify it, and every autonomous action passes through scope rules, approval gat
 
 ---
 
-> **Installing ARTEX for the first time?** [INSTALL.md](INSTALL.md) has the three-command Docker
-> setup, the first login with the setup token, and fixes for the most common installation errors.
-
 ## Quick start
 
-**The custom branch requires a dedicated isolated Linux VM.** Check the
-[VM requirements](INSTALL.md#dedicated-vm) before using any installation
-path. Older platform-specific instructions elsewhere in this repository
-do not waive that requirement. Never expose a workstation's engine socket
-or sensitive directories to the guest.
+On this branch, start with an offline review. Keep credentials, engine sockets and existing project data out of the checkout used for tests. See the [review requirements](docs/merge-review.md#deployment-hold) for renderer compatibility.
 
 ```bash
-git clone --branch custom https://github.com/brisbanewebdeveloper/ARTEX.git
-cd ARTEX
-cp .env.example .env            # set POSTGRES_PASSWORD, ARTEX_RUNNER_TOKEN and ARTEX_DOCKER_SOCK
-docker compose build artex artex-runner
-docker compose --profile build-only build artex-worker artex-egress-proxy
-docker compose up -d            # starts PostgreSQL, the panel and the runner
+python3 -IB scripts/test-compose-policy.py
+python3 -IB scripts/test-host-mounts.py
+python3 -IB scripts/test-publication-hold.py
 ```
 
-The `artex-worker` and `artex-egress-proxy` images are build-only services: the runner
-instantiates them per task from the Docker socket, and a plain `docker compose up -d --build`
-does not build them, so the first task of a fresh install would fail with
-`No such image: artex-egress-proxy:local` (#900).
-
-Open **http://localhost:8787**. On the first visit `/setup` asks for the one-time setup token
-printed at startup:
-
-```bash
-docker compose logs artex | grep "Setup token"
-```
-
-> **On Docker Desktop for Windows or macOS**, add the Desktop overlay so agent isolation holds:
-> run the two build commands above, then start with
-> `docker compose -f docker-compose.yml -f docker-compose.desktop.yml up -d`. Without it the
-> `artex` container crash-loops on the isolation self-test. See
-> [Docker Desktop on Windows and macOS](#docker-desktop-on-windows-and-macos).
-
-> Multi-arch release images (`linux/amd64`, `linux/arm64`) are published to GitHub Container
-> Registry at `ghcr.io/baarai/artex`; `0.7.1` and later pull anonymously. For pulling the
-> prebuilt image and all other installation paths (script, binaries, source, release archives),
-> see [Installation](#installation).
+These checks use synthetic settings and never start ARTEX. A pass does not authorize deployment or publication. All installation and operations examples below describe historical behavior.
 
 ---
 
@@ -389,6 +352,11 @@ worker remains confined to the intent it claimed.
 
 ## Installation
 
+**Installation is suspended.** See the [deployment hold](docs/merge-review.md#deployment-hold) and [VM requirements](INSTALL.md#dedicated-vm). Do not use these older instructions to start or update a project.
+
+<details>
+<summary>Historical installation instructions for reference only</summary>
+
 > Requires **PostgreSQL**; exploration requires an **LLM** (`ANTHROPIC_API_KEY` or
 > `OPENAI_API_KEY`, also configurable in the UI).
 
@@ -646,6 +614,8 @@ virtualization environments or security policies. Pass `--upx` only after confir
 runtime supports it.
 
 ---
+
+</details>
 
 ## Configuration
 
@@ -918,6 +888,8 @@ same list above enables it, so with nginx in front, the 443 server answers with 
 ---
 
 ## Operations
+
+> **Historical operations only.** Do not use the held Compose definitions with existing workloads or data. See the [deployment hold](docs/merge-review.md#deployment-hold).
 
 ### Troubleshooting an empty tool call
 
@@ -1258,6 +1230,8 @@ dispute caused by the use of this tool (whether used properly or not). **Downloa
 using this project means you have read, understood and agreed to all of the above terms.**
 
 ## Container Sandbox (`ARTEX_SANDBOX=required` default)
+
+> **Historical behavior only.** The reviewed files require isolation unconditionally and grant no engine access. The runner cannot create workers. The examples below do not apply to the held configuration.
 
 > **Breaking change:** `ARTEX_SANDBOX` defaults to `required`. Agent commands
 > (`Bash`, shell, custom command/script tools) execute inside disposable per-task

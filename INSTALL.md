@@ -1,22 +1,8 @@
-> **Deployment restored on `custom` for educational purposes.** The container
-> recipes, Compose files and install/update scripts are restored from upstream
-> main so the autonomous offensive capabilities can run in an evaluation
-> environment. This is not an approved production deployment: the release
-> criteria in the [deployment hold](docs/merge-review.md#deployment-hold)
-> (independent review of every deployment input, VM isolation and runtime
-> validation) remain the gate for production use.
+> **Deployment is blocked on `custom`, including educational use.** The installer, updater and local entrypoint refuse to launch even with VM approval. The Compose files are for [offline review](docs/merge-review.md#deployment-hold) only. Do not apply them to existing projects. Every service defaults to zero replicas and no migration is provided.
 
 # Install ARTEX
 
-ARTEX is self-hosted. The supported setup is Docker Compose, which starts ARTEX and PostgreSQL
-together. You need an LLM API key for exploration, but the console starts without one and you can
-add it later in the UI.
-
-| Path | Needs | Use it when |
-| --- | --- | --- |
-| One-click script | Docker with Compose v2, or Go 1.26 and Node 22 | You want the script to choose Docker or a local build |
-| Docker Compose | Docker Engine 24+, Compose v2, buildx | You want to see and control every step |
-| Prebuilt binary or source build | Go 1.26, Node 22, an existing PostgreSQL | You cannot run Docker or want a single binary |
+Use the [offline checks](README.md#quick-start) to review this revision. The application services have no network access, engine socket or writable project storage. Existing installations, keys and databases stay in place. No data is copied into new volumes. Do not supply credentials, issue approval or change permissions to try to start the held configuration.
 
 ## Dedicated VM
 
@@ -47,14 +33,7 @@ It refuses containers, unrecognized guests and common shared filesystems.
 Run `python3 -I internal/hostguard/check-vm.py` to check the policy without
 starting services. A passing result does not attest to hypervisor settings.
 
-The installer, updater, supervisor and systemd example check the guest.
-New custom panel and runner builds also check at startup. Compose requires
-a read-only approval file mount and cannot create its source. Containers
-cannot independently verify the guest. Direct Compose, older binaries
-and upstream GHCR images do not perform the full host check. Use the
-reviewed custom build. Other orchestration environments must independently
-enforce equivalent isolation and supply the read-only approval mount.
-Desktop and WSL instructions below are historical migration guidance only.
+The VM requirement remains in force. The installer, updater and supervisor stop even after a successful guest check. The approval mount must be read-only and must never create its source. Direct Compose commands, older binaries and upstream images are outside the script hold. They cannot establish isolation or authorize deployment.
 
 For Helm, the entire cluster must be dedicated to this guest boundary.
 The chart requires the administrator-controlled node label
@@ -63,6 +42,9 @@ a separate `artex-vm-approval` ConfigMap whose `approval` key has the
 same exact contents as the guest approval. The chart never issues either.
 Require NodeRestriction and restrict approval writes to administrators.
 A label and ConfigMap are administrative controls, not hypervisor proof.
+
+<details>
+<summary>Historical setup and troubleshooting only. Do not apply these instructions to the held branch.</summary>
 
 ## Requirements
 
@@ -320,6 +302,8 @@ owner and reject symbolic links for those files.
 Take a VM snapshot before updating or applying database migrations.
 Back up PostgreSQL, `./data` and `./keys`: see [Backups](README.md#backups). A database
 dump without `keys/secret.key` cannot restore the encrypted secrets.
+
+</details>
 
 ## Getting help
 

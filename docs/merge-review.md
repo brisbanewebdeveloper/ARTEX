@@ -27,28 +27,20 @@ authorise a later run. Each run checks its own candidate.
 
 ## Deployment hold
 
-The former script-level hold is lifted for **educational purposes only**:
-`install.sh` and `update.sh` run the full Docker or local flow again, and the
-shipped Dockerfiles and Compose files are the upstream main definitions plus
-this branch's host hardening (VM approval mounts, read-only engine socket,
-resource caps, non-root build-only services). The deployment is not
-production-approved: the criteria in this section, including independent
-review of every deployment input, VM isolation and runtime validation, remain
-the gate for production use.
+**Deployment is blocked on `custom`, including educational use.** The installer, updater and local entrypoint stop even in an approved VM. The mount checker rejects deployment of a valid review model as well as rejecting altered or incomplete models. The separate [publication hold](host-security-review.md) remains in effect.
 
-Changes to the deployment files, the policy or its tests require manual
-review. Existing deployments are untouched. Direct Docker commands, Helm,
-third-party images and previously downloaded scripts are outside this
-script-level control. Do not use them to bypass the remaining criteria.
+All eight Compose files are review inputs. Every service, including PostgreSQL and both services in the `build-only` profile, has a [default scale](https://docs.docker.com/reference/compose-file/services/#scale) of zero. The application definitions disable networking and grant no published ports, engine access or writable storage. Their only permitted bind is the approval file where required. The panel inherits the image command, uses `10002:10002` and requires isolation even if the caller specifies otherwise. Its identity differs from the worker and executor. The runner uses `10003:10003` and has no added capabilities.
+
+**Do not apply these files to an existing project.** Zero replicas can stop existing services. This default is not an access control on direct Docker operations. Old binaries, previously downloaded images, custom overrides, Helm and direct builds remain outside the script hold. No files, keys, databases or existing volumes are migrated. Independent review of deployment inputs, VM isolation and runtime evidence is required before lifting either hold.
 
 The offline and merge checks render all three standalone Compose files and
 each reviewed overlay with the local base, including inactive profiles. They
 use disposable settings, no daemon, no network and no real environment files.
 Arbitrary combinations of overlays and site-specific settings remain unverified.
 A missing input, failed renderer or unknown Compose file blocks approval.
-The standalone static Compose v2 binary must be installed at
-`/usr/libexec/docker/cli-plugins/docker-compose` (tested with v2.40.3).
-Run `python3 -IB scripts/test-compose-policy.py` for policy regression tests.
+The documented release toolchain uses standalone static Compose v2 at `/usr/libexec/docker/cli-plugins/docker-compose`. The renderer must preserve the explicit Boolean `create_host_path: false`. Reject an incomplete rendering, even when the declaration is present in YAML. A local test with a different renderer does not certify the v2 toolchain.
+
+Run `python3 -IB scripts/test-compose-policy.py` for the release rules and `python3 -IB scripts/test-host-mounts.py` for the full inventory, held service settings and negative cases. Neither command requires real credentials or a running engine.
 
 | Rule | Required outcome |
 | --- | --- |
@@ -84,12 +76,7 @@ API, the build process itself, or services already running.
 
 ### Compatibility and migration review
 
-The existing runner depends on the engine API and writable workspace and audit
-paths. The optional firewall changes guest networking, and the benchmark uses
-host networking. The VM approval file currently uses a bind mount. The desktop
-overlay alone cannot resolve these conflicts. Keep the VM requirement intact.
-The three root-image findings require separate remediation and verification
-of identity separation, storage ownership and firewall privileges.
+These restrictions deliberately break the previous launch contract. The runner cannot control an engine, change ownership or share task and audit directories. The firewall cannot change network rules, and the benchmark has no host network or credential file. Ghidra has neither a project volume nor writable scratch mounts. The Desktop, SELinux and sandbox overlays must not restore storage or privileges. The PostgreSQL image, database and socket volume mappings remain unchanged. The three image-level findings still require separate review.
 
 Before release, inventory and back up database, keys, application data, skills,
 task and audit storage. Verify ownership, integrity, restoration and rollback
@@ -288,31 +275,17 @@ open until the relevant isolation and permission checks pass.
 - The panel uses root to switch child processes to a separate account in
   `server/execpriv.go`. Verify that children still run under a distinct UID
   and cannot access panel secrets before changing the image default.
-- The runner drops capabilities and adds CHOWN. Verify storage ownership
-  and daemon isolation separately. A read-only socket mount still permits
-  Docker API requests. A non-root process with socket access can retain
-  control over resources managed by that daemon.
-- The optional egress guard uses host networking and NET_ADMIN. Validate
-  firewall permissions and cleanup in a disposable VM before changing its
-  user. Review the host networking requirement separately.
+- The old runner relied on `CHOWN` and a control socket. The held models grant neither. A read-only socket mount would still allow Docker API requests.
+- The firewall image expected host networking and elevated privileges. The held overlay does not install any firewall rules. Do not rely on it for containment.
 
-The installer and updater check the resolved Compose model across profiles
-before build and before startup. They reject unverified runner privileges,
-unexpected host mounts and conflicting Docker endpoints. The merge workflow
-requires separate review for changes to the mount checker and its tests.
-Direct Compose launches bypass the installer and updater checks. The
-runner's read-only filesystem and socket mount still allow API operations.
-Use a dedicated rootless daemon on an isolated VM with no sensitive files
-or unrelated workloads. See [installation requirements](../INSTALL.md).
+The [mount checker](../scripts/check-host-mounts.py) reads the resolved model without examining or creating application storage. Its command-line interface always exits with failure. A policy violation fails validation, and a conforming model reaches the deployment hold. Changes to this checker and its tests require separate review.
 
 The VM requirement applies to deployment. Isolated repository reviews
 and static scans do not start services and remain available outside a VM.
 Run `python3 -IB scripts/test-vm.py` for the guest policy fixtures and
 `go test ./internal/hostguard` for the read-only mount checks.
 
-Run `python3 scripts/test-host-mounts.py` with Docker Compose v2 to check
-the rendered configurations and simulated storage and privilege changes.
-Run `bash scripts/test-docker-sock.sh` for socket resolution tests.
+Run `bash scripts/test-start-sh.sh` to verify that the entrypoint refuses startup with both accepted and rejected VM fixtures. Run the legacy socket resolver tests only in a disposable copy because they write to a local environment file.
 
 Run `bash scripts/test-merge.sh` for isolated workflow tests with simulated
 GitHub, Codex and scanner responses.

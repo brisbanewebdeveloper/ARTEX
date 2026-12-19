@@ -1,5 +1,7 @@
 # egress-guard
 
+> **Inactive on `custom`.** The [deployment hold](../docs/merge-review.md#deployment-hold) sets the service to zero replicas with no network, added capabilities or host directories. This overlay provides no active firewall protection. The behavior and operations below are historical.
+
 DNS-driven egress allowlist for the ARTEX container. It blocks data from leaving
 to arbitrary hosts (e.g. a malicious PoC sending the keys to an attacker) without
 breaking asset discovery: any subdomain of an in-scope domain is allowed

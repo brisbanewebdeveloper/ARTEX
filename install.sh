@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ARTEX install script: 1) all-Docker  2) local build & run
+# Deployment is on hold. Keep the legacy helpers for offline regression tests.
 set -euo pipefail
 original_umask="$(umask)"
 umask 077
@@ -400,14 +400,8 @@ JSON
 }
 
 echo "=============================="
+# VM approval alone cannot release the hold. Stop before any menu, Git,
+# credentials, engine discovery, dependency installation or build.
+echo "Deployment blocked pending security review. See docs/merge-review.md." >&2
 python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"
-echo "  ARTEX Install (educational purposes only; see docs/merge-review.md)"
-echo "  1) All-Docker install"
-echo "  2) Run locally (go build)"
-echo "=============================="
-protect_secrets
-case "$(ask 'Choose' 1)" in
-  1) install_docker ;;
-  2) install_local ;;
-  *) die "invalid choice" ;;
-esac
+exit 1
