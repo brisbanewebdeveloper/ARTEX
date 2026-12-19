@@ -17,7 +17,7 @@ PANEL_IMAGE = ("ghcr.io/baarai/artex:0.7.1@sha256:"
 # The installer uses Python isolated mode, which excludes sibling imports.
 POLICY = runpy.run_path(str(Path(__file__).resolve().with_name("compose_policy.py")))
 VOLUMES = {
-    "postgres": {"/var/lib/postgresql/data": "pgdata"},
+    "postgres": {"/var/lib/postgresql/data": "pgdata", "/run/postgresql": "pgrun"},
     "artex": {"/app/" + name: name for name in ("data", "keys", "skills")},
     "ghidra": {"/data/ghidra_projects": "ghidra-data"},
 }
@@ -108,6 +108,13 @@ def check_panel(service: dict, base: Path) -> None:
 def check(model, socket, base):
     services = model["services"]
     check_panel(services["artex"], base)
+    if services["postgres"].get("read_only") is not True:
+        refuse("Expected a read-only PostgreSQL root filesystem")
+    required_postgres = set(VOLUMES["postgres"].values())
+    postgres_names = {model["name"] + "_" + source for source in required_postgres}
+    for key, volume in model["volumes"].items():
+        if key not in required_postgres and volume.get("name") in postgres_names:
+            refuse("Unexpected PostgreSQL volume alias")
     runner = services["artex-runner"]
     env = runner.get("environment", {})
     # Do not accept alternate engine endpoints, loader variables or shell
@@ -204,6 +211,13 @@ def check(model, socket, base):
                     refuse("Unexpected volume name")
                 if volume.get("external") or volume.get("driver_opts") or volume.get("driver", "local") != "local":
                     refuse("Custom volume drivers and host-backed volume options require review")
+                if name == "postgres":
+                    # Compose may render a plain writable mount with an empty volume object.
+                    if (source not in required_postgres or mount.get("read_only", False) is not False
+                            or mount.get("volume", {}) != {}
+                            or set(mount) - {"type", "source", "target", "read_only", "volume"}):
+                        refuse("Expected unique writable PostgreSQL volumes without mount options")
+                    required_postgres.remove(source)
                 continue
             if kind != "bind" or not source:
                 refuse(f"Unknown storage on {name}")
@@ -240,6 +254,8 @@ def check(model, socket, base):
             check_directory(base, relative)
             if relative in ("data", "keys"):
                 private.add(base / relative)
+    if required_postgres:
+        refuse("Missing PostgreSQL storage")
     if required:
         refuse("Missing runner storage")
     if extras:

@@ -82,8 +82,63 @@ class HostMountTests(unittest.TestCase):
                 model = self.render(*files)
                 rules = {rule for rule, service in policy["violations"](model)
                          if service == "postgres"}
-                self.assertLessEqual(rules, {"CP-007"}, "Unexpected PostgreSQL policy findings")
-                self.assertEqual(model["services"]["postgres"]["user"], "70:70")
+                self.assertFalse(rules, f"Unexpected PostgreSQL policy findings: {rules}")
+                postgres = model["services"]["postgres"]
+                self.assertEqual(postgres["user"], "70:70")
+                self.assertIs(postgres["read_only"], True)
+                self.assertCountEqual(
+                    [(m["source"], m["target"]) for m in postgres["volumes"] if m["type"] == "volume"],
+                    [("pgdata", "/var/lib/postgresql/data"), ("pgrun", "/run/postgresql")],
+                )
+
+    def test_postgres_requires_read_only_root(self) -> None:
+        postgres = self.model["services"]["postgres"]
+        del postgres["read_only"]
+        self.check(False, "read-only PostgreSQL root")
+        for value in (False, "true", 1):
+            with self.subTest(value=value):
+                postgres["read_only"] = value
+                self.check(False, "read-only PostgreSQL root")
+
+    def test_postgres_requires_exact_writable_storage(self) -> None:
+        postgres = self.model["services"]["postgres"]
+        mounts = postgres["volumes"]
+        for mount in mounts:
+            if mount["type"] != "volume":
+                continue
+            source = mount["source"]
+            others = [m for m in mounts if m is not mount]
+            postgres["volumes"] = others
+            self.check(False, "Missing PostgreSQL storage")
+            postgres["volumes"] = [*mounts, mount]
+            self.check(False, "unique writable PostgreSQL volumes")
+            for change in (dict(source="other"), dict(target="/tmp"), dict(type="bind", source="/tmp"),
+                           dict(type="tmpfs"), dict(read_only=True), dict(read_only=0), dict(bind={}),
+                           dict(volume={"subpath": "other"}), dict(volume={"nocopy": True}),
+                           dict(consistency="cached")):
+                with self.subTest(source=source, change=change):
+                    postgres["volumes"] = [*others, {**mount, **change}]
+                    self.check(False)
+            postgres["volumes"] = mounts
+        self.check()
+
+    def test_postgres_volumes_are_private_to_the_project_and_service(self) -> None:
+        volumes = self.model["volumes"]
+        for source in ("pgdata", "pgrun"):
+            volume = volumes[source]
+            for change in (dict(name="other_" + source), dict(external=True), dict(driver="other"),
+                           dict(driver_opts={"type": "none", "o": "bind", "device": "/tmp"})):
+                with self.subTest(source=source, change=change):
+                    volumes[source] = {**volume, **change}
+                    self.check(False)
+            volumes[source] = volume
+            volumes["alias"] = volume
+            self.check(False, "PostgreSQL volume alias")
+            del volumes["alias"]
+            self.panel.append(dict(type="volume", source=source, target="/app/data"))
+            self.check(False, "Unexpected volume mapping on artex")
+            self.panel.pop()
+        self.check()
 
     def test_panel_startup_requires_isolation(self):
         services = self.model["services"]

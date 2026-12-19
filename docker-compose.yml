@@ -14,6 +14,7 @@ services:
     pids_limit: 256
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
     user: "70:70"
+    read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
@@ -34,6 +35,7 @@ services:
         bind:
           create_host_path: false
       - pgdata:/var/lib/postgresql/data
+      - pgrun:/run/postgresql
     healthcheck:
       test: ["CMD", "pg_isready", "-U", "${POSTGRES_USER:-artex}", "-d", "${POSTGRES_DB:-artex}"]
       interval: 5s
@@ -274,3 +276,4 @@ networks:
 
 volumes:
   pgdata:
+  pgrun:
