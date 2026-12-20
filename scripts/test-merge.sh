@@ -11,7 +11,7 @@ python3 -I scripts/test-merge-secrets.py
 cp merge.sh scripts/merge_guard.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
 # These shell fixtures simulate scanner exits and reports. Only replace the
 # sandbox in the disposable copy. test-scanner-isolation.py tests real bwrap.
-sed -i 's/result = isolated_scanner(command)/result = subprocess.run(command, capture_output=True)/' "$temp/merge_guard.py"
+sed -i '/^def _launch_isolated(/a\    return subprocess.run(command, capture_output=True)' "$temp/merge_guard.py"
 cd "$temp"
 (
   source ./merge.sh
@@ -78,6 +78,11 @@ case "$(basename "$0")" in
     if [[ $RESULT == leak ]]; then echo '[{"File":"candidate/file","Secret":"SENSITIVE_CANARY"}]'; exit 10; fi
     echo '[]' ;;
   docker-compose)
+    if [[ $* == 'version --short' ]]; then
+      if [[ $RESULT == oldcompose ]]; then echo '2.40.3'; else echo '5.8.0'; fi
+      exit 0
+    fi
+    if [[ $RESULT == oldcompose ]]; then touch "$TMPDIR/unexpected-render"; exit 1; fi
     if [[ $RESULT == badcompose ]]; then exit 1; fi
     extra=''
     if [[ $RESULT == hostnet ]]; then extra=',"network_mode":"host"'; fi
@@ -288,6 +293,9 @@ RESULT=github_fail reject 'GitHub authentication failed'
 touch -t 200101010101 "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
 reject 'Go cache missing, expired or invalid'
 touch "$XDG_CACHE_HOME/osv-scalibr/Go/all.zip"
+RESULT=oldcompose reject 'Docker Compose 5.8.0 is required for static verification.'
+test ! -e "$temp/unexpected-render"
+test "$(remote main)" = "$original"
 for RESULT in misconfig hostnet; do
   reject 'Fork sync blocked'
   if ./merge.sh --audit-only >../log 2>&1; then exit 1; fi

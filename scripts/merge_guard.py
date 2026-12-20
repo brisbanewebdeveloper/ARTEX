@@ -82,16 +82,29 @@ def isolated_scanner(command):
     tool = command[0]
     executable = SUPPORT["executable"](tool)
     if not executable:
+        if tool == "docker-compose":
+            raise SetupError(SUPPORT["COMPOSE_REQUIREMENT"])
         raise SetupError("Missing scanner " + tool)
+    binary = Path(executable).resolve()
+    # Probe the same resolved executable inside the scanner boundary. A
+    # separate startup check cannot vouch for a later review invocation.
+    if tool == "docker-compose" and tuple(command) != SUPPORT["COMPOSE_PROBE"]:
+        probe = _launch_isolated(list(SUPPORT["COMPOSE_PROBE"]), binary)
+        SUPPORT["require_compose_version"](probe, isolated=True)
+    return _launch_isolated(command, binary)
+
+
+def _launch_isolated(command: list[str], binary: Path) -> subprocess.CompletedProcess:
+    tool = command[0]
     if sys.platform == "darwin":
-        return SUPPORT["mac_scanner"](command, Path(executable).resolve())
+        return SUPPORT["mac_scanner"](command, binary)
     if sys.platform != "linux":
         raise SetupError("Unsupported scanner platform")
     argv = ["/usr/bin/bwrap", "--unshare-all", "--unshare-user", "--disable-userns", "--new-session",
             "--die-with-parent", "--cap-drop", "ALL", "--clearenv",
             "--setenv", "HOME", "/tmp", "--setenv", "XDG_CACHE_HOME", "/cache",
             "--setenv", "PATH", "/bin", "--tmpfs", "/tmp", "--dev", "/dev",
-            "--ro-bind", str(Path(executable).resolve()), "/bin/" + tool,
+            "--ro-bind", str(binary), "/bin/" + tool,
             "--ro-bind", "candidate", "/work/candidate", "--chdir", "/work"]
     if Path("candidate/.git").exists():
         argv += ["--tmpfs", "/work/candidate/.git"]

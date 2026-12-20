@@ -47,13 +47,42 @@ class SupportTests(unittest.TestCase):
             archive(self.root / "osv-scalibr" / name / "all.zip")
         policy(self.root / "trivy/policy")
 
-    def test_missing_tools_reported_together(self):
-        with patch.dict(prepare.__globals__, {"executable": lambda _: None}), \
-             patch("os.access", return_value=False), patch("os.geteuid", return_value=501), \
-             patch.object(sys, "platform", "darwin"), self.assertRaises(SetupError) as err:
-            support["dependencies"]()
-        for name in (*support["TOOLS"], "/usr/bin/sandbox-exec"):
-            self.assertIn(name, str(err.exception))
+    def test_missing_tools_reported_together(self) -> None:
+        for platform, sandbox in (("darwin", "sandbox-exec"), ("linux", "bwrap")):
+            with self.subTest(platform=platform), patch.object(sys, "platform", platform), \
+                 patch.dict(prepare.__globals__, {"executable": lambda _: None}), \
+                 patch("os.access", return_value=False), patch("os.geteuid", return_value=501):
+                with self.assertRaises(SetupError) as err:
+                    support["dependencies"]()
+                for name in (*support["TOOLS"], "/usr/bin/" + sandbox, "Docker Compose 5.8.0"):
+                    self.assertIn(name, str(err.exception))
+                self.assertNotIn("Compose v2", str(err.exception))
+
+    def test_startup_requires_exact_compose_version(self) -> None:
+        for output in (b"5.8.0", b"5.8.0\n", b"5.8.0\r\n"):
+            with self.subTest(output=output), patch.object(sys, "platform", "linux"):
+                launch = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=output))
+                support["check_startup"](launch, Mock())
+                self.assertEqual([call.args[0] for call in launch.call_args_list], [
+                    ["gitleaks", "version"], ["shellcheck", "--version"], ["trivy", "--version"],
+                    ["osv-scanner", "--version"], ["docker-compose", "version", "--short"],
+                ])
+
+    def test_startup_rejects_wrong_or_unreadable_versions_without_echo(self) -> None:
+        for code, output in (
+            (0, b"2.40.3\n"), (0, b"5.8.1\n"), (0, b"5.8.00"), (0, b"5.8.0-rc.1"), (0, b"v5.8.0"),
+            (0, b"5.8.0+build"), (0, b""), (0, b"\xff"), (0, b" 5.8.0"), (0, b"5.8.0\n\n"),
+            (0, b"5.8.0\nPRIVATE_CANARY"), (1, b"5.8.0\n"),
+        ):
+            def launch(command: list[str]) -> subprocess.CompletedProcess:
+                if command[0] == "docker-compose":
+                    return subprocess.CompletedProcess(command, code, output, b"PRIVATE_CANARY")
+                return subprocess.CompletedProcess(command, 0)
+
+            with self.subTest(code=code, output=output), patch.object(sys, "platform", "linux"):
+                with self.assertRaisesRegex(SetupError, r"Docker Compose 5\.8\.0") as err:
+                    support["check_startup"](launch, Mock())
+                self.assertNotIn("PRIVATE_CANARY", str(err.exception))
 
     def test_user_cache_override_and_offline_mode(self):
         with patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.home / "alternate"),
@@ -192,6 +221,7 @@ class SupportTests(unittest.TestCase):
 
     def test_macos_compose_and_osv_use_real_working_directory(self) -> None:
         for tool, args in (
+            ("docker-compose", ("version", "--short")),
             ("docker-compose", ("-f", "candidate/compose.yml", "config")),
             ("docker-compose", ("--project-directory", "/tmp", "-f", "candidate/compose.bench.yml", "config")),
             ("osv-scanner", ("--version",)),

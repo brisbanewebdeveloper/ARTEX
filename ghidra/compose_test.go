@@ -10,8 +10,8 @@ import (
 )
 
 func TestComposeOverlayIsHeldAndDisconnected(t *testing.T) {
-	const overlay = "../docker-compose.ghidra.yml"
-	raw, err := os.ReadFile(overlay)
+	const overlay = "docker-compose.ghidra.yml"
+	raw, err := os.ReadFile("../" + overlay)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,14 +26,9 @@ func TestComposeOverlayIsHeldAndDisconnected(t *testing.T) {
 	if strings.Contains(string(raw), "tmpfs:") || strings.Contains(string(raw), "/home") {
 		t.Error("the held overlay must not mount scratch storage or mask the image home directory")
 	}
-	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skip("docker CLI unavailable, only static checks ran")
-	}
-	dir := t.TempDir()
-	cmd := exec.Command("docker", "compose", "--env-file", os.DevNull, "--project-directory", dir,
-		"-f", "../docker-compose.yml", "-f", overlay, "config", "--format", "json")
-	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "DOCKER_CONFIG=" + dir,
-		"DOCKER_HOST=unix:///nonexistent", "POSTGRES_PASSWORD=fixture"}
+	cmd := exec.Command("python3", "-IB", "../scripts/compose_fixture.py", "docker-compose.yml", overlay)
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatalf("render Compose model: %v", err)

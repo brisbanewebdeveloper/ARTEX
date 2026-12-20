@@ -48,7 +48,7 @@ justify it, and every autonomous action passes through scope rules, approval gat
 
 ## Quick start
 
-Static verification requires [Docker Compose 5.8.0](docs/merge-review.md#compose-for-static-verification). Check the renderer version before running the offline tests. Keep credentials, engine sockets and existing project data out of the test checkout.
+Static verification requires [Docker Compose 5.8.0](docs/merge-review.md#compose-for-static-verification). If the selected executable fails to report that exact version, the checks stop before rendering. Keep credentials, engine sockets and existing project data out of the test checkout.
 
 ```bash
 python3 -IB scripts/test-compose-policy.py

@@ -16,12 +16,24 @@ import zipfile
 
 ECOSYSTEMS = ("Go", "npm", "PyPI")
 TOOLS = ("gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose")
+COMPOSE_VERSION = "5.8.0"
+COMPOSE_REQUIREMENT = f"Docker Compose {COMPOSE_VERSION} is required for static verification."
+COMPOSE_PROBE = ("docker-compose", "version", "--short")
 HOMEBREW_PREFIXES = (Path("/opt/homebrew"), Path("/usr/local"))
 WEEK = 7 * 86400
 
 
 class SetupError(ValueError):
     """Fixed diagnostic suitable for showing on the terminal."""
+
+
+def require_compose_version(result: subprocess.CompletedProcess, *, isolated: bool) -> None:
+    """Accept only the short version and an optional single line ending."""
+    expected = COMPOSE_VERSION.encode("ascii")
+    if result.returncode and isolated:
+        raise SetupError(f"{COMPOSE_REQUIREMENT} {scanner_error('docker-compose', result)}")
+    if result.returncode or result.stdout not in (expected, expected + b"\n", expected + b"\r\n"):
+        raise SetupError(COMPOSE_REQUIREMENT)
 
 
 def executable(tool):
@@ -47,9 +59,9 @@ def dependencies():
     if not os.access(sandbox, os.X_OK):
         missing.append(sandbox)
     if missing:
-        hint = ("Check Homebrew PATH and Docker Compose v2. If sandbox-exec is unavailable use Linux."
-                if sys.platform == "darwin" else "Install Bubblewrap and trusted static scanners including Compose v2.")
-        raise SetupError("Missing scanner requirements: " + ", ".join(missing) + ". " + hint)
+        hint = ("Check Homebrew PATH. If sandbox-exec is unavailable use Linux."
+                if sys.platform == "darwin" else "Install Bubblewrap and trusted static scanners.")
+        raise SetupError(f"Missing scanner requirements: {', '.join(missing)}. {hint} {COMPOSE_REQUIREMENT}")
 
 
 def roots():
@@ -320,8 +332,11 @@ def check_startup(launch, record):
         record("preflight", value="macos-profile-ready")
         print("macOS sandbox startup passed.", flush=True)
     for tool in TOOLS:
-        option = "version" if tool in ("docker-compose", "gitleaks") else "--version"
         record("running", tool=tool)
+        if tool == "docker-compose":
+            require_compose_version(launch(list(COMPOSE_PROBE)), isolated=True)
+            continue
+        option = "version" if tool == "gitleaks" else "--version"
         result = launch([tool, option])
         if result.returncode:
             raise scanner_error(tool, result)

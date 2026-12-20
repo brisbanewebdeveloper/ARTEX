@@ -129,13 +129,17 @@ Install the scanners on `PATH` from verified releases. Versions exercised on a s
 
 Offline and merge checks require the standalone **Docker Compose 5.8.0** executable. Linux requires a statically linked binary. This requirement applies only to static verification. The [deployment hold](#deployment-hold) and [publication hold](host-security-review.md) remain in force.
 
-The [scanner](../scripts/scanner_support.py) checks known executable paths before searching `PATH`. It does not enforce the version. On Linux, check its preferred executable directly.
+The [scanner](../scripts/scanner_support.py) checks known executable paths before searching `PATH`. `./merge.sh --check-scanners` checks the selected version in isolation. Offline and merge reviews run `version --short` in isolation before each render using the same resolved executable. A failed command, malformed output or any version other than `5.8.0` stops verification before `config` runs. Verify the origin of the binary separately.
+
+The [host mount tests](../scripts/test-host-mounts.py) and the Go tests for [Ghidra](../ghidra/compose_test.go) and [sandbox isolation](../sandbox/compose_capture_net_test.go) use a [shared Python test renderer](../scripts/compose_fixture.py). It checks the preferred Linux plugin in a temporary home. If that file is absent, it checks `docker compose` in the same environment used for rendering. A version mismatch stops the test. The Go tests require `python3` and fail if the renderer is unavailable.
+
+To diagnose a mismatch on Linux, check the preferred executable directly.
 
 ```bash
 /usr/libexec/docker/cli-plugins/docker-compose version --short
 ```
 
-Expect `5.8.0` even if a missing-tool message suggests v2. If the scanner selects another path, run `version --short` on that executable. When the preferred file is absent, the [host mount tests](../scripts/test-host-mounts.py) fall back to `docker compose`. Check `docker compose version --short` separately in that case because it can select a different plugin.
+Expect `5.8.0`. If the scanner selects another path, run `version --short` on that executable. The Docker CLI can select a different plugin depending on its configuration.
 
 In the eight configurations reviewed at `3f30982b`, Compose 5.8.0 preserved `create_host_path: false` on all 23 approval mounts. Compose 2.40.3 omitted the field on all 23, producing eight grouped CP-001 findings. Compose 2.26.1 rejected the required `--no-env-resolution` option.
 

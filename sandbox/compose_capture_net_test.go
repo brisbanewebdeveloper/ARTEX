@@ -12,13 +12,13 @@ import (
 // Check the merged models, including inactive services and a supplied socket.
 func TestComposeSandboxConfigBoundary(t *testing.T) {
 	for _, files := range [][]string{
-		{"../docker-compose.yml"},
-		{"../docker-compose.ghcr.yml"},
-		{"../docker-compose.yml", "../docker-compose.sandbox.yml"},
+		{"docker-compose.yml"},
+		{"docker-compose.ghcr.yml"},
+		{"docker-compose.yml", "docker-compose.sandbox.yml"},
 	} {
 		t.Run(strings.Join(files, "+"), func(t *testing.T) {
 			for _, file := range files {
-				raw, err := os.ReadFile(file)
+				raw, err := os.ReadFile("../" + file)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -26,21 +26,10 @@ func TestComposeSandboxConfigBoundary(t *testing.T) {
 					t.Fatalf("%s must disconnect the application and omit engine configuration", file)
 				}
 			}
-			if _, err := exec.LookPath("docker"); err != nil {
-				t.Skip("docker CLI unavailable, only static checks ran")
-			}
-			dir := t.TempDir()
-			args := []string{"compose", "--profile", "*", "--project-directory", dir, "--env-file", os.DevNull}
-			for _, file := range files {
-				args = append(args, "-f", file)
-			}
-			args = append(args, "config", "--format", "json")
-			cmd := exec.Command("docker", args...)
-			cmd.Env = []string{
-				"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "DOCKER_CONFIG=" + dir,
-				"DOCKER_HOST=unix:///nonexistent", "POSTGRES_PASSWORD=fixture",
-				"ARTEX_DOCKER_SOCK=/run/user/1000/podman/podman.sock", "ARTEX_SANDBOX=off",
-			}
+			args := append([]string{"-IB", "../scripts/compose_fixture.py"}, files...)
+			cmd := exec.Command("python3", args...)
+			cmd.Env = []string{"PATH=" + os.Getenv("PATH")}
+			cmd.Stderr = os.Stderr
 			out, err := cmd.Output()
 			if err != nil {
 				t.Fatalf("render Compose model: %v", err)

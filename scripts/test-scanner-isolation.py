@@ -100,6 +100,22 @@ int main(int argc, char **argv) {
 
 
 class ScannerBoundary(unittest.TestCase):
+    def test_wrong_compose_version_stops_before_rendering(self) -> None:
+        paths = [Path("candidate") / name for name in guard["POLICY"]["FILES"]]
+        result = subprocess.CompletedProcess([], 0, b"2.40.3\n", b"PRIVATE_CANARY")
+        with tempfile.TemporaryDirectory() as folder, contextlib.chdir(folder), \
+                patch.dict(os.environ, MERGE_LOG=str(Path(folder) / "events")), \
+                patch.dict(guard["SUPPORT"], executable=lambda _: "/bin/fixture"), \
+                patch("os.geteuid", return_value=501), patch("subprocess.run", return_value=result) as launch:
+            Path("candidate").mkdir()
+            with self.assertRaisesRegex(guard["SetupError"], r"Docker Compose 5\.8\.0"):
+                list(guard["compose_findings"](paths))
+            launch.assert_called_once()
+            argv = launch.call_args.args[0]
+            self.assertEqual(argv[-2:], ["version", "--short"])
+            self.assertEqual(argv[0], "/usr/bin/sandbox-exec" if sys.platform == "darwin" else "/usr/bin/bwrap")
+            self.assertNotIn("PRIVATE_CANARY", Path("events").read_text())
+
     def test_real_sandbox(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), socket.socket(socket.AF_UNIX) as sock:
             Path("candidate/.git").mkdir(parents=True)

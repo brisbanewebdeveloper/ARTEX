@@ -5,13 +5,70 @@ import runpy
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+from typing import Union
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = runpy.run_path(str(ROOT / "scripts/compose_policy.py"))
+FIXTURE = runpy.run_path(str(ROOT / "scripts/compose_fixture.py"))
 SOCKET = "/var/run/docker.sock"
 MARKER_TARGET = "/run/artex-isolated-vm"
+
+
+class RendererTests(unittest.TestCase):
+    def test_go_helper_rejects_options_and_unreviewed_combinations(self) -> None:
+        helper = ROOT / "scripts/compose_fixture.py"
+        for args in ([], ["--help"], ["unknown.yml"], [POLICY["BASE"], "docker-compose.ghcr.yml"]):
+            with self.subTest(args=args):
+                result = subprocess.run([sys.executable, "-IB", helper, *args], capture_output=True,
+                                        env={"PATH": os.defpath}, timeout=20)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr, b"Expected a reviewed Compose model.\n")
+
+    def test_probe_and_render_use_the_same_command_and_private_environment(self) -> None:
+        render = FIXTURE["render"]
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            plugin = base / "docker-compose"
+            plugin.touch()
+            version = subprocess.CompletedProcess([], 0, b"5.8.0\n")
+            for path, prefix in ((base / "missing", ["docker", "compose"]), (plugin, [str(plugin)])):
+                with self.subTest(prefix=prefix), patch.dict(render.__globals__, PLUGIN=path), \
+                     patch("subprocess.run", return_value=version) as probe, \
+                     patch("subprocess.check_output", return_value=b"{}") as config:
+                    render(base, "docker-compose.yml")
+                    probe.assert_called_once()
+                    config.assert_called_once()
+                    self.assertEqual(probe.call_args.args[0], prefix + ["version", "--short"])
+                    self.assertEqual(config.call_args.args[0][:len(prefix)], prefix)
+                    self.assertIn("--no-env-resolution", config.call_args.args[0])
+                    self.assertEqual(probe.call_args.kwargs["env"], config.call_args.kwargs["env"])
+                    for call in (probe.call_args, config.call_args):
+                        self.assertEqual(call.kwargs["cwd"], base)
+                        self.assertEqual(call.kwargs["env"]["DOCKER_CONFIG"], str(base))
+                        self.assertEqual(call.kwargs["env"]["DOCKER_HOST"], "unix:///nonexistent")
+
+    def test_unverified_renderer_never_runs_config_or_tries_another_command(self) -> None:
+        render = FIXTURE["render"]
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder).resolve()
+            plugin = base / "docker-compose"
+            plugin.touch()
+            for path in (base / "missing", plugin):
+                for result in (subprocess.CompletedProcess([], 0, b"2.40.3\n"),
+                               subprocess.CompletedProcess([], 1, b"5.8.0\n"),
+                               FileNotFoundError(), subprocess.TimeoutExpired("fixture", 20)):
+                    with self.subTest(path=path, result=result), patch.dict(render.__globals__, PLUGIN=path), \
+                         patch("subprocess.run", side_effect=[result]) as probe, \
+                         patch("subprocess.check_output") as config:
+                        with self.assertRaisesRegex(FIXTURE["SUPPORT"]["SetupError"], r"Docker Compose 5\.8\.0"):
+                            render(base, "docker-compose.yml")
+                        probe.assert_called_once()
+                        config.assert_not_called()
 
 
 class HostMountTests(unittest.TestCase):
@@ -23,19 +80,8 @@ class HostMountTests(unittest.TestCase):
         self.panel = self.model["services"]["artex"]["volumes"]
         self.runner = self.model["services"]["artex-runner"]["volumes"]
 
-    def render(self, *files: str, socket: str = "/run/fixture.sock") -> dict:
-        renderer = Path("/usr/libexec/docker/cli-plugins/docker-compose")
-        command = [str(renderer)] if renderer.is_file() else ["docker", "compose"]
-        command.extend(["--project-directory", str(self.base), "--profile", "*",
-                        "--env-file", os.devnull])
-        for file in files:
-            command.extend(["-f", str(ROOT / file)])
-        command.extend(["config", "--format", "json", "--no-env-resolution"])
-        env = dict(PATH=os.environ["PATH"], HOME=str(self.base), DOCKER_CONFIG=str(self.base),
-                   DOCKER_HOST="unix:///nonexistent", POSTGRES_PASSWORD="test",
-                   ARTEX_RUNNER_TOKEN="test", ARTEX_DOCKER_SOCK=socket,
-                   ARTEX_SANDBOX="off", ARTEX_ALLOW_UNISOLATED="1")
-        return json.loads(subprocess.check_output(command, cwd=self.base, env=env, timeout=20))
+    def render(self, *files: Union[str, Path], socket: str = "/run/fixture.sock") -> dict:
+        return json.loads(FIXTURE["render"](self.base, *files, socket=socket))
 
     def test_all_reviewed_models_are_held_and_meet_release_policy(self) -> None:
         self.assertCountEqual(POLICY["STANDALONE"], [
