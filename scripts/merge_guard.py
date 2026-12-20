@@ -136,7 +136,7 @@ def run(command, allowed=(0,)):
     return result.returncode, json.loads(result.stdout)
 
 
-# Reviewed at 19a343c2. This policy lives in the trusted checkout, never in
+# Initially reviewed at 19a343c2. This policy lives in the trusted checkout, never in
 # the temporary tree being scanned. Bind each exception to the entire file,
 # then to (rule, start line/column, end line/column) and a maximum multiplicity.
 # The scanner sometimes reports the same encoded test key twice.
@@ -265,6 +265,89 @@ REVIEWED_MATCHES = {
             ("generic-api-key", 49, 2, 49, 55): 1,
         },
     ),
+    # Reviewed against 95c5cea7. Architecture-specific artifact checksums.
+    "Dockerfile.mcp-rea": (
+        "1513fa3d0ca6b6f61f32f90d5cc223ed5daf66b1d7c1e5a92314a1d0372b3ce3",
+        {
+            ("generic-api-key", 55, 6, 55, 93): 1,
+            ("generic-api-key", 56, 6, 56, 93): 1,
+        },
+    ),
+    # Synthetic JWTs, a sentinel and a repeated test token in redaction tests.
+    "agent/debrief_test.go": (
+        "5586374489e50b9ad2d10ec5cbb3bd0e259f0bf22cc725f7e275170c3058dd09",
+        {("jwt", 166, 15, 166, 75): 1},
+    ),
+    "agent/observation_blindspots_test.go": (
+        "4a52e4f4a13a934c86777774fa214e5151e7b2f8b6b9d4dd1cb61e24fcef9bd3",
+        {("generic-api-key", 298, 45, 298, 72): 1},
+    ),
+    "agent/passive_signals_test.go": (
+        "d2ecb5308e256d78ec00577b5b260d920cff5f3f619929d05ebc815787861003",
+        {
+            ("stripe-access-token", 182, 62, 182, 88): 1,
+            ("stripe-access-token", 191, 5, 191, 31): 1,
+        },
+    ),
+    "agent/reassessment_test.go": (
+        "3687a049dcd5d9e4ddb4bd9d8c6faab6d05df58c56b54d12f2712769f99fc438",
+        {("jwt", 267, 75, 267, 136): 1},
+    ),
+    # Generated DEX and manifest samples, classifier cases and leakage checks.
+    "android/dex_test.go": (
+        "a87867d56061238d4bcaae71fd6455536d91ed07c3ed263910b7574b4ffca499",
+        {("aws-access-token", 586, 30, 586, 49): 1},
+    ),
+    "android/staticfacts_test.go": (
+        "9d6dfad0f0ac240d507c7c7f11cdf51d014dba06eda2e2acb0bed2b4bd0a9bad",
+        {
+            ("gcp-api-key", 66, 78, 66, 117): 1,
+            ("gcp-api-key", 67, 71, 67, 110): 1,
+            ("gcp-api-key", 211, 32, 211, 71): 1,
+            ("gcp-api-key", 227, 41, 227, 80): 1,
+            ("generic-api-key", 382, 6, 382, 45): 1,
+            ("aws-access-token", 388, 30, 388, 49): 1,
+        },
+    ),
+    "android/surface_test.go": (
+        "47ca1b1cfd548bc9293ca444922ef208da4958ae5348ab497afc1e8cce99b4c3",
+        {
+            ("gcp-api-key", 92, 5, 92, 44): 1,
+            ("gcp-api-key", 174, 41, 174, 80): 1,
+        },
+    ),
+    # Fixed marker checked against validation errors.
+    "jepa_service/tests/test_features.py": (
+        "543b19a55b07505c1b5e29fcc75bbcaa94a0b6095326165c210674580c259869",
+        {("generic-api-key", 9, 2, 9, 30): 1},
+    ),
+    # Synthetic response, source and route values used in disclosure checks.
+    "server/passive_signals_test.go": (
+        "8d419711324d3a6a03c858ce3926318cb800ea62143bc751ee8d175da5d69dae",
+        {
+            ("generic-api-key", 83, 3, 83, 37): 1,
+            ("stripe-access-token", 86, 18, 86, 45): 1,
+        },
+    ),
+    "sourceintel/extract_test.go": (
+        "cb86f9840a5d532ba0ce0062f12581053849b32b13bb91921ea272cc2125a130",
+        {("generic-api-key", 447, 3, 447, 47): 1},
+    ),
+    "traffic/signals_test.go": (
+        "97de50a9879cb396e3e9a3c7f14d6cacb36375d648ccf131e16da0062d8df134",
+        {
+            ("gcp-api-key", 46, 17, 46, 56): 1,
+            ("stripe-access-token", 192, 31, 192, 57): 1,
+            ("stripe-access-token", 238, 71, 238, 97): 1,
+            ("aws-access-token", 702, 14, 702, 33): 1,
+            ("stripe-access-token", 709, 21, 709, 48): 1,
+            ("aws-access-token", 710, 15, 710, 34): 1,
+            ("github-pat", 711, 14, 711, 53): 1,
+            ("stripe-access-token", 712, 18, 712, 46): 1,
+            ("aws-access-token", 1046, 10, 1046, 29): 1,
+            ("stripe-access-token", 1047, 10, 1047, 38): 1,
+        },
+    ),
 }
 
 
@@ -273,6 +356,28 @@ REVIEWED_MATCHES = {
 REVIEWED_VERSIONS = {
     # Same leading-equals test value, now checked inside the isolated helper.
     ("server/envseal_linux_test.go", "51112520ec5201d02a34bc09c7a8eed7ac3baa6afe445c01259651951bb7295d"): {
+        ("generic-api-key", 23, 5, 23, 41): 1,
+    },
+    # Same reviewed fixture lines in the changed files at 95c5cea7.
+    ("agent/agentic_guards_test.go", "7953df16db99c1d36a2f9a338e86e4c4da02a87d5acd0f08a6c96e156766821f"): {
+        ("generic-api-key", 26, 14, 26, 98): 1,
+    },
+    ("intercept/target_test.go", "78011e36c952ec3463742fa102afa4222e56080f80ac85727d7bdf078b59fb87"): {
+        ("curl-auth-user", 306, 5, 306, 23): 1,
+    },
+    ("notify/mask_test.go", "fd64983bd53b67c083d04680497456f7d8b674a7b9e04653d2629141dbe41039"): {
+        ("generic-api-key", 11, 56, 11, 81): 1,
+        ("generic-api-key", 67, 5, 67, 29): 1,
+        ("generic-api-key", 97, 65, 97, 88): 1,
+    },
+    ("server/auth_test.go", "95f5e67fc1f5bdfed4c30b2cf45bd21830f792d2cbbd3aaa441680e6edcaa2ff"): {
+        ("generic-api-key", 60, 9, 60, 55): 1,
+    },
+    ("server/notify_api_test.go", "9ed35b6854477210cfdc4bce1482b845c38c1dc518951d5e6eb6290e23bd66e4"): {
+        ("generic-api-key", 287, 104, 287, 129): 1,
+    },
+    # Only the isolated e04518ff helper with the five incoming lines from 95c5cea7.
+    ("server/envseal_linux_test.go", "df8c6df736e5654bfd2bb5294f666a61f81b0514ad12dd19824228464bad4c40"): {
         ("generic-api-key", 23, 5, 23, 41): 1,
     },
 }
