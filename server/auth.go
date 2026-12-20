@@ -401,16 +401,20 @@ func (s *Server) sessionActive(id, sub string) (bool, error) {
 
 var sessionErrLogAt atomic.Int64
 
-// logSessionStoreError logs a session store failure (lookup, touch, create,
-// revoke, expired-row delete) at most once per 10 seconds for all of them:
-// during an outage every request fails the same way.
+// logSessionStoreError reports at most one failure per 10 seconds across all
+// session operations. Only log the fixed operation name and a safe category.
+// Driver errors can include credentials or row contents.
 func logSessionStoreError(what string, err error) {
 	now := time.Now().Unix()
 	last := sessionErrLogAt.Load()
 	if now-last < 10 || !sessionErrLogAt.CompareAndSwap(last, now) {
 		return
 	}
-	log.Printf("[auth] %s failed: %v", what, err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("[auth] %s failed (timeout)", what)
+		return
+	}
+	log.Printf("[auth] %s failed", what)
 }
 
 const (

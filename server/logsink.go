@@ -38,8 +38,23 @@ func logLineFromDB(row *db.DBLog) LogLine {
 		TS:    row.CreatedAt.Format(time.RFC3339),
 		Level: row.Level,
 		Tag:   row.Tag,
-		Text:  maskURLCredentials(row.Text), // Older rows may predate masking.
+		Text:  storedLogText(row.Tag, row.Text),
 	}
+}
+
+// Older session-store entries included the full driver error. Discard that
+// suffix on both startup restore and history reads. The standard logger kept
+// the [auth] prefix in Text, while structured entries store the tag separately.
+func storedLogText(tag, text string) string {
+	op, _, failed := strings.Cut(text, " failed:")
+	if failed && (tag == "auth" || strings.HasPrefix(op, "[auth] ")) {
+		switch strings.TrimPrefix(op, "[auth] ") {
+		case "session lookup", "session touch", "deleting expired sessions",
+			"creating a session", "revoking a session", "user lookup":
+			return op + " failed"
+		}
+	}
+	return maskURLCredentials(text)
 }
 
 // logSinkT tees the standard logger into an in-memory ring buffer and fans new
