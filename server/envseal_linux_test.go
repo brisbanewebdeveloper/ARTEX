@@ -4,52 +4,18 @@ package server
 
 import (
 	"bytes"
-	"encoding/hex"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"os/exec"
-	"strings"
 	"testing"
 )
 
 const sealHelperEnv = "ARTEX_SEAL_TEST_HELPER"
+const sealParentOnly = "ARTEX_TEST_PARENT_ONLY"
 
-// sealHelper is the server's start sequence in miniature: seal, scrub, then report
-// what the kernel environment block and a child process see. It runs in the
-// re-executed image, where SealProcessEnv restores the values from the handoff.
-func sealHelper() {
-	SealProcessEnv()
-	proc, err := os.ReadFile("/proc/self/environ")
-	if err != nil {
-		fmt.Printf("SEAL error %v\n", err)
-		return
-	}
-	fmt.Printf("SEAL proc %x\n", proc)
-	for _, k := range secretEnv {
-		v, ok := os.LookupEnv(k)
-		fmt.Printf("SEAL value %s %x %t\n", k, v, ok)
-	}
-	ScrubSecretEnv()
-	child, err := exec.Command("env").Output()
-	if err != nil {
-		fmt.Printf("SEAL error %v\n", err)
-		return
-	}
-	fmt.Printf("SEAL child %x\n", child)
-	fmt.Println("SEAL done")
-}
-
-// TestSealedEnvironmentHandoff starts the test binary with the secrets in its
-// environment, as the server is started. The kernel environment block of the sealed
-// image and the environment of a child must hold none of the secret names, and the
-// values restored in the process must equal the originals, including empty and
-// multi-line ones.
-func TestSealedEnvironmentHandoff(t *testing.T) {
-	if os.Getenv(sealHelperEnv) == "1" {
-		sealHelper()
-		return
-	}
-	want := map[string]string{
+func sealTestValues() map[string]string {
+	return map[string]string{
 		"ARTEX_PG_DSN":      "postgres://artex:p@ss@db.internal/artex?sslmode=disable\nsecond line\twith tab",
 		"ARTEX_PG_PASSWORD": "p/ss w@rd?#%",
 		"ARTEX_SECRET_KEY":  "",
@@ -77,76 +43,70 @@ func TestSealedEnvironmentHandoff(t *testing.T) {
 		"AWS_WEB_IDENTITY_TOKEN_FILE":            "/var/run/secrets/token",
 		"AWS_ROLE_ARN":                           "arn:aws:iam::123456789012:role/test",
 	}
-	env := os.Environ()
-	for k, v := range want {
-		env = append(env, k+"="+v)
-	}
-	env = append(env, sealHelperEnv+"=1")
-	cmd := exec.Command(os.Args[0], "-test.run=^TestSealedEnvironmentHandoff$")
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("helper failed: %v\n%s", err, out)
-	}
-
-	var proc, child []byte
-	got := map[string]string{}
-	seen := map[string]bool{}
-	done := false
-	for line := range strings.SplitSeq(string(out), "\n") {
-		if !strings.HasPrefix(line, "SEAL ") {
-			continue
-		}
-		f := strings.Split(line, " ")
-		switch f[1] {
-		case "error":
-			t.Fatalf("helper: %s", line)
-		case "proc":
-			proc = mustHex(t, f[2])
-		case "child":
-			child = mustHex(t, f[2])
-		case "value":
-			// SEAL value NAME <hex> <present>; the hex part is empty for an empty value.
-			name, present := f[2], f[len(f)-1]
-			hexPart := ""
-			if len(f) == 5 {
-				hexPart = f[3]
-			}
-			if present != "true" {
-				t.Fatalf("%s is not set after sealing", name)
-			}
-			got[name] = string(mustHex(t, hexPart))
-			seen[name] = true
-		case "done":
-			done = true
-		}
-	}
-	if !done {
-		t.Fatalf("helper did not finish:\n%s", out)
-	}
-	for name := range want {
-		if !seen[name] {
-			t.Errorf("%s missing from the helper report", name)
-		}
-		if got[name] != want[name] {
-			t.Errorf("%s restored as %q, want %q", name, got[name], want[name])
-		}
-	}
-	for name := range want {
-		if bytes.Contains(proc, []byte(name+"=")) {
-			t.Errorf("kernel environment block still holds %s", name)
-		}
-		if bytes.Contains(child, []byte(name+"=")) {
-			t.Errorf("child process environment holds %s", name)
-		}
-	}
 }
 
-func mustHex(t *testing.T, s string) []byte {
-	t.Helper()
-	b, err := hex.DecodeString(s)
-	if err != nil {
-		t.Fatalf("bad hex %q: %v", s, err)
+// Start with only the fixtures. The helper re-execs itself during sealing,
+// so it can compare restored values against the same table locally.
+func sealTestCommand(values map[string]string) *exec.Cmd {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSealedEnvironmentHandoff$")
+	cmd.Env = []string{sealHelperEnv + "=1", "PATH=/usr/bin:/bin"}
+	for name, value := range values {
+		cmd.Env = append(cmd.Env, name+"="+value)
 	}
-	return b
+	return cmd
+}
+
+func TestSealedEnvironmentHandoff(t *testing.T) {
+	want := sealTestValues()
+	if os.Getenv(sealHelperEnv) != "1" {
+		t.Setenv(sealParentOnly, rand.Text())
+		out, err := sealTestCommand(want).Output()
+		// Never attach helper output to a failure, even if the report is malformed.
+		if err != nil || !bytes.HasPrefix(out, []byte("SEAL done\n")) {
+			t.Fatal("sealed environment helper did not complete")
+		}
+		return
+	}
+
+	if _, ok := os.LookupEnv(sealParentOnly); ok {
+		t.Fatal("inherited the parent test environment")
+	}
+	SealProcessEnv()
+	proc, err := os.ReadFile("/proc/self/environ")
+	if err != nil {
+		t.Fatal("cannot read the kernel environment")
+	}
+	for name, expected := range want {
+		if value, present := os.LookupEnv(name); !present || value != expected {
+			t.Fatalf("restored value mismatch for %s", name)
+		}
+		if bytes.Contains(proc, []byte(name+"=")) {
+			t.Fatalf("kernel environment block still holds %s", name)
+		}
+	}
+
+	ScrubSecretEnv()
+	child, err := exec.Command("env").Output()
+	if err != nil || !bytes.Contains(child, []byte(sealHelperEnv+"=1")) {
+		t.Fatal("could not verify the child environment")
+	}
+	for name := range want {
+		if bytes.Contains(child, []byte(name+"=")) {
+			t.Fatalf("child process environment holds %s", name)
+		}
+	}
+	fmt.Println("SEAL done")
+}
+
+func TestSealedEnvironmentFailureKeepsValuesPrivate(t *testing.T) {
+	values := sealTestValues()
+	marker := rand.Text()
+	values["ARTEX_PG_PASSWORD"] = marker
+	out, err := sealTestCommand(values).CombinedOutput()
+	if err == nil || !bytes.Contains(out, []byte("restored value mismatch for ARTEX_PG_PASSWORD")) {
+		t.Fatal("helper did not detect the deliberate mismatch")
+	}
+	if bytes.Contains(out, []byte(marker)) || bytes.Contains(out, []byte(fmt.Sprintf("%x", marker))) {
+		t.Fatal("helper disclosed a fixture value")
+	}
 }

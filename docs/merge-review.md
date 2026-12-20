@@ -232,7 +232,10 @@ cannot guarantee later API availability or permission to sync.
 - Gitleaks scans the working files before Codex receives a candidate. New or
   unreviewed matches stop review. The trusted checkout's `REVIEWED_MATCHES`
   table in `scripts/merge_guard.py` covers specific test fixtures and a public
-  Git revision. Each entry requires the exact path, SHA-256 of the whole file,
+  Git revision. For a path already in that table, `REVIEWED_VERSIONS` can
+  record another manually reviewed version without retiring the original.
+  Only the matching version's entries apply. Versions never share spans or
+  count limits. Each entry requires the exact path, SHA-256 of the whole file,
   rule, start and end coordinates, and a per-scan count limit. Any file change
   invalidates that file's exceptions. Reports count reviewed and blocked hits
   separately. Only update the table after manually confirming each match and

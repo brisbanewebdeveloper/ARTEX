@@ -268,6 +268,16 @@ REVIEWED_MATCHES = {
 }
 
 
+# Additional manually reviewed versions of paths in REVIEWED_MATCHES.
+# Each digest has its own complete set of spans and per-scan limits.
+REVIEWED_VERSIONS = {
+    # Same leading-equals test value, now checked inside the isolated helper.
+    ("server/envseal_linux_test.go", "51112520ec5201d02a34bc09c7a8eed7ac3baa6afe445c01259651951bb7295d"): {
+        ("generic-api-key", 23, 5, 23, 41): 1,
+    },
+}
+
+
 def unreviewed_count(leaks):
     remaining = {}
     blocked = 0
@@ -284,7 +294,9 @@ def unreviewed_count(leaks):
             if source.resolve() != Path.cwd() / source or not source.is_file():
                 raise ValueError("Invalid fixture path")
             actual = hashlib.sha256(source.read_bytes()).hexdigest()
-            remaining[name] = entries.copy() if actual == digest else {}
+            if actual != digest:
+                entries = REVIEWED_VERSIONS.get((name, actual), {})
+            remaining[name] = entries.copy()
         span = (leak["StartLine"], leak["StartColumn"], leak["EndLine"], leak["EndColumn"])
         key = (leak["RuleID"], *span)
         if any(type(n) is not int for n in span) or not remaining[name].get(key):

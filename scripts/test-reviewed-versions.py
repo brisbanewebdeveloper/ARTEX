@@ -1,0 +1,89 @@
+"""Exercise exact file-version approvals with disposable, synthetic inputs."""
+from collections.abc import Iterator
+from contextlib import chdir, contextmanager
+from hashlib import sha256
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+guard = runpy.run_path(str(Path(__file__).with_name("merge_guard.py")))
+count = guard["unreviewed_count"]
+NAME = "example.txt"
+FIRST = b"one\nsample\n"
+SECOND = b"two\nsample\n"
+SPAN = ("fixture", 2, 1, 2, 6)
+OTHER = ("different", 1, 1, 1, 3)
+
+
+def finding(span: tuple = SPAN, name: str = NAME) -> dict:
+    rule, line, column, end, last = span
+    return dict(File="candidate/" + name, RuleID=rule, StartLine=line, StartColumn=column,
+                EndLine=end, EndColumn=last)
+
+
+@contextmanager
+def fixture() -> Iterator[Path]:
+    """Supply two independent approvals for the same path."""
+    primary = {NAME: (sha256(FIRST).hexdigest(), {SPAN: 1})}
+    extra = {(NAME, sha256(SECOND).hexdigest()): {OTHER: 2}}
+    with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+        Path("candidate").mkdir()
+        with patch.dict(count.__globals__, REVIEWED_MATCHES=primary, REVIEWED_VERSIONS=extra):
+            yield Path("candidate") / NAME
+
+
+class ReviewedVersions(unittest.TestCase):
+    def test_versions_do_not_share_spans_or_counts(self) -> None:
+        with fixture() as path:
+            path.write_bytes(FIRST)
+            self.assertEqual(count([finding()]), 0)
+            self.assertEqual(count([finding(), finding(), finding(OTHER)]), 2)
+            path.write_bytes(SECOND)
+            self.assertEqual(count([finding(OTHER)] * 2), 0)
+            self.assertEqual(count([finding(OTHER)] * 3 + [finding()]), 2)
+            self.assertEqual(count([finding(OTHER)] * 2), 0)
+
+    def test_edit_elsewhere_invalidates_approval(self) -> None:
+        with fixture() as path:
+            path.write_bytes(SECOND + b"unrelated change\n")
+            self.assertEqual(count([finding(), finding(OTHER)]), 2)
+
+    def test_exact_path_rule_and_coordinates(self) -> None:
+        with fixture() as path:
+            path.write_bytes(SECOND)
+            path.with_name("copy.txt").write_bytes(SECOND)
+            self.assertEqual(count([finding(OTHER, "copy.txt")]), 1)
+            for key in ("RuleID", "StartLine", "StartColumn", "EndLine", "EndColumn"):
+                with self.subTest(key=key):
+                    item = finding(OTHER)
+                    item[key] = "other" if key == "RuleID" else item[key] + 1
+                    self.assertEqual(count([item]), 1)
+            self.assertEqual(count([dict(finding(OTHER), StartLine=True)]), 1)
+
+    def test_version_for_a_different_path_does_not_apply(self) -> None:
+        with fixture() as path:
+            path.write_bytes(SECOND)
+            with patch.dict(count.__globals__["REVIEWED_VERSIONS"],
+                            {("copy.txt", sha256(SECOND).hexdigest()): {OTHER: 1}}, clear=True):
+                self.assertEqual(count([finding(OTHER)]), 1)
+
+    def test_extra_version_cannot_approve_a_new_path(self) -> None:
+        with fixture() as path:
+            path.write_bytes(SECOND)
+            with patch.dict(count.__globals__["REVIEWED_MATCHES"], {}, clear=True):
+                self.assertEqual(count([finding(OTHER)]), 1)
+
+    def test_symlink_rejected(self) -> None:
+        with fixture() as path:
+            target = path.with_name("other.txt")
+            target.write_bytes(SECOND)
+            path.symlink_to(target.name)
+            with self.assertRaises(ValueError):
+                count([finding(OTHER)])
+
+
+if __name__ == "__main__":
+    unittest.main()
