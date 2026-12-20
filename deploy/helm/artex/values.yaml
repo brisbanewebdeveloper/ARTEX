@@ -4,40 +4,38 @@
 # permissions. The chart issues no RBAC grants and disables automatic
 # service account token mounts. The Kubernetes runner cannot operate here.
 #
-# Review with synthetic values only. The templates still declare root and
-# added capabilities for the panel and runner. Rendered admission policies
+# Use a non-default namespace and synthetic values only. The panel and
+# runner cannot perform their former privileged setup. Admission policies
 # require Kubernetes 1.31+. NetworkPolicy enforcement depends on the cluster
 # network plugin and may lag pod creation. The chart does not cap task count.
 # Prior releases and permissions granted elsewhere need separate review.
 
 images:
-  # Tag for the four images. There is no default: runner images up to 0.7.1
-  # have no Kubernetes backend. A tag or digest per image overrides it.
+  # Fixed local names match docker-compose.yml. Supply a synthetic tag or
+  # individual tags or digests. A local name does not attest to provenance.
   tag: ""
   # Panel (web UI, API and agent engine).
   artex:
-    repository: ghcr.io/baarai/artex
+    repository: artex
     tag: ""
-    # sha256:... pulls the image by digest instead of tag.
+    # A digest takes precedence over the tag.
     digest: ""
   # Runner image retained for review. The chart grants no pod creation rights.
   runner:
-    repository: ghcr.io/baarai/artex-runner
+    repository: artex-runner
     tag: ""
     digest: ""
   # The admission policies check these task worker and egress proxy images.
   worker:
-    repository: ghcr.io/baarai/artex-worker
+    repository: artex-worker
     tag: ""
     digest: ""
   egressProxy:
-    repository: ghcr.io/baarai/artex-egress-proxy
+    repository: artex-egress-proxy
     tag: ""
     digest: ""
-  pullPolicy: IfNotPresent
-  # Pull secrets for the panel, runner and PostgreSQL pods. Task pods get none
-  # (the admission policies refuse them): nodes must pull the worker and proxy
-  # images without one.
+  # No registry pulls or credentials, including for task pods.
+  pullPolicy: Never
   pullSecrets: []
 
 # Name of an existing Secret in the release namespace (required). The chart
@@ -45,12 +43,10 @@ images:
 #   POSTGRES_PASSWORD   database password (bundled or external database)
 #   ARTEX_RUNNER_TOKEN  token the panel sends to the runner
 #   ANTHROPIC_API_KEY, OPENAI_API_KEY, ARTEX_SECRET_KEY  optional
-# Pods read it at start: restart them after a change.
+# For review, supply a synthetic name and no credentials.
 existingSecret: ""
 
-# Skills are copied from the image into a writable emptyDir at each panel
-# start. As with docker-compose.ghcr.yml, which uses the image's built-in
-# skills, skills added or changed in the UI do not survive a new pod.
+# The held panel cannot initialize volumes, copy skills or switch users.
 panel:
   # Extra plain environment (ARTEX_LLM_PROVIDER, ARTEX_LLM_MODEL, ...). The
   # schema refuses secret-looking names and the names the chart sets.
@@ -143,9 +139,8 @@ persistence:
   # mount both; a task pod mounts only its own sub-directory. ReadWriteOnce
   # runs the panel, the runner and all task pods on the runner's node (on
   # several nodes, pin the runner with runner.nodeSelector); ReadWriteMany
-  # (NFS, CephFS, EFS, ...) lets task pods run anywhere. The runner chowns
-  # each task directory to uid 10001, so NFS needs no_root_squash. With
-  # existingClaim, set accessMode to the claim's mode.
+  # (NFS, CephFS, EFS, ...) allows a shared claim. The held runner cannot
+  # change task directory ownership. No storage migration is provided.
   sandbox:
     existingClaim: ""
     size: 20Gi
@@ -157,8 +152,9 @@ postgres:
   # (postgres.external); the password comes from existingSecret in both cases.
   enabled: true
   image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
-  # Separate from images.pullPolicy, which may be Never for side-loaded images.
-  pullPolicy: IfNotPresent
+  # Static UID/GID 10070 differs from the image's UID/GID 70.
+  # Existing data is incompatible. Never apply this chart to a database.
+  pullPolicy: Never
   user: artex
   database: artex
   # Fixed after install (StatefulSet volume claim template).

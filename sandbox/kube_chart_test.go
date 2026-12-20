@@ -75,6 +75,10 @@ func chartHelm(t *testing.T) string {
 // helmTemplate renders the chart with a tag, a Secret name and values
 // (--set-json, a later one wins). The error carries helm's output.
 func helmTemplate(helm string, values []string) ([]byte, error) {
+	return helmTemplateInNamespace(helm, "artex", values)
+}
+
+func helmTemplateInNamespace(helm, namespace string, values []string) ([]byte, error) {
 	// helm reads the chart in another process, which the go test cache does
 	// not see: read every chart file here, so a change to one reruns the test.
 	err := filepath.WalkDir("../deploy/helm/artex", func(p string, d fs.DirEntry, err error) error {
@@ -86,7 +90,7 @@ func helmTemplate(helm string, values []string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"template", "rel", "../deploy/helm/artex", "-n", "artex", "--kube-version", "1.31.0",
+	args := []string{"template", "rel", "../deploy/helm/artex", "-n", namespace, "--kube-version", "1.31.0",
 		"--set", "images.tag=test", "--set", "existingSecret=artex-secrets"}
 	for _, v := range values {
 		args = append(args, "--set-json", v)
@@ -350,14 +354,14 @@ func TestKubeChartRefuses(t *testing.T) {
 	}
 }
 
-// TestKubeChartGuards checks what the backend's objects do not exercise: the
-// admission policies' peer and port lists, and the init containers' links.
+// TestKubeChartGuards checks the admission policies' peer and port lists
+// and requires the task image pull restriction alongside the image checks.
 func TestKubeChartGuards(t *testing.T) {
 	out, err := helmTemplate(chartHelm(t), chartK3s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	lists, cmds := 0, 0
+	lists, pullGuards := 0, 0
 	dec := yaml.NewDecoder(bytes.NewReader(out))
 	for {
 		var doc struct {
@@ -365,11 +369,6 @@ func TestKubeChartGuards(t *testing.T) {
 			Metadata struct{ Name string }
 			Spec     struct {
 				Validations []struct{ Expression string }
-				Template    struct {
-					Spec struct {
-						InitContainers []struct{ Command []string } `yaml:"initContainers"`
-					}
-				}
 			}
 		}
 		if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
@@ -382,6 +381,10 @@ func TestKubeChartGuards(t *testing.T) {
 		// API server leaves empty lists out of the object the policies see;
 		// the checks must not depend on that.)
 		for i, v := range doc.Spec.Validations {
+			if doc.Kind == "ValidatingAdmissionPolicy" && strings.HasSuffix(doc.Metadata.Name, "-task-pods") &&
+				v.Expression == "has(variables.c.imagePullPolicy) && variables.c.imagePullPolicy == 'Never'" {
+				pullGuards++
+			}
 			for _, l := range []string{"r.from", "r.to", "r.ports"} {
 				n := strings.Count(v.Expression, l+".all(")
 				lists += n
@@ -394,38 +397,9 @@ func TestKubeChartGuards(t *testing.T) {
 				}
 			}
 		}
-		// Init containers run as root on volumes others write: chown changes
-		// links, not what they point to, and cp replaces them.
-		for _, c := range doc.Spec.Template.Spec.InitContainers {
-			for _, line := range strings.Split(strings.Join(c.Command, "\n"), "\n") {
-				f := strings.Fields(line)
-				for i, w := range f {
-					if w != "chown" && w != "cp" {
-						continue
-					}
-					cmds++
-					var flags []string
-					for _, a := range f[i+1:] {
-						if !strings.HasPrefix(a, "-") {
-							break
-						}
-						flags = append(flags, a)
-					}
-					follows := !slices.Contains(flags, "--remove-destination")
-					if w == "chown" {
-						follows = !slices.ContainsFunc(flags, func(a string) bool {
-							return a == "--no-dereference" || (!strings.HasPrefix(a, "--") && strings.Contains(a, "h"))
-						})
-					}
-					if follows {
-						t.Errorf("%s: %q follows links", doc.Metadata.Name, strings.TrimSpace(line))
-					}
-				}
-			}
-		}
 	}
-	if lists == 0 || cmds == 0 {
-		t.Fatalf("checked %d lists and %d init container commands", lists, cmds)
+	if lists == 0 || pullGuards != 1 {
+		t.Fatalf("checked %d peer/port lists and %d task pull guards", lists, pullGuards)
 	}
 }
 
@@ -441,18 +415,20 @@ func TestKubeChartDeploymentHold(t *testing.T) {
 		{name: "bundled"},
 		{name: "external", external: true, values: []string{`postgres.enabled=false`, `postgres.external.host="db.invalid"`}},
 		{name: "runtime-class", values: []string{`sandbox.runtimeClassName="fixture"`}},
+		{name: "ingress", values: []string{`ingress.enabled=true`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := helmTemplate(helm, append(slices.Clone(chartK3s), tc.values...))
+			namespace := "review-" + tc.name
+			out, err := helmTemplateInNamespace(helm, namespace, append(slices.Clone(chartK3s), tc.values...))
 			if err != nil {
 				t.Fatal(err)
 			}
-			checkChartDeploymentHold(t, out, tc.external)
+			checkChartDeploymentHold(t, out, namespace, tc.external)
 		})
 	}
 }
 
-func checkChartDeploymentHold(t *testing.T, out []byte, external bool) {
+func checkChartDeploymentHold(t *testing.T, out []byte, releaseNamespace string, external bool) {
 	t.Helper()
 	workloads := map[string]string{"rel-artex-panel": "Deployment", "rel-artex-runner": "Deployment"}
 	if !external {
@@ -466,15 +442,19 @@ func checkChartDeploymentHold(t *testing.T, out []byte, external bool) {
 	for {
 		var doc struct {
 			Kind      string
-			Metadata  struct{ Name string }
+			Metadata  struct{ Name, Namespace string }
 			Automount *bool `yaml:"automountServiceAccountToken"`
 			Spec      struct {
 				Replicas *int
 				Template struct {
 					Spec struct {
-						Account   string `yaml:"serviceAccountName"`
-						Automount *bool  `yaml:"automountServiceAccountToken"`
-						Volumes   []struct {
+						Account     string               `yaml:"serviceAccountName"`
+						Automount   *bool                `yaml:"automountServiceAccountToken"`
+						Context     map[string]any       `yaml:"securityContext"`
+						PullSecrets []any                `yaml:"imagePullSecrets"`
+						Init        []heldChartContainer `yaml:"initContainers"`
+						Containers  []heldChartContainer
+						Volumes     []struct {
 							Projected struct{ Sources []map[string]any }
 						}
 					}
@@ -487,6 +467,13 @@ func checkChartDeploymentHold(t *testing.T, out []byte, external bool) {
 			t.Fatal(err)
 		}
 		name := doc.Metadata.Name
+		namespace := releaseNamespace
+		if doc.Kind == "ValidatingAdmissionPolicy" || doc.Kind == "ValidatingAdmissionPolicyBinding" {
+			namespace = ""
+		}
+		if doc.Metadata.Namespace != namespace {
+			t.Errorf("%s %s: namespace %q, want %q", doc.Kind, name, doc.Metadata.Namespace, namespace)
+		}
 		switch doc.Kind {
 		case "ServiceAccount":
 			if !accounts[name] || doc.Automount == nil || *doc.Automount {
@@ -502,6 +489,10 @@ func checkChartDeploymentHold(t *testing.T, out []byte, external bool) {
 			if pod.Account != name || pod.Automount == nil || *pod.Automount {
 				t.Errorf("%s must use its own service account with token automount disabled", name)
 			}
+			if len(pod.PullSecrets) != 0 {
+				t.Errorf("%s references registry credentials", name)
+			}
+			checkHeldContainers(t, name, pod.Context, pod.Init, pod.Containers)
 			for _, volume := range pod.Volumes {
 				for _, source := range volume.Projected.Sources {
 					if _, ok := source["serviceAccountToken"]; ok {
@@ -518,5 +509,100 @@ func checkChartDeploymentHold(t *testing.T, out []byte, external bool) {
 	}
 	if len(workloads) != 0 || len(accounts) != 0 {
 		t.Errorf("missing workloads %v or service accounts %v", workloads, accounts)
+	}
+}
+
+type heldChartContainer struct {
+	Name, Image string
+	PullPolicy  string         `yaml:"imagePullPolicy"`
+	Context     map[string]any `yaml:"securityContext"`
+	Resources   struct{ Requests, Limits map[string]string }
+	Command     []string
+	Args        []string
+	Lifecycle   any
+	Mounts      []any `yaml:"volumeMounts"`
+	Env         []struct{ Name, Value string }
+}
+
+func checkHeldContainers(t *testing.T, name string, context map[string]any, init, main []heldChartContainer) {
+	t.Helper()
+	want := map[string]struct {
+		id              int
+		image, initName string
+	}{
+		"rel-artex-panel":    {10002, "artex:test", "volume-permissions"},
+		"rel-artex-runner":   {10003, "artex-runner:test", "sandbox-dirs"},
+		"rel-artex-postgres": {10070, "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d", ""},
+	}[name]
+	if !reflect.DeepEqual(context, map[string]any{
+		"runAsNonRoot": true, "runAsUser": want.id, "runAsGroup": want.id,
+		"seccompProfile": map[string]any{"type": "RuntimeDefault"},
+	}) {
+		t.Errorf("%s: unexpected pod security context %v", name, context)
+	}
+	if len(main) != 1 || (want.initName == "" && len(init) != 0) ||
+		(want.initName != "" && (len(init) != 1 || init[0].Name != want.initName)) {
+		t.Fatalf("%s: unexpected container inventory", name)
+	}
+	for _, c := range init {
+		// No shell, volume access, copying or ownership changes, even through links.
+		if !slices.Equal(c.Command, []string{"/bin/false"}) || len(c.Args) != 0 ||
+			c.Lifecycle != nil || len(c.Mounts) != 0 || len(c.Env) != 0 {
+			t.Errorf("%s: %s must refuse initialization without access to volumes", name, c.Name)
+		}
+	}
+	for _, c := range slices.Concat(init, main) {
+		if c.Image != want.image || c.PullPolicy != "Never" {
+			t.Errorf("%s: unexpected image or pull policy for %s", name, c.Name)
+		}
+		if !reflect.DeepEqual(c.Context, map[string]any{
+			"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
+			"capabilities": map[string]any{"drop": []any{"ALL"}},
+		}) {
+			t.Errorf("%s: unexpected security context for %s: %v", name, c.Name, c.Context)
+		}
+		for _, key := range []string{"cpu", "memory"} {
+			if c.Resources.Requests[key] == "" || c.Resources.Limits[key] == "" {
+				t.Errorf("%s: missing %s request or limit for %s", name, key, c.Name)
+			}
+		}
+	}
+	if name == "rel-artex-runner" {
+		env := make(map[string]string)
+		for _, e := range main[0].Env {
+			env[e.Name] = e.Value
+		}
+		if env["ARTEX_KUBE_IMAGE_PULL_POLICY"] != "Never" || env["ARTEX_WORKER_IMAGE"] != "artex-worker:test" ||
+			env["ARTEX_EGRESS_PROXY_IMAGE"] != "artex-egress-proxy:test" {
+			t.Error("runner task images must use local references without pulls")
+		}
+	}
+}
+
+func TestKubeChartHoldRefusals(t *testing.T) {
+	helm := chartHelm(t)
+	if _, err := helmTemplateInNamespace(helm, "default", chartK3s); err == nil || !strings.Contains(err.Error(), "non-default namespace") {
+		t.Errorf("expected rejection of default namespace, got %v", err)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"images.artex.repository", `"example.invalid/artex"`},
+		{"images.runner.repository", `"artex"`},
+		{"images.worker.repository", `"example.invalid/worker"`},
+		{"images.egressProxy.repository", `"example.invalid/proxy"`},
+		{"images.pullPolicy", `"Always"`},
+		{"images.pullSecrets", `["fixture"]`},
+		{"postgres.image", `"postgres:16-alpine"`},
+		{"postgres.pullPolicy", `"IfNotPresent"`},
+		{"panel.resources.requests.cpu", "null"},
+		{"runner.resources.requests.memory", "null"},
+		{"postgres.resources.requests", "null"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			values := append(slices.Clone(chartK3s), tc.key+"="+tc.value)
+			field := tc.key[strings.LastIndexByte(tc.key, '.')+1:]
+			if _, err := helmTemplate(helm, values); err == nil || !strings.Contains(err.Error(), field) {
+				t.Errorf("expected rejection of %s, got %v", tc.key, err)
+			}
+		})
 	}
 }

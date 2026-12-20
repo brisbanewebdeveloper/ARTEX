@@ -37,8 +37,11 @@ The VM requirement remains in force. The installer, updater and supervisor stop 
 
 The Helm chart sets the panel, runner and bundled PostgreSQL to zero replicas.
 It creates no RBAC grants and disables automatic service account token mounts.
-The Kubernetes runner cannot operate under this hold. Do not install or
-upgrade the chart. Even at zero replicas it defines cluster-wide resources.
+For static review it requires a non-default namespace and forbids image pulls.
+The panel and runner refuse initialization. The database uses a review identity
+incompatible with existing UID 70 storage. **Do not install or upgrade the chart.**
+Even at zero replicas it defines cluster-wide resources. See the
+[Helm review limits](docs/merge-review.md#deployment-hold).
 
 Any future live Kubernetes verification requires a cluster dedicated to this guest boundary.
 The chart requires the administrator-controlled node label

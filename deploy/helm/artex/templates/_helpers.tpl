@@ -29,23 +29,49 @@ app.kubernetes.io/managed-by: {{ $root.Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" $root.Chart.Name $root.Chart.Version | replace "+" "_" }}
 {{- end -}}
 
-{{/* Image reference: include "artex.image" (list . .Values.images.runner). The
-     tag comes from the image or from images.tag; a digest pins it instead. The
-     runner images of 0.7.1 and older have no Kubernetes backend, so there is no
-     default tag. */}}
+{{/* Validate once from the always-rendered panel template. Keep image settings
+     fixed even when rendering with schema validation disabled. */}}
+{{- define "artex.validateReview" -}}
+{{- if or (eq .Release.Namespace "default") (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" .Release.Namespace)) -}}
+{{- fail "static review requires a valid non-default namespace" -}}
+{{- end -}}
+{{- $images := .Values.images -}}
+{{- if or (ne $images.pullPolicy "Never") (ne .Values.postgres.pullPolicy "Never") -}}
+{{- fail "images.pullPolicy and postgres.pullPolicy must both be Never" -}}
+{{- end -}}
+{{- if $images.pullSecrets -}}
+{{- fail "images.pullSecrets must be empty for static review" -}}
+{{- end -}}
+{{- range $key, $repo := dict "artex" "artex" "runner" "artex-runner" "worker" "artex-worker" "egressProxy" "artex-egress-proxy" -}}
+{{- if ne (index $images $key).repository $repo -}}
+{{- fail (printf "images.%s.repository must be %s for local review" $key $repo) -}}
+{{- end -}}
+{{- end -}}
+{{- if ne .Values.postgres.image "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d" -}}
+{{- fail "postgres.image must retain the pinned PostgreSQL image" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Use a synthetic tag or digest on a fixed local repository name. */}}
 {{- define "artex.image" -}}
 {{- $root := index . 0 -}}
 {{- $img := index . 1 -}}
 {{- if $img.digest -}}
+{{- if not (regexMatch "^sha256:[a-f0-9]{64}$" $img.digest) -}}
+{{- fail "invalid local image digest" -}}
+{{- end -}}
 {{- printf "%s@%s" $img.repository $img.digest -}}
 {{- else -}}
-{{- $msg := printf "%s needs a tag: set images.tag to an ARTEX release with the Kubernetes sandbox backend (after 0.7.1), or a tag or digest for this image" $img.repository -}}
-{{- printf "%s:%s" $img.repository (required $msg ($img.tag | default $root.Values.images.tag)) -}}
+{{- $tag := required "set images.tag or a per-image tag or digest for static review" ($img.tag | default $root.Values.images.tag) -}}
+{{- if not (regexMatch "^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$" $tag) -}}
+{{- fail "invalid local image tag" -}}
+{{- end -}}
+{{- printf "%s:%s" $img.repository $tag -}}
 {{- end -}}
 {{- end -}}
 
 {{- define "artex.secretName" -}}
-{{- required "existingSecret is required: create a Secret with POSTGRES_PASSWORD and ARTEX_RUNNER_TOKEN (see values.yaml) and set its name" .Values.existingSecret -}}
+{{- required "existingSecret is required for static review. Supply a synthetic name only" .Values.existingSecret -}}
 {{- end -}}
 
 {{- define "artex.dataClaim" -}}
@@ -189,16 +215,6 @@ helm.sh/chart: {{ printf "%s-%s" $root.Chart.Name $root.Chart.Version | replace 
       port: 53
     - protocol: TCP
       port: 53
-{{- end -}}
-
-{{/* imagePullSecrets of the chart's own pods; task pods never get one. */}}
-{{- define "artex.pullSecrets" -}}
-{{- with .Values.images.pullSecrets -}}
-imagePullSecrets:
-{{- range . }}
-  - name: {{ . }}
-{{- end }}
-{{- end -}}
 {{- end -}}
 
 {{/* A string map as a CEL literal. The schema keeps quotes out of the

@@ -2,6 +2,9 @@ Deployment and publication remain blocked on custom. Static review only.
 
 The panel, runner and bundled PostgreSQL request zero replicas. The chart
 grants no runner API permissions and disables automatic token mounting.
+The review requires a non-default namespace and forbids registry pulls.
+The panel and runner refuse initialization. PostgreSQL uses UID 10070
+with no migration of UID 70 storage. Cached images remain unverified.
 Do not install or upgrade this chart. Applying it can stop existing services
 and remove permissions. Other resources, including admission policies, can
 still affect the cluster. Review existing task resources and external grants

@@ -97,6 +97,8 @@ spec:
       message: task pods have exactly one container and no init or ephemeral containers
     - expression: {{ printf "variables.isWorker ? (variables.c.name == 'worker' && variables.c.image == '%s' && has(variables.c.command) && variables.c.command == ['/usr/local/bin/artex-exec-wrap', '--init']) : (variables.c.name == 'egress-proxy' && variables.c.image == '%s' && !has(variables.c.command))" $worker $proxy | quote }}
       message: a worker pod runs artex-exec-wrap --init from the worker image, a proxy pod the egress proxy image
+    - expression: "has(variables.c.imagePullPolicy) && variables.c.imagePullPolicy == 'Never'"
+      message: task pods must use local images without registry pulls
     - expression: "!has(variables.c.args)"
       message: task containers have no args
     - expression: "has(object.spec.securityContext) && has(object.spec.securityContext.runAsNonRoot) && object.spec.securityContext.runAsNonRoot && has(object.spec.securityContext.runAsUser) && object.spec.securityContext.runAsUser == 10001 && has(object.spec.securityContext.runAsGroup) && object.spec.securityContext.runAsGroup == 10001 && has(object.spec.securityContext.seccompProfile) && object.spec.securityContext.seccompProfile.type == 'RuntimeDefault' && !has(object.spec.securityContext.fsGroup) && !has(object.spec.securityContext.supplementalGroups) && !has(object.spec.securityContext.sysctls) && !has(object.spec.securityContext.seLinuxOptions) && !has(object.spec.securityContext.windowsOptions) && (!has(object.spec.securityContext.appArmorProfile) || object.spec.securityContext.appArmorProfile.type == 'RuntimeDefault')"
@@ -351,5 +353,5 @@ spec:
   matchResources:
     namespaceSelector:
       matchLabels:
-        kubernetes.io/metadata.name: {{ $.Release.Namespace }}
+        kubernetes.io/metadata.name: {{ $.Release.Namespace | quote }}
 {{- end }}

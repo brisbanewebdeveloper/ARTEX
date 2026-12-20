@@ -2,13 +2,14 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
+  "required": ["images", "panel", "runner", "postgres"],
   "definitions": {
     "image": {
       "type": "object",
       "additionalProperties": false,
       "required": ["repository"],
       "properties": {
-        "repository": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9._/:-]*[a-z0-9])?$" },
+        "repository": { "enum": ["artex", "artex-runner", "artex-worker", "artex-egress-proxy"] },
         "tag": { "$ref": "#/definitions/tag" },
         "digest": { "type": "string", "pattern": "^(sha256:[a-f0-9]{64})?$" }
       }
@@ -28,7 +29,32 @@
     "claim": { "type": "string", "pattern": "^([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)?$" },
     "storageClass": { "type": "string" },
     "quantity": { "type": "string", "pattern": "^[0-9]+(\\.[0-9]+)?([KMGTPE]i?)?$", "not": { "pattern": "^0+(\\.0+)?([KMGTPE]i?)?$" } },
-    "resources": { "type": "object" },
+    "resourcePair": {
+      "type": "object",
+      "required": ["cpu", "memory"],
+      "properties": {
+        "cpu": {
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "type": "string", "pattern": "^([0-9]+m|[0-9]+(\\.[0-9]{1,3})?)$", "not": { "pattern": "^0+(m|\\.0+)?$" } }
+          ]
+        },
+        "memory": {
+          "oneOf": [
+            { "type": "number", "exclusiveMinimum": 0 },
+            { "$ref": "#/definitions/quantity" }
+          ]
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["requests", "limits"],
+      "properties": {
+        "requests": { "$ref": "#/definitions/resourcePair" },
+        "limits": { "$ref": "#/definitions/resourcePair" }
+      }
+    },
     "peers": { "type": "array", "items": { "type": "object" } },
     "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
     "volume": {
@@ -46,20 +72,22 @@
     "images": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["artex", "runner", "worker", "egressProxy", "pullPolicy"],
       "properties": {
         "tag": { "$ref": "#/definitions/tag" },
         "artex": { "$ref": "#/definitions/image" },
         "runner": { "$ref": "#/definitions/image" },
         "worker": { "$ref": "#/definitions/image" },
         "egressProxy": { "$ref": "#/definitions/image" },
-        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] },
-        "pullSecrets": { "type": "array", "items": { "$ref": "#/definitions/dnsLabel" } }
+        "pullPolicy": { "const": "Never" },
+        "pullSecrets": { "type": "array", "maxItems": 0 }
       }
     },
     "existingSecret": { "type": "string", "pattern": "^([a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?)?$" },
     "panel": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["resources"],
       "properties": {
         "env": {
           "type": "object",
@@ -97,6 +125,7 @@
     "runner": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["resources"],
       "properties": {
         "resources": { "$ref": "#/definitions/resources" },
         "nodeSelector": { "type": "object" },
@@ -161,10 +190,11 @@
     "postgres": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["resources", "image", "pullPolicy"],
       "properties": {
         "enabled": { "type": "boolean" },
         "image": { "type": "string", "minLength": 1 },
-        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] },
+        "pullPolicy": { "const": "Never" },
         "user": { "type": "string", "minLength": 1 },
         "database": { "type": "string", "minLength": 1 },
         "storage": {

@@ -10,6 +10,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ $full }}-tasks-default-deny
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "network") | nindent 4 }}
 spec:
@@ -24,6 +25,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ $full }}-runner
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "runner") | nindent 4 }}
 spec:
@@ -57,6 +59,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ $full }}-default-deny
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "network") | nindent 4 }}
 spec:
@@ -72,6 +75,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ $full }}-postgres
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "postgres") | nindent 4 }}
 spec:
@@ -98,6 +102,7 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ $full }}-panel
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "panel") | nindent 4 }}
 spec:

@@ -3,6 +3,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $full }}-runner
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "runner") | nindent 4 }}
 # Review only. Keep the identity referenced by admission policies without
@@ -14,6 +15,7 @@ apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ $full }}-task
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "task") | nindent 4 }}
 automountServiceAccountToken: false
@@ -22,6 +24,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: {{ $full }}-runner
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "runner") | nindent 4 }}
 spec:
@@ -37,11 +40,13 @@ spec:
       labels:
         {{- include "artex.labels" (list . "runner") | nindent 8 }}
     spec:
-      {{- with include "artex.pullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       serviceAccountName: {{ $full }}-runner
       automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 10003
+        runAsGroup: 10003
         seccompProfile:
           type: RuntimeDefault
       # Require a cluster-admin label protected by NodeRestriction.
@@ -52,38 +57,23 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
-        # tasks/ and egress-audit/ must be real root-owned directories: a
-        # symlink there would redirect the sub path of every task pod. chown -h
-        # does not follow one made after the check (mkdir -p and chmod do).
+        # Refuse initialization without mounting or changing shared directories.
         - name: sandbox-dirs
           image: {{ include "artex.image" (list . .Values.images.runner) | quote }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
-          command:
-            - sh
-            - -c
-            - |
-              set -eu
-              for d in tasks egress-audit; do
-                if [ -L "/sandbox/$d" ]; then echo "/sandbox/$d is a symlink" >&2; exit 1; fi
-                mkdir -p "/sandbox/$d"
-                chown -h 0:0 "/sandbox/$d"
-                chmod 0755 "/sandbox/$d"
-              done
+          command: ["/bin/false"]
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN"]
           resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
             limits:
               cpu: 100m
               memory: 64Mi
-          volumeMounts:
-            - name: sandbox
-              mountPath: /sandbox
       containers:
         - name: runner
           image: {{ include "artex.image" (list . .Values.images.runner) | quote }}
@@ -161,16 +151,12 @@ spec:
             tcpSocket:
               port: runner
             periodSeconds: 20
-          # Root only to chown each new task directory to 10001 (prepareDirs):
-          # CAP_CHOWN and nothing else, read-only root filesystem.
+          # This identity cannot change ownership of task directories.
           securityContext:
-            runAsUser: 0
-            runAsGroup: 0
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN"]
           resources:
             {{- toYaml .Values.runner.resources | nindent 12 }}
           volumeMounts:
@@ -201,6 +187,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: {{ $full }}-runner
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "runner") | nindent 4 }}
 spec:
@@ -216,6 +203,7 @@ apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: {{ include "artex.sandboxClaim" . }}
+  namespace: {{ $.Release.Namespace | quote }}
   labels:
     {{- include "artex.labels" (list . "runner") | nindent 4 }}
   annotations:
