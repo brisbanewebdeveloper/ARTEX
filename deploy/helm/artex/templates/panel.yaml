@@ -5,7 +5,7 @@
 {{- if not $pg.enabled }}
 {{- $pgHost = required "postgres.external.host is required when postgres.enabled=false" $pg.external.host }}
 {{- end }}
-# The panel never calls the Kubernetes API: the runner does.
+# The panel needs no Kubernetes API token.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -21,8 +21,8 @@ metadata:
   labels:
     {{- include "artex.labels" (list . "panel") | nindent 4 }}
 spec:
-  # The data and keys volumes have one writer: never run two panels at once.
-  replicas: 1
+  # Deployment hold. Preserve the panel for static review only.
+  replicas: 0
   strategy:
     type: Recreate
   selector:

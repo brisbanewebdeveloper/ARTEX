@@ -1,11 +1,9 @@
 {{- /*
-ValidatingAdmissionPolicies for the runner's service account. The Role lets it
-create pods, services and network policies in this namespace; these policies
-admit only the objects sandbox/kube.go builds (workerPodObj, proxyPodObj,
-proxyServiceObj, workerPolicyObj, proxyPolicyObj) and refuse everything else,
-so a compromised runner cannot mount the Secret, the panel's volumes or the
-host, run as root, or open the task network. The address lists are computed
-from the same values as the backend's (artex.sandboxRanges in _helpers.tpl).
+Retain the admission rules for requests from the runner's service account.
+The held chart creates no RBAC grants. These checks constrain task pods,
+services and network policies if the runner has permissions from elsewhere.
+The address lists use the same values as the backend
+(artex.sandboxRanges in _helpers.tpl).
 The NetworkPolicy check leaves ::ffff:0:0/96 out, because CEL cidr() refuses
 IPv4-mapped prefixes: mapped addresses leave the pod as IPv4, where the
 0.0.0.0/0 rule applies, and the proxy refuses them.

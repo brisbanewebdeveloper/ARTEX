@@ -5,8 +5,11 @@ metadata:
   name: {{ $full }}-runner
   labels:
     {{- include "artex.labels" (list . "runner") | nindent 4 }}
+# Review only. Keep the identity referenced by admission policies without
+# granting it Kubernetes API permissions or automatically mounting a token.
+automountServiceAccountToken: false
 ---
-# Task pods run under this account; its token is never mounted.
+# Admission rules reference this task account and disallow token automount.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -15,53 +18,6 @@ metadata:
     {{- include "artex.labels" (list . "task") | nindent 4 }}
 automountServiceAccountToken: false
 ---
-# Exactly the calls of sandbox/kube.go, in this namespace only. The admission
-# policies (admission.yaml) narrow each one to the runner's own task objects.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ $full }}-runner
-  labels:
-    {{- include "artex.labels" (list . "runner") | nindent 4 }}
-rules:
-  # get: waitPodReady, podAlive, deletePodAndWait. list: Ping, Recover,
-  # setupTask, cleanupTask. create: setupTask. delete: deletePodAndWait.
-  - apiGroups: [""]
-    resources: ["pods"]
-    verbs: ["get", "list", "create", "delete"]
-  # Exec is a WebSocket GET; from Kubernetes 1.35 the upgrade also needs create
-  # (AuthorizePodWebsocketUpgradeCreatePermission). RBAC cannot narrow it to
-  # worker pods (resourceNames takes exact names; task pod names are new per
-  # generation): the task-objects admission policy allows exec only into the
-  # worker container, and into a proxy only the runner's two network probes.
-  # No attach, port-forward, proxy or ephemeral containers.
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    verbs: ["get", "create"]
-  # The per-task proxy Service: setupTask, Recover, cleanupTask.
-  - apiGroups: [""]
-    resources: ["services"]
-    verbs: ["get", "list", "create", "delete"]
-  # applyPolicy (update on 409, with resourceVersion), cleanupTask.
-  - apiGroups: ["networking.k8s.io"]
-    resources: ["networkpolicies"]
-    verbs: ["get", "list", "create", "update", "delete"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $full }}-runner
-  labels:
-    {{- include "artex.labels" (list . "runner") | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: {{ $full }}-runner
-subjects:
-  - kind: ServiceAccount
-    name: {{ $full }}-runner
-    namespace: {{ .Release.Namespace }}
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -69,8 +25,8 @@ metadata:
   labels:
     {{- include "artex.labels" (list . "runner") | nindent 4 }}
 spec:
-  # Task state is kept per runner process.
-  replicas: 1
+  # Deployment hold. The runner requires permissions this chart no longer grants.
+  replicas: 0
   strategy:
     type: Recreate
   selector:
@@ -83,6 +39,7 @@ spec:
     spec:
       {{- with include "artex.pullSecrets" . }}{{ . | nindent 6 }}{{ end }}
       serviceAccountName: {{ $full }}-runner
+      automountServiceAccountToken: false
       enableServiceLinks: false
       securityContext:
         seccompProfile:

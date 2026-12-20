@@ -1,8 +1,8 @@
-> **Deployment is blocked on `custom`, including educational use.** The installer, updater and local entrypoint refuse to launch even with VM approval. The Compose files are for [offline review](docs/merge-review.md#deployment-hold) only. Do not apply them to existing projects. Every service defaults to zero replicas and no migration is provided.
+> **Deployment is blocked on `custom`, including educational use.** The installer, updater and local entrypoint refuse to launch even with VM approval. The Compose files and Helm chart are for [offline review](docs/merge-review.md#deployment-hold) only. Do not apply them to existing projects. All workloads request zero replicas, so applying these files could stop services or remove permissions. No migration is provided.
 
 # Install ARTEX
 
-Use the [offline checks](README.md#quick-start) to review this revision. The application services have no network access, engine socket or writable project storage. Existing installations, keys and databases stay in place. No data is copied into new volumes. Do not supply credentials, issue approval or change permissions to try to start the held configuration.
+Use the [offline checks](README.md#quick-start) to review this revision. The Compose application services have no network access, engine socket or writable project storage. Existing installations, keys and databases stay in place. No data is copied into new volumes. Do not supply credentials, issue approval or change permissions to try to start the held configuration.
 
 ## Dedicated VM
 
@@ -35,7 +35,12 @@ starting services. A passing result does not attest to hypervisor settings.
 
 The VM requirement remains in force. The installer, updater and supervisor stop even after a successful guest check. The approval mount must be read-only and must never create its source. Direct Compose commands, older binaries and upstream images are outside the script hold. They cannot establish isolation or authorize deployment.
 
-For Helm, the entire cluster must be dedicated to this guest boundary.
+The Helm chart sets the panel, runner and bundled PostgreSQL to zero replicas.
+It creates no RBAC grants and disables automatic service account token mounts.
+The Kubernetes runner cannot operate under this hold. Do not install or
+upgrade the chart. Even at zero replicas it defines cluster-wide resources.
+
+Any future live Kubernetes verification requires a cluster dedicated to this guest boundary.
 The chart requires the administrator-controlled node label
 `artex.node-restriction.kubernetes.io/isolated-vm` with value `true` and
 a separate `artex-vm-approval` ConfigMap whose `approval` key has the

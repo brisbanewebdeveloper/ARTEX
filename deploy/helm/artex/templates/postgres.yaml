@@ -31,7 +31,8 @@ metadata:
     {{- include "artex.labels" (list . "postgres") | nindent 4 }}
 spec:
   serviceName: {{ $full }}-postgres
-  replicas: 1
+  # The deployment hold also covers the bundled database.
+  replicas: 0
   selector:
     matchLabels:
       {{- include "artex.selector" (list . "postgres") | nindent 6 }}

@@ -1,21 +1,14 @@
-# ARTEX on Kubernetes: the panel, PostgreSQL and artex-runner with the
-# Kubernetes sandbox backend (ARTEX_RUNNER_BACKEND=kubernetes). Every agent
-# command runs in a per-task worker pod behind its own egress-proxy pod. Needs
-# Kubernetes 1.31+ and a CNI that enforces NetworkPolicy. The release
-# namespace needs Pod Security "baseline" or looser: the panel and the runner
-# run as root with a few capabilities (see the templates); task pods meet
-# "restricted". Install one release per namespace, with nothing else in it:
-# task pods run there, and the admission policies are what keep the runner
-# away from the other pods. Installing needs the right to create cluster-scoped
-# ValidatingAdmissionPolicies and their bindings (and to get RuntimeClasses
-# when sandbox.runtimeClassName is set); the runner gets no cluster-wide rights.
-# Task pods are not capped yet: set a ResourceQuota on the namespace if needed.
-# Limits against a compromised runner: it can use a new task pod before the
-# CNI enforces its policies, which the honest runner waits for (k3s's built-in
-# policy controller takes seconds; see waitNetworkReady in sandbox/kube.go).
-# Helm creates the admission policies after the runner's Role and Deployment:
-# install with --rollback-on-failure (Helm 4; --atomic in Helm 3) so a failed
-# install does not leave the runner without them.
+# Static review only on custom. Do not install or upgrade this chart.
+# The panel, runner and bundled PostgreSQL have zero replicas. Applying
+# these manifests to an existing release could stop services and remove
+# permissions. The chart issues no RBAC grants and disables automatic
+# service account token mounts. The Kubernetes runner cannot operate here.
+#
+# Review with synthetic values only. The templates still declare root and
+# added capabilities for the panel and runner. Rendered admission policies
+# require Kubernetes 1.31+. NetworkPolicy enforcement depends on the cluster
+# network plugin and may lag pod creation. The chart does not cap task count.
+# Prior releases and permissions granted elsewhere need separate review.
 
 images:
   # Tag for the four images. There is no default: runner images up to 0.7.1
@@ -27,13 +20,12 @@ images:
     tag: ""
     # sha256:... pulls the image by digest instead of tag.
     digest: ""
-  # Sandbox runner: creates the task pods through the Kubernetes API.
+  # Runner image retained for review. The chart grants no pod creation rights.
   runner:
     repository: ghcr.io/baarai/artex-runner
     tag: ""
     digest: ""
-  # Task worker and egress proxy. The runner creates task pods with exactly
-  # these references, and the admission policies admit no other image.
+  # The admission policies check these task worker and egress proxy images.
   worker:
     repository: ghcr.io/baarai/artex-worker
     tag: ""

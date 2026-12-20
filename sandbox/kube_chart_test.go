@@ -428,3 +428,95 @@ func TestKubeChartGuards(t *testing.T) {
 		t.Fatalf("checked %d lists and %d init container commands", lists, cmds)
 	}
 }
+
+// TestKubeChartDeploymentHold checks the rendered inventory. Omitting replicas
+// or the token settings would restore Kubernetes defaults, so require both.
+func TestKubeChartDeploymentHold(t *testing.T) {
+	helm := chartHelm(t)
+	for _, tc := range []struct {
+		name     string
+		external bool
+		values   []string
+	}{
+		{name: "bundled"},
+		{name: "external", external: true, values: []string{`postgres.enabled=false`, `postgres.external.host="db.invalid"`}},
+		{name: "runtime-class", values: []string{`sandbox.runtimeClassName="fixture"`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := helmTemplate(helm, append(slices.Clone(chartK3s), tc.values...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkChartDeploymentHold(t, out, tc.external)
+		})
+	}
+}
+
+func checkChartDeploymentHold(t *testing.T, out []byte, external bool) {
+	t.Helper()
+	workloads := map[string]string{"rel-artex-panel": "Deployment", "rel-artex-runner": "Deployment"}
+	if !external {
+		workloads["rel-artex-postgres"] = "StatefulSet"
+	}
+	accounts := map[string]bool{"rel-artex-task": true}
+	for name := range workloads {
+		accounts[name] = true
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(out))
+	for {
+		var doc struct {
+			Kind      string
+			Metadata  struct{ Name string }
+			Automount *bool `yaml:"automountServiceAccountToken"`
+			Spec      struct {
+				Replicas *int
+				Template struct {
+					Spec struct {
+						Account   string `yaml:"serviceAccountName"`
+						Automount *bool  `yaml:"automountServiceAccountToken"`
+						Volumes   []struct {
+							Projected struct{ Sources []map[string]any }
+						}
+					}
+				}
+			}
+		}
+		if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		name := doc.Metadata.Name
+		switch doc.Kind {
+		case "ServiceAccount":
+			if !accounts[name] || doc.Automount == nil || *doc.Automount {
+				t.Errorf("unexpected account or API token automount on %s", name)
+			}
+			delete(accounts, name)
+		case "Deployment", "StatefulSet":
+			if workloads[name] != doc.Kind || doc.Spec.Replicas == nil || *doc.Spec.Replicas != 0 {
+				t.Errorf("expected a held workload with zero replicas, got %s %s", doc.Kind, name)
+			}
+			delete(workloads, name)
+			pod := doc.Spec.Template.Spec
+			if pod.Account != name || pod.Automount == nil || *pod.Automount {
+				t.Errorf("%s must use its own service account with token automount disabled", name)
+			}
+			for _, volume := range pod.Volumes {
+				for _, source := range volume.Projected.Sources {
+					if _, ok := source["serviceAccountToken"]; ok {
+						t.Errorf("%s projects an API token", name)
+					}
+				}
+			}
+		case "Service", "PersistentVolumeClaim", "NetworkPolicy", "Ingress",
+			"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding":
+			// Keep review objects, but never issue RBAC grants or add other workloads.
+		default:
+			t.Errorf("unexpected resource in held chart: %s %s", doc.Kind, name)
+		}
+	}
+	if len(workloads) != 0 || len(accounts) != 0 {
+		t.Errorf("missing workloads %v or service accounts %v", workloads, accounts)
+	}
+}
