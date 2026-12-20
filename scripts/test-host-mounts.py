@@ -130,6 +130,26 @@ class HostMountTests(unittest.TestCase):
             self.assertTrue(result.stderr.startswith("Host storage check failed."), result.stderr)
             self.assertIn(message, result.stderr)
 
+    def test_final_image_users_match_held_services(self) -> None:
+        self.model = self.render(POLICY["BASE"], "docker-compose.egress.yml")
+        self.check()  # Verify the exact service identities and the deployment hold.
+        for name, filename in (("artex", "Dockerfile"), ("artex-runner", "Dockerfile.runner"),
+                               ("egress-guard", "egress-guard/Dockerfile")):
+            with self.subTest(image=name):
+                expected = self.model["services"][name]["user"]
+                self.assertRegex(expected, r"^[1-9][0-9]*:[1-9][0-9]*\Z")
+                # A USER in a build stage cannot establish the final image default.
+                user = None
+                for line in (ROOT / filename).read_text(encoding="utf-8").splitlines():
+                    fields = line.split()
+                    if not fields:
+                        continue
+                    if fields[0].upper() == "FROM":
+                        user = None
+                    elif fields[0].upper() == "USER":
+                        user = " ".join(fields[1:])
+                self.assertEqual(user, expected)
+
     def test_incomplete_models_never_reach_the_valid_model_diagnostic(self) -> None:
         for model in ({}, {"services": None}, {"services": {"private-fixture": {}}},
                       {**self.model, "volumes": []}, {**self.model, "networks": None}):

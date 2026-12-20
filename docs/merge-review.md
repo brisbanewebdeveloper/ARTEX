@@ -77,7 +77,7 @@ API, the build process itself, or services already running.
 
 ### Compatibility and migration review
 
-These restrictions deliberately break the previous launch contract. The runner cannot control an engine, change ownership or share task and audit directories. The firewall cannot change network rules, and the benchmark has no host network or credential file. Ghidra has neither a project volume nor writable scratch mounts. The Desktop, SELinux and sandbox overlays must not restore storage or privileges. The PostgreSQL image, database and socket volume mappings remain unchanged. The three image-level findings still require separate review.
+These restrictions deliberately break the previous launch contract. The runner cannot control an engine, change ownership or share task and audit directories. The firewall cannot change network rules, and the benchmark has no host network or credential file. Ghidra has neither a project volume nor writable scratch mounts. The Desktop, SELinux and sandbox overlays must not restore storage or privileges. The PostgreSQL image, database and socket volume mappings remain unchanged. The three [image compatibility checks](#docker-review) remain open.
 
 Before release, inventory and back up database, keys, application data, skills,
 task and audit storage. Verify ownership, integrity, restoration and rollback
@@ -283,12 +283,11 @@ patches and source excerpts stay out of the reports. Keep reports private.
 
 ## Docker review
 
-The three DS-0002 findings require separate compatibility checks. Keep them
-open until the relevant isolation and permission checks pass.
+The final stages of the [panel](../Dockerfile), [runner](../Dockerfile.runner) and [egress guard](../egress-guard/Dockerfile) declare `USER 10002:10002`, `USER 10003:10003` and `USER 10005:10005` respectively. The [host mount tests](../scripts/test-host-mounts.py) compare these defaults with the held Compose services. Existing images, published digests and storage permissions are unchanged.
 
-- The panel uses root to switch child processes to a separate account in
-  `server/execpriv.go`. Verify that children still run under a distinct UID
-  and cannot access panel secrets before changing the image default.
+Trivy checks the image user declaration under `DS-0002`. Even when the static scan passes, keep all three compatibility reviews open until the relevant isolation and permission checks pass. Deployment and publication remain blocked.
+
+- The panel previously relied on root to switch child processes to a separate account in `server/execpriv.go`. The non-root default cannot perform that switch. The entrypoint still refuses startup. Require independent evidence of distinct child identities and denial of access to panel secrets before any deployment approval.
 - The old runner relied on `CHOWN` and a control socket. The held models grant neither. A read-only socket mount would still allow Docker API requests.
 - The firewall image expected host networking and elevated privileges. The held overlay does not install any firewall rules. Do not rely on it for containment.
 

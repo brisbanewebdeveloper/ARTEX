@@ -324,9 +324,7 @@ RUN groupadd --gid 10001 artex-exec \
        --shell /usr/sbin/nologin artex-exec
 # Binary compiled from source in the build stage above.
 COPY --from=build /out/artex /app/artex
-# Daemon startup script: relaunches the process after a crash and forwards SIGTERM
-# to artex — docker stop only signals PID 1; without forwarding, artex never receives it,
-# cannot shut down gracefully, and is hard-killed by SIGKILL after 10 seconds.
+# The deployment hold in start.sh applies even with VM approval.
 COPY start.sh /app/start.sh
 RUN chmod 0711 /app \
     && chmod +x /app/artex /app/start.sh \
@@ -347,5 +345,6 @@ LABEL org.opencontainers.image.title="ARTEX" \
 # persistence points: data/ (traffic index, task files, transcripts) and keys/ (jwt.key, secret.key, via ARTEX_JWT_KEY_DIR)
 VOLUME ["/app/data", "/app/keys"]
 EXPOSE 8787 8788
+USER 10002:10002
 ENTRYPOINT ["/app/start.sh"]
 CMD ["-addr", ":8787", "-proxy", ":8788"]
