@@ -16,6 +16,7 @@ IPv4-mapped prefixes: mapped addresses leave the pod as IPv4, where the
 {{- $ranges := include "artex.sandboxRanges" . | fromJson }}
 {{- $never := without $ranges.never "::ffff:0.0.0.0/96" }}
 {{- $podName := "^artex-[wp]-[0-9a-f]{32}-[0-9a-f]{6}$" }}
+{{- $networkPolicyName := "^artex-[wp]-[0-9a-f]{32}$" }}
 {{- /* deny("") of waitNetworkReady (sandbox/kube.go): the proxy's probe of
      the API server. */}}
 {{- $proxyDeny := `[ -n "$KUBERNETES_SERVICE_HOST" ] || { echo artex-probe:noenv; exit; }
@@ -47,7 +48,11 @@ esac; done; echo artex-probe:blocked` }}
       (list "http_proxy" $http) (list "https_proxy" $http) (list "all_proxy" $socks) (list "no_proxy" $noProxy) }}
 {{- $proxyEnv := list "ARTEX_TASK_ID" "ARTEX_SCOPE_DOMAINS" "ARTEX_SCOPE_CIDRS" "ARTEX_PROXY_PORT" "ARTEX_SOCKS_PORT" "ARTEX_EGRESS_LOG_PATH" "ARTEX_NEVER_CIDRS" "ARTEX_DENY_RULES" }}
 {{- $defaultToleration := "has(t.key) && t.key in ['node.kubernetes.io/not-ready', 'node.kubernetes.io/unreachable'] && has(t.effect) && t.effect == 'NoExecute'" }}
-{{- $taskLabels := "{'artex.managed_by': 'artex-runner', 'artex.task_hash': %s.substring(8, 40), 'artex.component': %s.startsWith('artex-w-') ? 'worker' : 'egress-proxy'}" }}
+{{- /* Name validations do not guard independent CEL evaluations. Extract
+     the hash only when the entire range exists. Each policy also rejects
+     malformed names, even if a supplied label matches the empty fallback. */}}
+{{- $taskHash := "size(%[1]s) >= 40 ? %[1]s.substring(8, 40) : ''" }}
+{{- $taskLabels := "{'artex.managed_by': 'artex-runner', 'artex.task_hash': variables.taskHash, 'artex.component': %s.startsWith('artex-w-') ? 'worker' : 'egress-proxy'}" }}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -66,6 +71,8 @@ spec:
     - name: runner
       expression: {{ printf "request.userInfo.username == '%s'" $user | quote }}
   variables:
+    - name: taskHash
+      expression: {{ printf $taskHash "object.metadata.name" | quote }}
     - name: isWorker
       expression: "object.metadata.name.startsWith('artex-w-')"
     - name: c
@@ -84,7 +91,7 @@ spec:
   validations:
     - expression: {{ printf "object.metadata.name.matches('%s')" $podName | quote }}
       message: task pods are named artex-<w|p>-<task hash>-<generation>
-    - expression: {{ printf "has(object.metadata.labels) && object.metadata.labels == %s" (printf $taskLabels "object.metadata.name" "object.metadata.name") | quote }}
+    - expression: {{ printf "has(object.metadata.labels) && object.metadata.labels == %s" (printf $taskLabels "object.metadata.name") | quote }}
       message: task pod labels are exactly artex.managed_by, artex.task_hash and artex.component of this pod
     # kubernetes.io/limit-ranger is added by the LimitRanger admission plugin.
     - expression: "has(object.metadata.annotations) && 'artex.task' in object.metadata.annotations && object.metadata.annotations.all(k, k == 'artex.task' || (k == 'artex.scope_hash' && !variables.isWorker) || k == 'kubernetes.io/limit-ranger')"
@@ -181,6 +188,8 @@ spec:
     - name: runner
       expression: {{ printf "request.userInfo.username == '%s'" $user | quote }}
   variables:
+    - name: taskHash
+      expression: {{ printf $taskHash "request.name" | quote }}
     # The two commands waitNetworkReady (sandbox/kube.go) runs in a proxy pod.
     - name: proxyProbes
       expression: {{ list (list "getent" "hosts" "kubernetes.default.svc") (list "bash" "-c" $proxyDeny) | toRawJson | quote }}
@@ -196,13 +205,13 @@ spec:
     # the proxy's network position. Never stdin or a TTY.
     - expression: "!has(request.subResource) || request.subResource != 'exec' || (!(has(variables.exec.stdin) && variables.exec.stdin) && !(has(variables.exec.tty) && variables.exec.tty) && has(variables.exec.container) && (request.name.startsWith('artex-w-') ? variables.exec.container == 'worker' : (variables.exec.container == 'egress-proxy' && has(variables.exec.command) && variables.exec.command in variables.proxyProbes)))"
       message: exec runs in the worker container of a worker pod, or one of the runner's two network probes in a proxy pod, without stdin or a TTY
-    - expression: {{ printf "request.resource.resource == 'pods' ? request.name.matches('%s') : request.name.matches(request.resource.resource == 'services' ? '^artex-p-[0-9a-f]{32}$' : '^artex-[wp]-[0-9a-f]{32}$')" $podName | quote }}
+    - expression: {{ printf "request.resource.resource == 'pods' ? request.name.matches('%s') : request.name.matches(request.resource.resource == 'services' ? '^artex-p-[0-9a-f]{32}$' : '%s')" $podName $networkPolicyName | quote }}
       message: the runner may only touch its own task pods, proxy services and task policies
     # DELETE and UPDATE: the object carries the runner's labels for the task in
     # its name, as owned() in sandbox/kube.go checks.
-    - expression: "!(request.operation in ['DELETE', 'UPDATE']) || (has(oldObject.metadata.labels) && 'artex.managed_by' in oldObject.metadata.labels && oldObject.metadata.labels['artex.managed_by'] == 'artex-runner' && 'artex.task_hash' in oldObject.metadata.labels && oldObject.metadata.labels['artex.task_hash'] == request.name.substring(8, 40))"
+    - expression: "!(request.operation in ['DELETE', 'UPDATE']) || (has(oldObject.metadata.labels) && 'artex.managed_by' in oldObject.metadata.labels && oldObject.metadata.labels['artex.managed_by'] == 'artex-runner' && 'artex.task_hash' in oldObject.metadata.labels && oldObject.metadata.labels['artex.task_hash'] == variables.taskHash)"
       message: the runner deletes or replaces only objects labelled as its own for that task
-    - expression: {{ printf "!(request.operation in ['CREATE', 'UPDATE']) || request.resource.resource == 'pods' || (has(object.metadata.labels) && object.metadata.labels == %s && has(object.metadata.annotations) && object.metadata.annotations.all(k, k == 'artex.task') && !has(object.metadata.ownerReferences) && !has(object.metadata.finalizers))" (printf $taskLabels "request.name" "request.name") | quote }}
+    - expression: {{ printf "!(request.operation in ['CREATE', 'UPDATE']) || request.resource.resource == 'pods' || (has(object.metadata.labels) && object.metadata.labels == %s && has(object.metadata.annotations) && object.metadata.annotations.all(k, k == 'artex.task') && !has(object.metadata.ownerReferences) && !has(object.metadata.finalizers))" (printf $taskLabels "request.name") | quote }}
       message: proxy services and task policies carry exactly the labels of their task, the artex.task annotation, and no owner references or finalizers
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -250,12 +259,14 @@ spec:
     - name: runner
       expression: {{ printf "request.userInfo.username == '%s'" $user | quote }}
   variables:
+    - name: taskHash
+      expression: {{ printf $taskHash "object.metadata.name" | quote }}
     - name: isWorker
       expression: "object.metadata.name.startsWith('artex-w-')"
     - name: workerSel
-      expression: "{'artex.managed_by': 'artex-runner', 'artex.task_hash': object.metadata.name.substring(8, 40), 'artex.component': 'worker'}"
+      expression: "{'artex.managed_by': 'artex-runner', 'artex.task_hash': variables.taskHash, 'artex.component': 'worker'}"
     - name: proxySel
-      expression: "{'artex.managed_by': 'artex-runner', 'artex.task_hash': object.metadata.name.substring(8, 40), 'artex.component': 'egress-proxy'}"
+      expression: "{'artex.managed_by': 'artex-runner', 'artex.task_hash': variables.taskHash, 'artex.component': 'egress-proxy'}"
     - name: proxyPorts
       expression: "[3128, 1080]"
     - name: dns
@@ -280,6 +291,8 @@ spec:
     - name: never
       expression: {{ printf "%s.map(x, cidr(x))" (uniq $never | toRawJson) | quote }}
   validations:
+    - expression: {{ printf "object.metadata.name.matches('%s')" $networkPolicyName | quote }}
+      message: task network policies are named artex-<w|p>-<32 lowercase hexadecimal characters>
     - expression: "has(object.spec.podSelector.matchLabels) && object.spec.podSelector.matchLabels == (variables.isWorker ? variables.workerSel : variables.proxySel) && !has(object.spec.podSelector.matchExpressions) && has(object.spec.policyTypes) && size(object.spec.policyTypes) == 2 && 'Ingress' in object.spec.policyTypes && 'Egress' in object.spec.policyTypes"
       message: a task policy selects exactly its own pod and covers ingress and egress
     # A rule without ports allows every port, as one without peers allows

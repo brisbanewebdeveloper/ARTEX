@@ -403,6 +403,76 @@ func TestKubeChartGuards(t *testing.T) {
 	}
 }
 
+// Each CEL validation can run independently. A separate name rejection
+// alone cannot protect an out-of-range substring in another expression.
+func TestKubeChartTaskNameGuards(t *testing.T) {
+	out, err := helmTemplate(chartHelm(t), chartK3s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]struct {
+		source string
+		uses   int
+	}{
+		"artex-rel-artex-task-pods":            {"object.metadata.name", 1}, // pod labels
+		"artex-rel-artex-task-objects":         {"request.name", 2},         // old and new labels
+		"artex-rel-artex-task-networkpolicies": {"object.metadata.name", 2}, // both selectors
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(out))
+	for {
+		var doc struct {
+			Kind     string
+			Metadata struct{ Name string }
+			Spec     struct {
+				Variables   []struct{ Name, Expression string }
+				Validations []struct{ Expression string }
+			}
+		}
+		if err := dec.Decode(&doc); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		name := doc.Metadata.Name
+		task, ok := want[name]
+		if doc.Kind != "ValidatingAdmissionPolicy" || !ok {
+			continue
+		}
+		delete(want, name)
+		guard := fmt.Sprintf("size(%[1]s) >= 40 ? %[1]s.substring(8, 40) : ''", task.source)
+		guarded, uses := false, 0
+		for _, v := range doc.Spec.Variables {
+			uses += strings.Count(v.Expression, "variables.taskHash")
+			if v.Name == "taskHash" && v.Expression == guard {
+				guarded = true
+			} else if strings.Contains(v.Expression, ".substring(") {
+				t.Errorf("%s: unguarded substring in %s", name, v.Name)
+			}
+		}
+		if !guarded {
+			t.Errorf("%s: missing guarded task hash", name)
+		}
+		for _, v := range doc.Spec.Validations {
+			uses += strings.Count(v.Expression, "variables.taskHash")
+			if strings.Contains(v.Expression, ".substring(") {
+				t.Errorf("%s: validation bypasses the guarded task hash", name)
+			}
+		}
+		if uses != task.uses {
+			t.Errorf("%s: guarded task hash used %d times, want %d", name, uses, task.uses)
+		}
+		if name == "artex-rel-artex-task-networkpolicies" {
+			if len(doc.Spec.Validations) == 0 || doc.Spec.Validations[0].Expression !=
+				"object.metadata.name.matches('^artex-[wp]-[0-9a-f]{32}$')" {
+				t.Error("task NetworkPolicies must explicitly reject malformed names")
+			}
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("missing task admission policies: %v", want)
+	}
+}
+
 // TestKubeChartDeploymentHold checks the rendered inventory. Omitting replicas
 // or the token settings would restore Kubernetes defaults, so require both.
 func TestKubeChartDeploymentHold(t *testing.T) {
