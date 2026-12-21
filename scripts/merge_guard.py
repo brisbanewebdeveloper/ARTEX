@@ -370,10 +370,18 @@ REVIEWED_VERSIONS = {
         ("generic-api-key", 67, 5, 67, 29): 1,
         ("generic-api-key", 97, 65, 97, 88): 1,
     },
-    ("server/auth_test.go", "95f5e67fc1f5bdfed4c30b2cf45bd21830f792d2cbbd3aaa441680e6edcaa2ff"): {
+    # Keep these paths and their SHA-256 checksums on separate lines.
+    # Gitleaks otherwise interprets each pair as a credential assignment.
+    (
+        "server/auth_test.go",
+        "95f5e67fc1f5bdfed4c30b2cf45bd21830f792d2cbbd3aaa441680e6edcaa2ff",
+    ): {
         ("generic-api-key", 60, 9, 60, 55): 1,
     },
-    ("server/notify_api_test.go", "9ed35b6854477210cfdc4bce1482b845c38c1dc518951d5e6eb6290e23bd66e4"): {
+    (
+        "server/notify_api_test.go",
+        "9ed35b6854477210cfdc4bce1482b845c38c1dc518951d5e6eb6290e23bd66e4",
+    ): {
         ("generic-api-key", 287, 104, 287, 129): 1,
     },
     # Only the isolated e04518ff helper with the five incoming lines from 95c5cea7.
