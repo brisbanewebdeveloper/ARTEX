@@ -227,6 +227,14 @@ trusted base before syncing. Tool errors and unreviewed secrets stop sync.
 Ordinary scanner findings can still enter candidate review. The preflight
 cannot guarantee later API availability or permission to sync.
 
+## Where a merge can stop
+
+1. Once the incoming commit is pinned, the guard reads its committed files into a separate temporary directory without running checkout filters. It scans that snapshot with isolated Gitleaks before Git attempts the disposable merge. This step also applies to previews that bring in new history. An already integrated tip needs no incoming scan.
+2. An unreviewed incoming match stops the run before conflict resolution. Review the exact incoming version. An approval for a combined file applies only to that combined version. A different snapshot can produce a different count.
+3. When Git reports conflicts, the guard inventories the unmerged index before attempting resolution. Structural conflicts, mode disagreements and unsupported paths require manual review. The conflicted working tree must pass Gitleaks before the resolver can propose edits.
+4. The guard rescans the candidate after the merge or resolution, before committing it in the temporary clone. Protected changes still stop for separate manual review. The report identifies the candidate commit, tree and affected path fingerprints. The temporary commit is discarded on failure. There is no approval override.
+5. Eligible candidates must still pass both independent reviews. A stopped run leaves local `custom` unchanged. Check the reported stage before retrying. A conflict in the temporary clone needs no `git merge --abort` in the source checkout.
+
 ## Decisions and limits
 
 - Gitleaks scans the working files before Codex receives a candidate. New or
@@ -285,10 +293,11 @@ script. Open scanner findings override approval. Only a repair request with
 verified tracked paths, eligible categories and preserved functionality
 can advance to patch generation. Every modified file must appear in the
 validated repair findings. Paths containing line breaks are rejected. The next pass checks the resulting tree.
-The reports keep classifications, standard explanations, validated relative
-paths, line numbers (zero means unknown) and three known Dockerfile names
-for scanner results. Other scanner paths are hashed. Raw replies, notes,
-patches and source excerpts stay out of the reports. Keep reports private.
+The reports keep classifications, standard explanations, validated relative paths, line numbers (zero means unknown) and three known Dockerfile names for general scanner results. Keep reports private. Raw replies, notes, patches and source excerpts stay out of the reports.
+
+For Gitleaks, `findings.json` records the stage, reviewed and blocked counts, and each blocked location. Coordinates are start line, start column, end line and end column when available. Only known rule IDs and trusted fixture or guard paths are shown directly. Other rule IDs are redacted and other paths are fingerprinted. Match values are never included. Compare a known relative path with its fingerprint using `printf '%s' 'relative/path' | sha256sum | cut -c1-20`.
+
+Check `remediation.json` for conflict classifications and path fingerprints, `regression.json` for protected changes and `verification.json` for the failed stage. Scanner setup failures require fixing the reported tool or isolation issue. Do not disable checks or approve a file solely because its name matches a reviewed fixture.
 
 ## Docker review
 

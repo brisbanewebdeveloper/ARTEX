@@ -391,7 +391,27 @@ REVIEWED_VERSIONS = {
 }
 
 
-def unreviewed_count(leaks):
+class ReviewStop(ValueError):
+    """Only fixed messages and validated counts may be shown to the operator."""
+
+
+REPORT_RULES = {key[0] for _, entries in REVIEWED_MATCHES.values() for key in entries}
+
+
+def leak_location(leak: dict) -> dict:
+    """Never copy match text, arbitrary rule IDs or incoming filenames into reports."""
+    name = leak["File"].removeprefix("candidate/")
+    known = name in REVIEWED_MATCHES or name == "scripts/merge_guard.py"
+    rule = leak.get("RuleID")
+    span = [leak.get(k) for k in ("StartLine", "StartColumn", "EndLine", "EndColumn")]
+    return {
+        "location": name if known else fingerprint(name),
+        "rule": rule if isinstance(rule, str) and rule in REPORT_RULES else "redacted",
+        "span": span if all(type(n) is int and n > 0 for n in span) else [],
+    }
+
+
+def unreviewed_count(leaks, *, findings: list | None = None) -> int:
     remaining = {}
     blocked = 0
     for leak in leaks:
@@ -400,6 +420,8 @@ def unreviewed_count(leaks):
         policy = REVIEWED_MATCHES.get(name)
         if not policy or path != "candidate/" + name:
             blocked += 1
+            if findings is not None:
+                findings.append(leak_location(leak))
             continue
         if name not in remaining:
             digest, entries = policy
@@ -414,12 +436,14 @@ def unreviewed_count(leaks):
         key = (leak["RuleID"], *span)
         if any(type(n) is not int for n in span) or not remaining[name].get(key):
             blocked += 1
+            if findings is not None:
+                findings.append(leak_location(leak))
         else:
             remaining[name][key] -= 1
     return blocked
 
 
-def secrets():
+def secrets(phase: str = "candidate") -> None:
     # Force built-in rules, even if the incoming checkout contains allowlists.
     Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
     Path("empty.ignore").write_text("")
@@ -429,12 +453,19 @@ def secrets():
                      allowed=(0, 10))
     if bool(array(leaks)) != (code == 10):
         raise ValueError("Inconsistent Gitleaks result")
-    blocked = unreviewed_count(leaks)
+    findings = []
+    blocked = unreviewed_count(leaks, findings=findings)
     reviewed = len(leaks) - blocked
     if blocked:
-        record("gitleaks", result="blocked", severity="CRITICAL", count=blocked, reviewed=reviewed)
-        raise ValueError("Possible secrets")
-    record("gitleaks", result="passed", count=0, reviewed=reviewed)
+        record("gitleaks", phase=phase, result="blocked", severity="CRITICAL",
+               count=blocked, reviewed=reviewed, locations=findings)
+        if phase == "offline":
+            for hit in findings:
+                print("Gitleaks", hit["rule"], hit["location"], *hit["span"], file=sys.stderr)
+        raise ReviewStop(f"Gitleaks blocked {phase} with {blocked} unreviewed "
+                         f"match{'es' if blocked != 1 else ''} ({reviewed} reviewed). "
+                         "Review the redacted locations before retrying.")
+    record("gitleaks", phase=phase, result="passed", count=0, reviewed=reviewed)
 
 
 def scan(base, phase):
@@ -475,12 +506,13 @@ def scan(base, phase):
         "go.work", "go.work.sum", "package.json", "package-lock.json",
         "npm-shrinkwrap.json", "requirements*.txt", "requirements*.lock",
         "pyproject.toml", "Dockerfile*", "*.dockerfile", "*.dockerignore"))
-    if git("diff", "--no-renames", "--name-only", "-z", base, head, "--", *protected):
-        record("host-review-required", phase=phase)
-        print("Host-sensitive files changed. Manual review required.", file=sys.stderr)
-        raise ValueError("Manual review required for host changes")
+    changed = git("diff", "--no-renames", "--name-only", "-z", base, head, "--", *protected)
+    if changed:
+        record("host-review-required", phase=phase, commit=head, tree=tree,
+               paths=[fingerprint(os.fsdecode(p)) for p in changed.split(b"\0")[:-1]])
+        raise ReviewStop("Host-sensitive files changed. Manual review required.")
     record("static-regression", result="passed")
-    print(scan_files(paths))
+    print(scan_files(paths, phase))
 
 
 def compose_findings(paths):
@@ -509,8 +541,8 @@ def compose_findings(paths):
                 yield rule, file + "#" + service
 
 
-def scan_files(paths):
-    secrets()
+def scan_files(paths, phase: str = "offline"):
+    secrets(phase)
     findings = []
 
     def add(tool, rule, severity, location):
@@ -575,10 +607,8 @@ def scan_files(paths):
     return len(ids)
 
 
-def offline():
+def snapshot_scan(root: Path, revision: str, *, incoming: bool) -> int:
     """Read committed blobs without checkout filters, hooks or network fetches."""
-    root = Path(__file__).resolve().parents[1]
-
     def read(*args, **streams):
         return subprocess.run(
             ["/usr/bin/git", "-C", root, "--no-replace-objects", *args],
@@ -587,11 +617,19 @@ def offline():
                  "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
             check=True, **streams).stdout
 
-    commit = read("rev-parse", "--verify", "HEAD^{commit}", stdout=subprocess.PIPE).decode().strip()
-    print("Offline static checks for", commit, flush=True)
+    if incoming and not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Invalid incoming revision")
+    commit = read("rev-parse", "--verify", revision + "^{commit}", stdout=subprocess.PIPE).decode().strip()
+    if incoming:
+        if commit != revision:
+            raise ValueError("Incoming commit mismatch")
+        record("incoming-scan", commit=commit)
+    else:
+        print("Offline static checks for", commit, flush=True)
     with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
-        os.environ["MERGE_LOG"] = str(Path.cwd() / "events")
-        preflight()
+        if not incoming:
+            os.environ["MERGE_LOG"] = str(Path.cwd() / "events")
+            preflight()
         paths = []
         objects = []
         for entry in read("ls-tree", "-rz", commit, stdout=subprocess.PIPE).split(b"\0")[:-1]:
@@ -616,6 +654,9 @@ def offline():
                     stream.write(blobs.read(int(size)))
                 if blobs.read(1) != b"\n":
                     raise ValueError("Truncated blob")
+        if incoming:
+            secrets("incoming")
+            return 0
         count = scan_files(paths)
         for event in Path("events").read_text().splitlines():
             for item in json.loads(event).get("findings", []):
@@ -624,6 +665,36 @@ def offline():
         print("Outstanding findings", count)
         print("Static review only. Runtime, Helm and releases remain unverified.")
         return int(bool(count))
+
+
+def offline() -> int:
+    return snapshot_scan(Path(__file__).resolve().parents[1], "HEAD", incoming=False)
+
+
+def inventory_conflicts() -> None:
+    """Record all unmerged paths before the working-tree scan or any resolver."""
+    stages = {}
+    for entry in git("ls-files", "--unmerged", "-z").split(b"\0")[:-1]:
+        header, name = entry.split(b"\t", 1)
+        mode, _, stage = header.split()
+        stages.setdefault(name, {})[stage] = mode
+    if not stages:
+        raise ReviewStop("Git merge failed without unmerged entries. Check Git history and inputs.")
+    manual = False
+    for raw, modes in stages.items():
+        regular = set(modes.values()) <= {b"100644", b"100755"}
+        if not regular or set(modes) not in ({b"1", b"2", b"3"}, {b"2", b"3"}):
+            kind = "structural"
+        elif len(set(modes.values())) != 1:
+            kind = "mode-change"
+        elif b"\n" in raw:
+            kind = "unsupported-path"
+        else:
+            kind = "both-modified" if b"1" in modes else "both-added"
+        record("conflict-path", location=hashlib.sha256(raw).hexdigest()[:20], kind=kind)
+        manual |= kind not in ("both-modified", "both-added")
+    if manual:
+        raise ReviewStop("Structural, mode or unsupported path conflict. Manual review required.")
 
 
 # Only controlled vocabulary is retained. Free-form notes stay in the
@@ -774,10 +845,10 @@ def export_reports(path):
     directory.mkdir(mode=0o700)
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     groups = {"findings": ["codex", "scanners", "gitleaks"],
-              "remediation": ["repair", "conflict", "resolution", "snapshot", "applied", "pushed", "repair-result"],
-              "regression": ["static-regression", "check-failed", "snapshot"],
+              "remediation": ["repair", "conflict", "conflict-path", "resolution", "snapshot", "applied", "pushed", "repair-result"],
+              "regression": ["static-regression", "check-failed", "snapshot", "host-review-required"],
               "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
-                               "phase", "complete", "running", "check-failed", "failure"]}
+                               "phase", "complete", "running", "check-failed", "failure", "incoming-scan"]}
     for name, types in groups.items():
         (directory / (name + ".json")).write_text(json.dumps(
             [e for e in events if e["event"] in types], indent=2) + "\n")
@@ -797,7 +868,20 @@ def export_reports(path):
         elif kind in ("mode", "base", "incoming", "conflict", "resolution", "phase", "failure", "preflight", "repair",
                       "repair-result", "approved", "blocked", "applied", "pushed"):
             lines.append(f"- {kind} — {event['value']}")
-        elif kind in ("gitleaks", "static-regression", "cache", "check-failed", "checking-cache", "running"):
+        elif kind == "gitleaks":
+            lines.append(f"- Gitleaks ({event['phase']}) — {event['result']}, "
+                         f"{event['count']} unreviewed, {event['reviewed']} reviewed")
+            for hit in event.get("locations", []):
+                span = ":".join(map(str, hit["span"]))
+                lines.append(f"  - {hit['rule']} at `{hit['location']}` {span}")
+        elif kind == "conflict-path":
+            lines.append(f"  - {event['kind']} at `{event['location']}`")
+        elif kind == "host-review-required":
+            lines.append(f"- Manual review required for protected paths ({len(event['paths'])}) "
+                         f"at commit `{event['commit']}`, tree `{event['tree']}`.")
+        elif kind == "check-failed":
+            lines.append(f"- {event['stage']} stopped — {event['error']}")
+        elif kind in ("static-regression", "cache", "checking-cache", "running"):
             lines.append(f"- {kind} — " + str(event.get("result") or event.get("database")
                                                or event.get("tool") or event.get("error") or event.get("stage")))
     (directory / "summary.md").write_text("\n".join(lines) + "\n")
@@ -809,7 +893,7 @@ if __name__ == "__main__":
     if task == "offline":
         try:
             sys.exit(offline())
-        except SetupError as error:
+        except (SetupError, ReviewStop) as error:
             print(f"Offline check incomplete. {error}", file=sys.stderr)
             sys.exit(2)
         except (ValueError, TypeError, KeyError, OSError, zipfile.BadZipFile,
@@ -833,13 +917,18 @@ if __name__ == "__main__":
                 print("Scanner caches and isolated tool startup checks passed. No repository scan or merge performed.")
         elif task == "verdict":
             verdict(*params)
+        elif task == "incoming":
+            snapshot_scan(Path.cwd() / "candidate", *params, incoming=True)
+        elif task == "conflicts":
+            inventory_conflicts()
+            secrets("conflicted")
         elif task == "secrets":
             secrets()
         elif task == "scan":
             scan(*params)
         else:
             raise ValueError("Unknown task")
-    except SetupError as error:
+    except (SetupError, ReviewStop) as error:
         record("check-failed", stage=task, error=str(error))
         sys.exit(f"Security or regression check failed. {error}")
     except (zipfile.BadZipFile, ValueError, KeyError, TypeError, OSError, SyntaxError, subprocess.SubprocessError) as error:

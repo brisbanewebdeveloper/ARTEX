@@ -352,12 +352,14 @@ main(){
     (
       cd "$scratch/candidate"
       isolate_candidate_git
+      (cd "$scratch" && python3 -I "$guard" incoming "$tip")
       if ! git -c rerere.enabled=false merge --no-ff --no-commit "$tip"; then
-        (cd "$scratch" && python3 -I "$guard" secrets)
         event conflict "$tip"
+        (cd "$scratch" && python3 -I "$guard" conflicts)
         resolve_conflicts
       fi
       check_candidate
+      (cd "$scratch" && python3 -I "$guard" secrets)
       git -c user.name="$name" -c user.email="$email" commit -qm "Merge reviewed main $tip into custom"
     )
   fi

@@ -75,6 +75,12 @@ case "$(basename "$0")" in
   gitleaks)
     while [[ $1 != --report-path ]]; do shift; done
     [[ $2 == - ]]
+    if { [[ $RESULT == incoming_leak && ! -e candidate/.git ]]; } ||
+       { [[ $RESULT == conflict_leak ]] && grep -q '^<<<<<<< ' candidate/file; } ||
+       { [[ $RESULT == resolved_leak ]] && [[ $(cat candidate/file) == $'local\nconflicting' ]]; }; then
+      echo '[{"File":"candidate/PRIVATE_CANARY","RuleID":"generic-api-key","StartLine":2,"StartColumn":3,"EndLine":2,"EndColumn":24,"Secret":"SENSITIVE_CANARY"}]'
+      exit 10
+    fi
     if [[ $RESULT == leak ]]; then echo '[{"File":"candidate/file","Secret":"SENSITIVE_CANARY"}]'; exit 10; fi
     echo '[]' ;;
   docker-compose)
@@ -270,6 +276,14 @@ test ! -e "$temp/unexpected-hook"
 ./merge.sh --dry-run
 test "$refs" = "$(git show-ref)"
 test "$(remote main)" = "$original"
+: > ../calls
+if RESULT=incoming_leak ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
+grep -q 'Gitleaks blocked incoming with 1 unreviewed' ../log
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q 'generic-api-key at .* 2:3:2:24' "$summary"
+if grep -Eq 'Task:|Perform a fresh' ../calls || grep -q 'Automatic merge' ../log; then exit 1; fi
+if grep -rEq 'PRIVATE_CANARY|SENSITIVE_CANARY' ../log .git/merge-reports; then exit 1; fi
+test "$refs" = "$(git show-ref)"
 if ./merge.sh --audit-only --push; then exit 1; fi
 if RESULT=repeat ./merge.sh --audit-only; then exit 1; fi
 if RESULT=timeout MERGE_TIMEOUT_SECONDS=1 ./merge.sh --audit-only; then exit 1; else test "$?" = 124; fi
@@ -284,6 +298,7 @@ for sensitive in scripts/test-host-safety.sh deploy/helm/example.yaml .github/wo
   git -C ../upstream commit -qm 'touch host-sensitive input'
   if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
   grep -q 'Host-sensitive files changed' ../log
+  grep -Fq 'Manual review required for protected paths (1)' "$(sed -n 's/^Review summary //p' ../log)"
   test "$refs" = "$(git show-ref)"
   test "$(remote main)" = "$original"
   git -C ../upstream revert --no-edit HEAD >/dev/null
@@ -346,6 +361,26 @@ git push -q origin custom
 base=$(git rev-parse HEAD)
 echo conflicting > ../upstream/file
 git -C ../upstream commit -qam conflicting
+# A delete/modify conflict requires manual review, even with clean scans.
+git -C ../upstream rm -q file
+git -C ../upstream commit -qm deletion
+: > ../calls
+if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
+grep -q 'Structural, mode or unsupported path conflict' ../log
+grep -q 'structural at' "$(sed -n 's/^Review summary //p' ../log)"
+if grep -Eq 'Task:|Perform a fresh' ../calls; then exit 1; fi
+test "$(git rev-parse HEAD)" = "$base"
+git -C ../upstream revert --no-edit HEAD >/dev/null
+: > ../calls
+RESULT=conflict_leak reject 'Gitleaks blocked conflicted'
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q 'both-modified' "$summary"
+grep -q 'Gitleaks (conflicted) .*blocked' "$summary"
+if grep -Eq 'Task:|Perform a fresh' ../calls; then exit 1; fi
+RESULT=resolved_leak reject 'Gitleaks blocked candidate'
+grep -q '^Task: conflicts' ../calls
+if grep -q 'Perform a fresh' ../calls; then exit 1; fi
+if grep -rEq 'PRIVATE_CANARY|SENSITIVE_CANARY' ../log .git/merge-reports; then exit 1; fi
 RESULT=uncertain reject 'Codex declined conflicts'
 RESULT=unrelated reject 'Unrelated conflict edit'
 test "$(cat file)" = local
