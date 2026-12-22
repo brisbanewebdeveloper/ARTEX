@@ -348,6 +348,64 @@ REVIEWED_MATCHES = {
             ("stripe-access-token", 1047, 10, 1047, 38): 1,
         },
     ),
+    # Reviewed at a313d6eb. Sequential marker and its truncation check.
+    "agent/causal_topology_envelope_test.go": (
+        "7db26af60d293f66c577091cb498cd99e456f2147c18e0ee8fc47f65b4a1ef95",
+        {
+            ("stripe-access-token", 43, 13, 43, 33): 1,
+            ("stripe-access-token", 49, 29, 49, 49): 1,
+        },
+    ),
+    # Example route token in the input and the non-disclosure assertion.
+    "agent/scoped_facts_compaction_test.go": (
+        "c133b117fbe5518738087ee92a7caafff1d7957c13f726af2f45a26c4a5437c4",
+        {
+            ("stripe-access-token", 94, 102, 94, 125): 1,
+            ("stripe-access-token", 95, 81, 95, 104): 1,
+        },
+    ),
+    # Literal command strings for checkpoint parsing and redaction. Several
+    # Gitleaks spans cross adjacent test cases or overlap another rule.
+    "agent/wrapup_checkpoint_test.go": (
+        "cd18b638b6d08e7ccbf63e2fa5e6802216e25b30864d3046f79f5fb127dcf009",
+        {
+            ("curl-auth-header", 10, 11, 10, 60): 1,
+            ("curl-auth-header", 96, 6, 101, 56): 1,
+            ("curl-auth-header", 103, 42, 108, 49): 1,
+            ("curl-auth-header", 188, 35, 188, 78): 1,
+            ("curl-auth-user", 10, 11, 13, 39): 1,
+            ("curl-auth-user", 93, 6, 93, 33): 1,
+            ("curl-auth-user", 94, 6, 94, 31): 1,
+            ("curl-auth-user", 94, 67, 99, 34): 1,
+            ("curl-auth-user", 101, 15, 106, 44): 1,
+            ("curl-auth-user", 108, 6, 112, 55): 1,
+            ("curl-auth-user", 115, 6, 115, 30): 1,
+            ("curl-auth-user", 116, 6, 121, 44): 1,
+            ("curl-auth-user", 122, 6, 122, 33): 1,
+            ("curl-auth-user", 138, 6, 141, 39): 1,
+            ("curl-auth-user", 141, 76, 146, 51): 1,
+            ("curl-auth-user", 146, 103, 151, 29): 1,
+            ("curl-auth-user", 159, 17, 159, 44): 1,
+            ("curl-auth-user", 159, 95, 163, 74): 1,
+            ("curl-auth-user", 241, 40, 241, 63): 1,
+        },
+    ),
+    # Synthetic JWTs, header marker and truncation sample only. The opaque
+    # JSON property at line 593 remains outside the reviewed spans.
+    "traffic/causal_test.go": (
+        "d32344da5b0f47847f84f8b653a10dc190fca8d33628e21d507c745907c5455c",
+        {
+            ("jwt", 687, 16, 687, 81): 1,
+            ("generic-api-key", 690, 3, 690, 39): 1,
+            ("stripe-access-token", 776, 14, 776, 44): 1,
+            ("jwt", 797, 92, 797, 153): 1,
+        },
+    ),
+    # Same example route token as the scoped facts test.
+    "traffic/deception_test.go": (
+        "371a9ac847a464ee3de840fa4cc53a1f2970803469243ae706f1413dcf657cda",
+        {("stripe-access-token", 64, 90, 64, 113): 1},
+    ),
 }
 
 
@@ -387,6 +445,24 @@ REVIEWED_VERSIONS = {
     # Only the isolated e04518ff helper with the five incoming lines from 95c5cea7.
     ("server/envseal_linux_test.go", "df8c6df736e5654bfd2bb5294f666a61f81b0514ad12dd19824228464bad4c40"): {
         ("generic-api-key", 23, 5, 23, 41): 1,
+    },
+    # a313d6eb retains the earlier samples and adds header and truncation cases.
+    (
+        "agent/debrief_test.go",
+        "83c13ce093d0ee41852e3e9a1b49c834d07e412058dff6dc8320ba53acc5715a",
+    ): {
+        ("jwt", 166, 15, 166, 75): 1,
+        ("curl-auth-header", 191, 6, 191, 49): 1,
+    },
+    (
+        "agent/passive_signals_test.go",
+        "0b993c1ae7a5d1a1448b4c45a0297de9e6b7075b5131b71232299ef78a462ecd",
+    ): {
+        ("stripe-access-token", 182, 62, 182, 88): 1,
+        ("stripe-access-token", 191, 5, 191, 31): 1,
+        ("stripe-access-token", 204, 14, 204, 42): 1,
+        ("jwt", 206, 16, 206, 77): 1,
+        ("generic-api-key", 230, 5, 230, 37): 1,
     },
 }
 
