@@ -1,7 +1,8 @@
 """Exercise exact file-version approvals with disposable, synthetic inputs."""
 from collections.abc import Iterator
-from contextlib import chdir, contextmanager
+from contextlib import chdir, contextmanager, redirect_stderr
 from hashlib import sha256
+from io import StringIO
 from pathlib import Path
 import runpy
 import tempfile
@@ -36,6 +37,40 @@ def fixture() -> Iterator[Path]:
 
 
 class ReviewedVersions(unittest.TestCase):
+    def test_incoming_approval_is_bound_to_commit_file_and_span(self) -> None:
+        commit = "a" * 40
+        body = b"upstream\nsample\n"
+        approval = {(commit, NAME, sha256(body).hexdigest()): {SPAN: 1}}
+        with fixture() as path, patch.dict(count.__globals__, INCOMING_ONLY=approval):
+            path.write_bytes(body)
+            self.assertEqual(count([finding()]), 1)
+            self.assertEqual(count([finding()], incoming_commit="b" * 40), 1)
+            self.assertEqual(count([finding()], incoming_commit=commit), 0)
+            self.assertEqual(count([finding(), finding(), finding(OTHER)], incoming_commit=commit), 2)
+            self.assertEqual(count([dict(finding(), StartColumn=2)], incoming_commit=commit), 1)
+            path.write_bytes(body + b"edit\n")
+            self.assertEqual(count([finding()], incoming_commit=commit), 1)
+            path.write_bytes(SECOND)
+            self.assertEqual(count([finding(), finding(OTHER)], incoming_commit=commit), 1)
+
+    def test_only_incoming_scan_can_use_pinned_exception(self) -> None:
+        commit = "a" * 40
+        body = b"upstream\nsample\n"
+        approval = {(commit, NAME, sha256(body).hexdigest()): {SPAN: 1}}
+        scan = guard["secrets"]
+        with fixture() as path, patch.dict(scan.__globals__, INCOMING_ONLY=approval,
+                                          run=lambda *a, **kw: (10, [finding()]),
+                                          record=lambda *a, **kw: None):
+            path.write_bytes(body)
+            scan("incoming", incoming_commit=commit)
+            with self.assertRaises(guard["ReviewStop"]):
+                scan("incoming")
+            with redirect_stderr(StringIO()) as output:
+                for phase in ("preflight", "conflicted", "candidate", "review", "final", "offline"):
+                    with self.subTest(phase=phase), self.assertRaises(guard["ReviewStop"]):
+                        scan(phase, incoming_commit=commit)
+            self.assertIn("Gitleaks redacted example.txt", output.getvalue())
+
     def test_versions_do_not_share_spans_or_counts(self) -> None:
         with fixture() as path:
             path.write_bytes(FIRST)

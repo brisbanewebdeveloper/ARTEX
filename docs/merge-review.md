@@ -237,6 +237,7 @@ cannot guarantee later API availability or permission to sync.
 
 ## Decisions and limits
 
+- The incoming scan of `a313d6eb` has one additional approval for the leading-equals fixture at `server/envseal_linux_test.go:57`. `INCOMING_ONLY` binds it to the full incoming commit, file digest, path, rule, coordinates and count. The upstream helper can log inherited values on failure. Its file version remains blocked in conflicted trees, resolved candidates and offline checks. Keep the isolated helper from `custom`. A different incoming commit requires fresh review.
 - Gitleaks scans the working files before Codex receives a candidate. New or
   unreviewed matches stop review. The trusted checkout's `REVIEWED_MATCHES`
   table in `scripts/merge_guard.py` covers specific test fixtures and a public

@@ -390,11 +390,12 @@ REVIEWED_MATCHES = {
             ("curl-auth-user", 241, 40, 241, 63): 1,
         },
     ),
-    # Synthetic JWTs, header marker and truncation sample only. The opaque
-    # JSON property at line 593 remains outside the reviewed spans.
+    # Synthetic JWTs, header marker and truncation sample. The JSON property
+    # at line 593 is the example from upstream PR 1817, discussion 4993932484.
     "traffic/causal_test.go": (
         "d32344da5b0f47847f84f8b653a10dc190fca8d33628e21d507c745907c5455c",
         {
+            ("generic-api-key", 593, 4, 593, 32): 1,
             ("jwt", 687, 16, 687, 81): 1,
             ("generic-api-key", 690, 3, 690, 39): 1,
             ("stripe-access-token", 776, 14, 776, 44): 1,
@@ -467,6 +468,19 @@ REVIEWED_VERSIONS = {
 }
 
 
+# Only the pinned incoming snapshot may use this leading-equals fixture.
+# The upstream helper can log inherited values. Never approve it in a candidate.
+INCOMING_ONLY = {
+    (
+        "a313d6eb4d6d279fc755cdb57b88c462c732b201",
+        "server/envseal_linux_test.go",
+        "23ee2c35052a42525ab7519c1796f8fae7e84591dc420888f664d309476cc094",
+    ): {
+        ("generic-api-key", 57, 5, 57, 41): 1,
+    },
+}
+
+
 class ReviewStop(ValueError):
     """Only fixed messages and validated counts may be shown to the operator."""
 
@@ -487,7 +501,7 @@ def leak_location(leak: dict) -> dict:
     }
 
 
-def unreviewed_count(leaks, *, findings: list | None = None) -> int:
+def unreviewed_count(leaks, *, findings: list | None = None, incoming_commit: str | None = None) -> int:
     remaining = {}
     blocked = 0
     for leak in leaks:
@@ -507,6 +521,8 @@ def unreviewed_count(leaks, *, findings: list | None = None) -> int:
             actual = hashlib.sha256(source.read_bytes()).hexdigest()
             if actual != digest:
                 entries = REVIEWED_VERSIONS.get((name, actual), {})
+                if not entries and incoming_commit is not None:
+                    entries = INCOMING_ONLY.get((incoming_commit, name, actual), {})
             remaining[name] = entries.copy()
         span = (leak["StartLine"], leak["StartColumn"], leak["EndLine"], leak["EndColumn"])
         key = (leak["RuleID"], *span)
@@ -519,7 +535,7 @@ def unreviewed_count(leaks, *, findings: list | None = None) -> int:
     return blocked
 
 
-def secrets(phase: str = "candidate") -> None:
+def secrets(phase: str = "candidate", *, incoming_commit: str | None = None) -> None:
     # Force built-in rules, even if the incoming checkout contains allowlists.
     Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
     Path("empty.ignore").write_text("")
@@ -530,7 +546,8 @@ def secrets(phase: str = "candidate") -> None:
     if bool(array(leaks)) != (code == 10):
         raise ValueError("Inconsistent Gitleaks result")
     findings = []
-    blocked = unreviewed_count(leaks, findings=findings)
+    blocked = unreviewed_count(leaks, findings=findings,
+                               incoming_commit=incoming_commit if phase == "incoming" else None)
     reviewed = len(leaks) - blocked
     if blocked:
         record("gitleaks", phase=phase, result="blocked", severity="CRITICAL",
@@ -731,7 +748,7 @@ def snapshot_scan(root: Path, revision: str, *, incoming: bool) -> int:
                 if blobs.read(1) != b"\n":
                     raise ValueError("Truncated blob")
         if incoming:
-            secrets("incoming")
+            secrets("incoming", incoming_commit=commit)
             return 0
         count = scan_files(paths)
         for event in Path("events").read_text().splitlines():
