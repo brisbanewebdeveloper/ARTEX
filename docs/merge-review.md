@@ -300,6 +300,14 @@ For Gitleaks, `findings.json` records the stage, reviewed and blocked counts, an
 
 Check `remediation.json` for conflict classifications and path fingerprints, `regression.json` for protected changes and `verification.json` for the failed stage. Scanner setup failures require fixing the reported tool or isolation issue. Do not disable checks or approve a file solely because its name matches a reviewed fixture.
 
+### Conflict decisions
+
+Look for **Conflict resolver** in `summary.md` or the `conflict-decision` event in `remediation.json`. A `declined` decision records the resolver’s stated category. Treat it as a lead for manual review. A file-specific refusal includes the same path fingerprint as the conflict inventory. A general refusal has no location.
+
+The resolver may decline with one line, such as `BLOCK privilege_boundary 1` or `BLOCK incomplete all`. The number selects a line in the temporary conflict list after automatic baseline selections. The guard accepts only known review categories and derives the fingerprint locally. Free-form refusals, unknown categories, extra lines and invalid references after `BLOCK` stop with `unspecified` and no location.
+
+Check `resolver-failed`, `missing-reply` or `invalid-reply` before retrying the resolver. A rejected patch requires manual inspection of scope, file types and remaining markers. `patch-validated` covers only the temporary patch and marker checks. Candidate scanning, protected-path review and independent approvals still apply.
+
 ## Docker review
 
 The final stages of the [panel](../Dockerfile), [runner](../Dockerfile.runner) and [egress guard](../egress-guard/Dockerfile) declare `USER 10002:10002`, `USER 10003:10003` and `USER 10005:10005` respectively. The [host mount tests](../scripts/test-host-mounts.py) compare these defaults with the held Compose services. Existing images, published digests and storage permissions are unchanged.

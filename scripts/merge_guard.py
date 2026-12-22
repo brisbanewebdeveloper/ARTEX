@@ -933,12 +933,53 @@ def preflight(online=False):
     Path("review-schema.json").write_text(json.dumps(schema()))
 
 
+def conflict_refusal(reply: bytes) -> tuple[str, str | None]:
+    """Resolve a refusal against the post-baseline list, never a model-supplied path."""
+    unknown = ("unspecified", None)
+    match = re.fullmatch(rb"BLOCK ([a-z_]{1,32}) (all|[1-9][0-9]{0,8})\r?\n?", reply)
+    if not match:
+        return unknown
+    code = match[1].decode("ascii")
+    if code not in REASONS:
+        return unknown
+    if match[2] == b"all":
+        return code, None
+    index = int(match[2])
+    with Path("conflicts").open("rb") as paths:
+        for number, raw in enumerate(paths, 1):
+            if number == index and raw.endswith(b"\n"):
+                return code, hashlib.sha256(raw[:-1]).hexdigest()[:20]
+    return unknown
+
+
+def check_conflict_reply(proposal: Path) -> None:
+    """Accept only patch-shaped input for Git. Never export resolver text."""
+    with proposal.open("rb") as stream:
+        # Every valid refusal fits in fewer than 64 bytes, including CRLF.
+        first = stream.read(64)
+        if first.startswith((b"diff --git ", b"--- ")):
+            stream.seek(0)
+            for line in stream:
+                if line.startswith(b"BLOCK") or b"\0" in line:
+                    break
+            else:
+                return
+        if not first.startswith(b"BLOCK"):
+            record("conflict-decision", value="invalid-reply" if first else "missing-reply")
+            sys.exit("Invalid conflicts proposal." if first else "Missing conflicts proposal.")
+
+    reason, location = conflict_refusal(first)
+    record("conflict-decision", value="declined", reason=reason, location=location)
+    sys.exit(f"Codex declined conflicts. Reason {reason}. See the review summary.")
+
+
 def export_reports(path):
     directory = Path(path).with_suffix("")
     directory.mkdir(mode=0o700)
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     groups = {"findings": ["codex", "scanners", "gitleaks"],
-              "remediation": ["repair", "conflict", "conflict-path", "resolution", "snapshot", "applied", "pushed", "repair-result"],
+              "remediation": ["repair", "conflict", "conflict-path", "conflict-decision",
+                              "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot", "host-review-required"],
               "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
                                "phase", "complete", "running", "check-failed", "failure", "incoming-scan"]}
@@ -969,6 +1010,15 @@ def export_reports(path):
                 lines.append(f"  - {hit['rule']} at `{hit['location']}` {span}")
         elif kind == "conflict-path":
             lines.append(f"  - {event['kind']} at `{event['location']}`")
+        elif kind == "conflict-decision":
+            detail = event["value"]
+            if detail == "declined":
+                reason = event["reason"]
+                detail += f" ({reason})"
+                if event["location"]:
+                    detail += f" at `{event['location']}`"
+                detail += ". " + REASONS.get(reason, "No validated reason. Review conflicts manually.")
+            lines.append(f"- Conflict resolver — {detail}")
         elif kind == "host-review-required":
             lines.append(f"- Manual review required for protected paths ({len(event['paths'])}) "
                          f"at commit `{event['commit']}`, tree `{event['tree']}`.")
@@ -1015,6 +1065,8 @@ if __name__ == "__main__":
         elif task == "conflicts":
             inventory_conflicts()
             secrets("conflicted")
+        elif task == "conflict-reply":
+            check_conflict_reply(Path(params[0]))
         elif task == "secrets":
             secrets()
         elif task == "scan":

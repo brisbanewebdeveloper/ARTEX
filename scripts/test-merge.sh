@@ -134,9 +134,27 @@ case "$prompt" in
     echo READY
     exit 0 ;;
   'Task: conflicts'*)
-    [[ $RESULT != uncertain ]] || { echo 'BLOCK ambiguous'; exit; }
+    [[ $prompt == *'BLOCK <reason> <scope>'* ]]
+    case "$RESULT" in
+      uncertain) echo 'BLOCK ambiguous PRIVATE_CANARY'; exit ;;
+      scoped) echo 'BLOCK privilege_boundary 1'; exit ;;
+      general) printf 'BLOCK incomplete all\r\n'; exit ;;
+      badindex) echo 'BLOCK regression 2'; exit ;;
+      badreason) echo 'BLOCK private_canary 1'; exit ;;
+      multiline) printf 'BLOCK regression 1\nPRIVATE_CANARY\n'; exit ;;
+      binary) printf 'BLOCK regression 1\0PRIVATE_CANARY'; exit ;;
+      missing) exit 0 ;;
+      resolverfail) echo PRIVATE_CANARY >&2; exit 1 ;;
+      invalidpatch) echo 'diff --git a/PRIVATE_CANARY b/PRIVATE_CANARY'; exit ;;
+    esac
     printf 'local\nconflicting\n' > resolution
-    diff -u -L a/file -L b/file candidate/file resolution || test $? = 1
+    if [[ $RESULT == combined ]]; then
+      echo 'diff --git "a/file" "b/file"'
+      diff -u -L '"a/file"' -L '"b/file"' candidate/file resolution || test $? = 1
+    else
+      diff -u -L a/file -L b/file candidate/file resolution || test $? = 1
+    fi
+    if [[ $RESULT == mixed ]]; then echo 'BLOCK PRIVATE_CANARY'; fi
     if [[ $RESULT == unrelated ]]; then
       printf 'other\n' > other
       echo 'diff --git a/feature b/feature'
@@ -381,13 +399,37 @@ RESULT=resolved_leak reject 'Gitleaks blocked candidate'
 grep -q '^Task: conflicts' ../calls
 if grep -q 'Perform a fresh' ../calls; then exit 1; fi
 if grep -rEq 'PRIVATE_CANARY|SENSITIVE_CANARY' ../log .git/merge-reports; then exit 1; fi
-RESULT=uncertain reject 'Codex declined conflicts'
-RESULT=unrelated reject 'Unrelated conflict edit'
+check_stop(){
+  : > ../calls
+  RESULT=$1 reject "$2"
+  summary=$(sed -n 's/^Review summary //p' ../log)
+  details=${summary%/*}/remediation.json
+  grep -Fq "Conflict resolver — $3" "$summary"
+  grep -Fq '"event": "conflict-decision"' "$details"
+  if grep -Eiq 'private_canary|sensitive_canary' ../log || grep -riEq 'private_canary|sensitive_canary' .git/merge-reports; then exit 1; fi
+  if grep -Eq 'Perform a fresh|Task: remediation' ../calls; then exit 1; fi
+}
+for reply in uncertain badindex badreason multiline binary; do
+  check_stop "$reply" 'Codex declined conflicts' 'declined (unspecified)'
+  grep -q '"location": null' "$details"
+done
+check_stop scoped 'Codex declined conflicts' 'declined (privilege_boundary)'
+fingerprint=$(printf file | sha256sum | cut -c1-20)
+grep -Fq "declined (privilege_boundary) at \`$fingerprint\`" "$summary"
+test "$(grep -c "$fingerprint" "$details")" = 2
+check_stop general 'Codex declined conflicts' 'declined (incomplete)'
+grep -q '"location": null' "$details"
+check_stop missing 'Missing conflicts proposal' missing-reply
+check_stop resolverfail 'Codex conflicts failed' resolver-failed
+check_stop mixed 'Invalid conflicts proposal' invalid-reply
+check_stop invalidpatch 'Invalid conflicts patch' invalid-patch
+check_stop unrelated 'Unrelated conflict edit' unrelated-edit
 test "$(cat file)" = local
 RESULT=block reject 'Review blocked'
 # Exercise conflict resolution, review, repair and independent re-review together.
 : > ../calls
-RESULT=combined ./merge.sh </dev/null
+RESULT=combined ./merge.sh </dev/null >../log 2>&1 || { cat ../log; exit 1; }
+grep -q 'Conflict resolver — patch-validated' "$(sed -n 's/^Review summary //p' ../log)"
 test "$(grep -c '^Perform a fresh' ../calls)" = 3
 test "$(grep -c '^Task: conflicts' ../calls)" = 1
 test "$(grep -c '^Task: remediation' ../calls)" = 1
