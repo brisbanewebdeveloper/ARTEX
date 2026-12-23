@@ -1,5 +1,6 @@
 """Cache and platform tests, using no network or developer caches."""
 from datetime import datetime, timezone
+import errno
 import io
 import json
 import os
@@ -29,6 +30,39 @@ def policy(path):
     (path / "content/check.rego").write_text("package fixture")
     stamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     (path / "metadata.json").write_text(json.dumps({"DownloadedAt": stamp.replace("+00:00", "123Z")}))
+
+
+class RetryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.scan = runpy.run_path(str(Path(__file__).with_name("merge_guard.py")))["isolated_scanner"]
+        self.invoke = Mock()
+        self.events = Mock()
+        self.enterContext(patch.dict(self.scan.__globals__, {"scanner_attempt": self.invoke, "record": self.events}))
+        self.delay = self.enterContext(patch("time.sleep"))
+
+    def test_transient_failures_retry_same_isolated_command(self) -> None:
+        command = ["trivy", "fs"]
+        finding = subprocess.CompletedProcess(command, 1)
+        self.invoke.side_effect = [OSError(errno.EAGAIN, "busy"), subprocess.TimeoutExpired(command, 10), finding]
+        self.assertIs(self.scan(command), finding)
+        self.assertEqual([c.args for c in self.invoke.call_args_list], [(command,)] * 3)
+        self.assertEqual([c.args for c in self.delay.call_args_list], [(1,), (2,)])
+        self.assertEqual(self.events.call_count, 2)
+
+    def test_timeout_exhaustion_stops(self) -> None:
+        self.invoke.side_effect = subprocess.TimeoutExpired("scanner", 10)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            self.scan(["gitleaks"])
+        self.assertEqual(self.invoke.call_count, 3)
+
+    def test_denials_and_invalid_setup_stop_immediately(self) -> None:
+        for error in (PermissionError(), ValueError(), SetupError("isolation denied")):
+            with self.subTest(error=type(error)):
+                self.invoke.side_effect = error
+                with self.assertRaises(type(error)):
+                    self.scan(["gitleaks"])
+                self.delay.assert_not_called()
+                self.events.assert_not_called()
 
 
 class SupportTests(unittest.TestCase):

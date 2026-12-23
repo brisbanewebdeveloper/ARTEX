@@ -8,7 +8,9 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
-cp merge.sh scripts/merge_guard.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
+cp merge.sh scripts/merge_guard.py scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
+mkdir "$temp/scripts"
+cp scripts/merge_review.sh "$temp/scripts/"
 # These shell fixtures simulate scanner exits and reports. Only replace the
 # sandbox in the disposable copy. test-scanner-isolation.py tests real bwrap.
 sed -i '/^def _launch_isolated(/a\    return subprocess.run(command, capture_output=True)' "$temp/merge_guard.py"
@@ -44,10 +46,9 @@ cd "$temp"
   scratch="$temp"
   export MERGE_LOG="$temp/events"
   sed -e "s/^  local old_custom=.*/  local old_custom=$base/" \
-      -e "s/^  local old_main=.*/  local old_main=$snapshot/" ../merge.sh > ../policy
+      -e "s/^  local old_main=.*/  local old_main=$snapshot/" ../scripts/merge_review.sh > ../policy
   # shellcheck disable=SC1091
   source ../policy
-  cd fixture
   resolve_conflicts
   test "$(git rev-parse :file)" = "$(git rev-parse "$tip:file")"
   grep -q "$tip" "$MERGE_LOG"
@@ -95,6 +96,10 @@ case "$(basename "$0")" in
     printf '{"services":{"postgres":{"user":"999:999","read_only":true,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"cpus":1,"pids_limit":50,"mem_limit":"1024","volumes":[{"type":"bind","source":"/etc/artex/isolated-vm","target":"/run/artex-isolated-vm","read_only":true,"bind":{"create_host_path":false}}]%s}}}\n' "$extra" ;;
   shellcheck) echo '[]' ;;
   trivy)
+    if [[ $RESULT == twice && $(tail -1 candidate/file) == conflicting ]]; then
+      echo '{"SchemaVersion":2,"Results":[{"Target":"file","Misconfigurations":[{"Severity":"HIGH","ID":"DS001"}]}]}'
+      exit 0
+    fi
     if [[ $RESULT == malformed ]]; then echo '{}'; exit; fi
     if [[ $RESULT == misconfig ]]; then
       echo '{"SchemaVersion":2,"Results":[{"Target":"Dockerfile","Misconfigurations":[{"Severity":"HIGH","ID":"DS001"}]}]}'
@@ -167,6 +172,12 @@ case "$prompt" in
       cycle)
         if [[ $(cat candidate/file) == incoming ]]; then target=changed; else target=incoming; fi
         printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' "-$(cat candidate/file)" "+$target" ;;
+      twice)
+        if [[ $(cat candidate/feature) == custom ]]; then
+          printf '%s\n' '--- a/feature' '+++ b/feature' '@@ -1 +1 @@' '-custom' '+protected'
+        else
+          printf '%s\n' '--- a/file' '+++ b/file' '@@ -1,2 +1,2 @@' ' local' '-conflicting' '+verified'
+        fi ;;
       combined|offscope)
         printf '%s\n' '--- a/feature' '+++ b/feature' '@@ -1 +1 @@' '-custom' '+protected' ;;
       invalid) echo 'no patch' ;;
@@ -179,6 +190,7 @@ esac
 decision=APPROVE
 commit=$(git -C candidate rev-parse HEAD)
 case "$RESULT" in
+  twice) if [[ $(cat candidate/feature) == custom || $(tail -1 candidate/file) == conflicting ]]; then decision=FIX; fi ;;
   combined) if [[ $(cat candidate/feature) == custom ]]; then decision=FIX; fi ;;
   timeout) sleep 10 ;;
   final_block) if [[ $prompt == *"the final pass"* ]]; then decision=BLOCK; fi ;;
@@ -198,6 +210,7 @@ if [[ $decision != APPROVE ]]; then
   action=repair
   if [[ $decision == BLOCK || $RESULT == unsafe ]]; then action=human_review; fi
   target=file
+  if [[ $RESULT == twice && $(cat candidate/feature) == custom ]]; then target=feature; fi
   if [[ $RESULT == combined ]]; then target=feature; fi
   items=$(printf '[{"file":"%s","line":1,"reason":"host_mount","action":"%s","impact":"file_access","severity":"HIGH","functionality":"preserved","note":"SENSITIVE_CANARY"}]' "$target" "$action")
 fi
@@ -227,11 +240,12 @@ git remote set-url origin "$url"
 git remote add upstream "$temp/upstream"
 git switch -qc custom
 mkdir -p scripts
-cp ../merge_guard.py ../scanner_support.py ../compose_policy.py scripts/
+cp ../merge_guard.py ../merge_checkpoint.py ../scanner_support.py ../compose_policy.py scripts/
+cp ../scripts/merge_review.sh scripts/
 cp ../merge.sh .
 echo custom > feature
 touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
-git add merge.sh feature scripts/merge_guard.py scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
+git add merge.sh feature scripts/merge_guard.py scripts/merge_checkpoint.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
 base=$(git rev-parse HEAD)
@@ -247,6 +261,10 @@ reject(){
   grep -Fq "$1" ../log || { cat ../log; exit 1; }
   test "$(git rev-parse HEAD)" = "$base"
   test "$(remote custom)" = "$base"
+  if [[ -f .git/artex-merge.pause ]]; then
+    ./merge.sh --abort >../abort-log 2>&1 || { cat ../abort-log; exit 1; }
+    test ! -e .git/artex-merge.pause
+  fi
 }
 export RESULT=pass
 # A live-style check uses the same stdin and output file as a normal run.
@@ -277,6 +295,7 @@ mv unsaved ../
 git switch -q main
 mkdir -p scripts
 cp ../merge_guard.py ../scanner_support.py ../compose_policy.py scripts/
+cp ../scripts/merge_review.sh scripts/
 cp ../merge.sh .
 if ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Switch to custom' ../log
@@ -426,21 +445,76 @@ check_stop invalidpatch 'Invalid conflicts patch' invalid-patch
 check_stop unrelated 'Unrelated conflict edit' unrelated-edit
 test "$(cat file)" = local
 RESULT=block reject 'Review blocked'
+# Recreate only the unresolved merge. Then reuse the checked candidate across
+# a failed review, without syncing the fork or retaining an approval.
+state=.git/artex-merge.pause
+if RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
+test -f "$state"
+if ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'merge is paused' ../log
+if SYNC_FAIL=yes RESULT=block ./merge.sh --resolve >../log 2>&1; then exit 1; fi
+grep -q 'Review blocked' ../log || { cat ../log; exit 1; }
+if ./merge.sh --resolve >../log 2>&1; then exit 1; fi
+grep -q 'No pending conflicts' ../log
+cp "$state" ../saved
+printf 'damage' >> "$state"
+if ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'Checkpoint unavailable or invalid' ../log
+cp ../saved "$state"
+git update-ref refs/heads/main "$original"
+if ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'Checkpoint branches changed' ../log
+git update-ref refs/heads/main "$(remote main)"
+if ./merge.sh --continue --push >../log 2>&1; then exit 1; fi
+test "$(git rev-parse HEAD)" = "$base"
+test "$(remote custom)" = "$base"
+: > ../calls
+if SYNC_FAIL=yes RESULT=final_block ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'No approved merge' ../log || { cat ../log; exit 1; }
+test "$(grep -c '^Perform a fresh' ../calls)" = 2
+if grep -q '^Task: conflicts' ../calls; then exit 1; fi
+cmp "$state" ../saved
+./merge.sh --abort >../log 2>&1
+test ! -e "$state"
+if ./merge.sh --continue >../log 2>&1; then exit 1; fi
 # Exercise conflict resolution, review, repair and independent re-review together.
 : > ../calls
-RESULT=combined ./merge.sh </dev/null >../log 2>&1 || { cat ../log; exit 1; }
+RESULT=combined ./merge.sh --dry-run </dev/null >../log 2>&1 || { cat ../log; exit 1; }
 grep -q 'Conflict resolver — patch-validated' "$(sed -n 's/^Review summary //p' ../log)"
 test "$(grep -c '^Perform a fresh' ../calls)" = 3
 test "$(grep -c '^Task: conflicts' ../calls)" = 1
 test "$(grep -c '^Task: remediation' ../calls)" = 1
+test ! -e "$state"
+: > ../calls
+RESULT=twice ./merge.sh >../log 2>&1 || { cat ../log; exit 1; }
+test "$(grep -c '^Perform a fresh' ../calls)" = 4
+test "$(grep -c '^Task: conflicts' ../calls)" = 1
+test "$(grep -c '^Task: remediation' ../calls)" = 2
+test ! -e "$state"
 test "$(cat feature)" = protected
 test "$(git rev-parse HEAD^1)" = "$base"
 test "$(git rev-parse HEAD^2)" = "$(remote main)"
-test "$(cat file)" = "$(printf 'local\nconflicting')"
+test "$(cat file)" = "$(printf 'local\nverified')"
 test "$(remote custom)" = "$base"
 test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
 test "$(git rev-parse main)" = "$(remote main)"
 test -z "$(git status --porcelain)"
+# A paused review resumes from the pinned candidate even if sync is offline.
+base=$(git rev-parse HEAD)
+echo followup > ../upstream/followup
+git -C ../upstream add followup
+git -C ../upstream commit -qm followup
+if RESULT=final_block ./merge.sh >../log 2>&1; then exit 1; fi
+test -f "$state"
+test "$(git rev-parse HEAD)" = "$base"
+: > ../calls
+SYNC_FAIL=yes RESULT=pass ./merge.sh --continue >../log 2>&1 || { cat ../log; exit 1; }
+grep -q 'checkpoint — restored' "$(sed -n 's/^Review summary //p' ../log)"
+test "$(grep -c '^Perform a fresh' ../calls)" = 2
+test "$(git rev-parse HEAD^1)" = "$base"
+test "$(git rev-parse HEAD^2)" = "$(remote main)"
+test ! -e "$state"
+test "$(cat followup)" = followup
 base=$(git rev-parse HEAD)
 local_commit=$(git commit-tree -m private 'main^{tree}' -p main)
 git update-ref refs/heads/main "$local_commit"
@@ -465,7 +539,9 @@ for report in reports:
     assert events[-1]["event"] == "complete"
     if events[-1]["result"] == "passed":
         approvals = [x["value"] for x in events if x["event"] == "approved"]
-        if any(e["event"] == "mode" and e["value"] == "check-codex" for e in events):
+        if any(e["event"] == "checkpoint" and e["value"] == "discarded" for e in events):
+            assert not approvals and not any(e["event"] == "applied" for e in events)
+        elif any(e["event"] == "mode" and e["value"] == "check-codex" for e in events):
             assert not approvals
             assert [e["event"] for e in events] == ["start", "mode", "preflight", "preflight", "complete"]
             assert events[-2]["value"] == "codex-ready"

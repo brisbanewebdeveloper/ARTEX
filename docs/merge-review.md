@@ -16,6 +16,9 @@ workflow, script and dependency manifest changes. See the
 | `./merge.sh --audit-only` | Check the current commit without fetching or applying fixes. |
 | `./merge.sh --dry-run` | Fetch and review the proposed merge, including repairs, inside the disposable clone. Fail if the fork and upstream have diverged. |
 | `./merge.sh` | Sync the GitHub fork, fast-forward local main and apply approved changes to local custom. |
+| `./merge.sh --resolve` | Retry an unresolved text merge from the saved parent commits. |
+| `./merge.sh --continue` | Resume the last checkpoint, including fresh scans and reviews, without syncing the fork again. |
+| `./merge.sh --abort` | Discard only the private checkpoint. Leave all branches and reports intact. |
 | `./merge.sh --push` | Also publish a newly approved commit to origin/custom. |
 
 **Normal mode stops before fork sync if the current custom scan has open findings.**
@@ -24,6 +27,18 @@ failure leaves that sync in place. The preview modes reject `--push`.
 Dry runs use the configured `upstream` remote or BaaRai/ARTEX. Normal runs
 use GitHub's parent for brisbanewebdeveloper/ARTEX. A preview does not
 authorise a later run. Each run checks its own candidate.
+
+## Automatic repair and recovery
+
+Run `./merge.sh` once. Git attempts the merge in a disposable clone. Eligible text conflicts go to the read-only resolver. The trusted worker checks the proposed edits, stages them and verifies the result. During review, an eligible defensive repair triggers a new verification round. Each round starts with fresh scans. The review and final passes must both approve the same commit. A final refusal, unsafe repair, repeated tree, lack of progress or exhausted budget stops the run.
+
+The scanner wrapper retries timeouts and transient operating-system errors (`EAGAIN` and `ETXTBSY`) at most twice, waiting one then two seconds within the overall deadline. Each attempt uses the original scanner isolation. Findings, permission failures and malformed results receive no automatic scanner retry.
+
+Normal mode saves one private checkpoint under the checkout’s Git directory at `artex-merge.pause`. Treat it as private source material. It contains the pinned parents and, after a candidate passes the initial Git, shell and Gitleaks checks, a Git bundle for its commit. Until then a conflict checkpoint recreates the merge from its parents. Partial edits, raw model replies and approvals are never restored. An interruption can lose work since the last completed checkpoint. Audit and dry-run modes remain disposable.
+
+When the command reports a pause, check the summary first. Use `./merge.sh --continue` after resolving the cause. It starts a fresh bounded review in a clean clone, checks the saved parents against local `custom`, `main` and `origin/main`, checks the remote custom history and repeats the applicable gates. It still requires GitHub authentication and fetch access. Neither resume command accepts `--push`. A checkpoint cannot approve a protected change. Manual review requirements still block integration.
+
+Use `./merge.sh --abort` to retire a valid checkpoint before starting over. This does not undo a completed GitHub sync or a local fast-forward. If the checkpoint fails integrity or ownership checks, stop and inspect the private state. Successful local integration retires the checkpoint automatically.
 
 ## Deployment hold
 
@@ -232,7 +247,7 @@ cannot guarantee later API availability or permission to sync.
 1. Once the incoming commit is pinned, the guard reads its committed files into a separate temporary directory without running checkout filters. It scans that snapshot with isolated Gitleaks before Git attempts the disposable merge. This step also applies to previews that bring in new history. An already integrated tip needs no incoming scan.
 2. An unreviewed incoming match stops the run before conflict resolution. Review the exact incoming version. An approval for a combined file applies only to that combined version. A different snapshot can produce a different count.
 3. When Git reports conflicts, the guard inventories the unmerged index before attempting resolution. Structural conflicts, mode disagreements and unsupported paths require manual review. The conflicted working tree must pass Gitleaks before the resolver can propose edits.
-4. The guard rescans the candidate after the merge or resolution, before committing it in the temporary clone. Protected changes still stop for separate manual review. The report identifies the candidate commit, tree and affected path fingerprints. The temporary commit is discarded on failure. There is no approval override.
+4. The guard rescans the candidate after the merge or resolution, before committing it in the temporary clone. Protected changes still stop for separate manual review. The report identifies the candidate commit, tree and affected path fingerprints. Normal mode retains the last checkpoint on failure. There is no approval override.
 5. Eligible candidates must still pass both independent reviews. A stopped run leaves local `custom` unchanged. Check the reported stage before retrying. A conflict in the temporary clone needs no `git merge --abort` in the source checkout.
 
 ## Decisions and limits

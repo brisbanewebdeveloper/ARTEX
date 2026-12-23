@@ -1,6 +1,8 @@
 """Trusted side of merge.sh. Never import or execute modules from the candidate."""
 import ast
 import contextlib
+import errno
+import fcntl
 import zipfile
 import hashlib
 import json
@@ -26,8 +28,22 @@ def record(event, **fields):
 
 
 def supervise(args):
-    # Keep the timer, cleanup and report outside the disposable clone.
+    """Serialize worker runs for this checkout, including resume and abort."""
     git_dir = subprocess.check_output(["git", "rev-parse", "--absolute-git-dir"], text=True).strip()
+    lock = os.open(git_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("Another merge review is active in this checkout.")
+        return run_worker(args, git_dir)
+    finally:
+        os.close(lock)
+
+
+def run_worker(args: list[str], git_dir: str) -> int:
+    # Keep the timer, cleanup and report outside the disposable clone.
+    checkpoint = Path(git_dir) / "artex-merge.pause"
     reports = Path(git_dir) / "merge-reports"
     reports.mkdir(mode=0o700, exist_ok=True)
     fd, path = tempfile.mkstemp(dir=reports, prefix=time.strftime("%Y%m%d-%H%M%S-"), suffix=".jsonl")
@@ -43,7 +59,8 @@ def supervise(args):
 
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix="artex-merge-") as scratch:
-        env = dict(os.environ, MERGE_SCRATCH=str(Path(scratch).resolve()))
+        env = dict(os.environ, MERGE_SCRATCH=str(Path(scratch).resolve()),
+                   MERGE_CHECKPOINT=str(checkpoint))
         proc = subprocess.Popen(["bash", "-c", 'source ./merge.sh; main "$@"', "merge-worker", *args],
                                 env=env, start_new_session=True)
         try:
@@ -56,6 +73,9 @@ def supervise(args):
                 pass
             proc.wait()
             print("Merge timed out or interrupted", file=sys.stderr)
+    if code and checkpoint.exists():
+        record("checkpoint", value="paused")
+        print("Private checkpoint retained. Use ./merge.sh --continue or ./merge.sh --abort.", file=sys.stderr)
     record("complete", result="passed" if code == 0 else "stopped", exit_code=code)
     export_reports(path)
     return code
@@ -76,6 +96,18 @@ def array(value):
 
 
 def isolated_scanner(command):
+    """Retry only transient launch failures, always inside the original boundary."""
+    for delay in (1, 2, 0):
+        try:
+            return scanner_attempt(command)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            if not delay or (isinstance(error, OSError) and error.errno not in (errno.EAGAIN, errno.ETXTBSY)):
+                raise
+            record("scanner-retry", tool=command[0], delay=delay)
+            time.sleep(delay)
+
+
+def scanner_attempt(command):
     """Expose only a static scanner, its inputs and private scratch space."""
     if os.geteuid() == 0:
         raise ValueError("Run offline checks as an unprivileged user")
@@ -978,11 +1010,11 @@ def export_reports(path):
     directory.mkdir(mode=0o700)
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     groups = {"findings": ["codex", "scanners", "gitleaks"],
-              "remediation": ["repair", "conflict", "conflict-path", "conflict-decision",
+              "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot", "host-review-required"],
               "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
-                               "phase", "complete", "running", "check-failed", "failure", "incoming-scan"]}
+                               "phase", "complete", "running", "scanner-retry", "check-failed", "failure", "incoming-scan"]}
     for name, types in groups.items():
         (directory / (name + ".json")).write_text(json.dumps(
             [e for e in events if e["event"] in types], indent=2) + "\n")
@@ -999,7 +1031,9 @@ def export_reports(path):
             lines.append(f"- Scanner findings still open — {len(event['outstanding'])}")
             for f in event["findings"]:
                 lines.append(f"  - {f['tool']} {f['rule']} ({f['severity']}) at `{f['location']}`")
-        elif kind in ("mode", "base", "incoming", "conflict", "resolution", "phase", "failure", "preflight", "repair",
+        elif kind == "scanner-retry":
+            lines.append(f"- Retrying isolated {event['tool']} in {event['delay']}s")
+        elif kind in ("mode", "base", "incoming", "conflict", "resolution", "phase", "failure", "preflight", "repair", "checkpoint",
                       "repair-result", "approved", "blocked", "applied", "pushed"):
             lines.append(f"- {kind} — {event['value']}")
         elif kind == "gitleaks":
