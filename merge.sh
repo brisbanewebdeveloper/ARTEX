@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Recovery commands: ./merge.sh --continue | --resolve | --abort
+# Recovery commands: ./merge.sh --status | --continue | --resolve | --restart | --abort
 # ./merge.sh [--check-scanners | --check-codex | --push | --dry-run | --audit-only] [--max-iterations N]
 # Normal mode updates the GitHub fork and local main BEFORE security review.
 # --push controls only publication of custom. Requires authenticated gh and Codex.
@@ -36,7 +36,7 @@ main(){
     echo "Private merge checkpoint discarded. Branches unchanged."
     return 0
   fi
-  if [[ ${1:-} == --continue || ${1:-} == --resolve ]]; then
+  if [[ ${1:-} == --continue || ${1:-} == --resolve || ${1:-} == --restart ]]; then
     [[ $# == 1 ]] || die "Resume must be used alone."
     resume=$1
     shift
@@ -66,27 +66,38 @@ main(){
         shift
         [[ ${1:-} =~ ^([1-9]|1[0-9]|20)$ ]] || die "Expected 1–20 iterations."
         limit=$1 ;;
-      *) die "Usage: ./merge.sh [--check-scanners | --check-codex | --push | --audit-only | --dry-run | --continue | --resolve | --abort] [--max-iterations N]" ;;
+      *) die "Usage: ./merge.sh [--check-scanners | --check-codex | --push | --audit-only | --dry-run | --status | --continue | --resolve | --restart | --abort] [--max-iterations N]" ;;
     esac
     shift
   done
   [[ $push == no || $mode == merge ]] || die "Cannot push a preview."
   event mode "$mode"
+  event stage checkout
   require_clean_custom
   guard=$root/scripts/merge_guard.py
   base=$(git rev-parse HEAD)
   event base "$base"
   if [[ $resume != no ]]; then
-    saved=$(checkpoint load)
+    if [[ $resume == --restart ]]; then saved=$(checkpoint pins); else saved=$(checkpoint load); fi
     read -r saved_base tip restored <<< "$saved"
     [[ $resume != --resolve || $restored == conflicts ]] || die "No pending conflicts. Use --continue."
-    [[ $base == "$saved_base" && $tip == "$(git rev-parse refs/heads/main)" &&
+    [[ $tip == "$(git rev-parse refs/heads/main)" &&
        $tip == "$(git rev-parse refs/remotes/origin/main)" ]] || die "Checkpoint branches changed."
+    if [[ $resume == --restart ]]; then
+      [[ $base != "$saved_base" ]] && git merge-base --is-ancestor "$saved_base" "$base" ||
+        die "Restart requires a new descendant of the pinned custom commit."
+      if git merge-base --is-ancestor "$tip" "$base"; then die "Incoming commit already integrated."; fi
+      restored=''
+      event checkpoint restarting
+    elif [[ $base != "$saved_base" ]]; then
+      die "Checkpoint branches changed. Review --status before using --restart or --abort."
+    fi
     event checkpoint resuming
   elif [[ $mode == merge && ( -e $MERGE_CHECKPOINT || -L $MERGE_CHECKPOINT ) ]]; then
     die "A merge is paused. Use --continue or --abort."
   fi
   event preflight scanner-cache
+  event stage preflight
   (cd "$scratch" && python3 -I "$guard" preflight)
   check_codex
   touch "$scratch/seen" "$scratch/issues"
@@ -102,6 +113,7 @@ main(){
     email=$(git config user.email)
   fi
   if [[ $mode == dry ]]; then
+    event stage preview
     # Fetch both histories inside the disposable repository only.
     local upstream fork
     upstream=$(git remote get-url upstream 2>/dev/null || echo https://github.com/BaaRai/ARTEX.git)
@@ -136,6 +148,7 @@ main(){
       die "Local custom is behind or diverged from origin/custom. Reconcile it first."
 
     if [[ $resume == no ]]; then
+      event stage sync
       # GitHub's Sync fork / Update branch operation. No force or local main push.
       echo "Syncing GitHub fork main before reviewing the custom merge."
       gh api --hostname github.com --method POST repos/brisbanewebdeveloper/ARTEX/merge-upstream -f branch=main ||
@@ -156,23 +169,32 @@ main(){
     echo "Nothing to merge. Checking the existing custom tree."
   else
     parents="$base $tip"
-    (cd "$scratch" && python3 -I "$guard" incoming "$tip")
+    event stage incoming
+    if [[ -z $restored ]]; then save_progress incoming; fi
+    (cd "$scratch" && python3 -I "$guard" incoming "$tip" "$base")
   fi
-  if [[ -n $restored && $restored != conflicts ]]; then
+  if [[ -n $restored && $restored != conflicts && $restored != incoming ]]; then
     (
       cd "$scratch/candidate"
+      event stage restore
       restore_candidate "$restored"
     )
   elif [[ $parents != "$base" ]]; then
     (
       cd "$scratch/candidate"
       isolate_candidate_git
+      event stage merge
       if ! git -c rerere.enabled=false merge --no-ff --no-commit "$tip"; then
+        event stage conflicts
         event conflict "$tip"
         (cd "$scratch" && python3 -I "$guard" conflicts)
         save_progress conflicts
         resolve_conflicts
       fi
+      event stage validation
+      git diff --quiet || die "Unstaged candidate changes."
+      (cd "$scratch" && python3 -I "$guard" secrets)
+      (cd "$scratch" && python3 -I "$guard" prepare-candidate "$base")
       check_candidate
       (cd "$scratch" && python3 -I "$guard" secrets)
       git -c user.name="$name" -c user.email="$email" commit -qm "Merge reviewed main $tip into custom"
@@ -188,6 +210,7 @@ main(){
     die "Unexpected commit parents."
 
   # Import only the reviewed commit. A failed review leaves custom unchanged.
+  event stage integration
   require_clean_custom
   [[ $(git rev-parse HEAD) == "$base" ]] || die "custom changed during review."
   git fetch --quiet --no-tags --no-recurse-submodules "$scratch/candidate" "$candidate"
@@ -197,6 +220,7 @@ main(){
   checkpoint abort
   event checkpoint retired
   if [[ $push == yes ]]; then
+    event stage push
     git -c push.followTags=false push origin "$candidate:refs/heads/custom"
     event pushed "$candidate"
   fi

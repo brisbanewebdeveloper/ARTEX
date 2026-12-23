@@ -37,6 +37,31 @@ def fixture() -> Iterator[Path]:
 
 
 class ReviewedVersions(unittest.TestCase):
+    def test_position_hints_do_not_extend_existing_approvals(self) -> None:
+        hint = guard["review_hint"]
+        pinned = {("a" * 40, NAME, sha256(FIRST).hexdigest()): {SPAN: 1}}
+        with fixture() as path, patch.dict(count.__globals__, REPORT_RULES={"fixture", "different"},
+                                            INCOMING_ONLY=pinned):
+            path.write_bytes(SECOND + b"change\n")
+            hits = []
+            self.assertEqual(count([finding(), finding(OTHER), finding(OTHER, "copy.txt")],
+                                   findings=hits, incoming_commit="b" * 40), 3)
+            self.assertEqual([hint(h) for h in hits], ["prior-position", "prior-position", "unclassified"])
+            self.assertNotIn("copy.txt", str(hits))
+            with patch.dict(count.__globals__["REVIEWED_MATCHES"], {}, clear=True):
+                self.assertEqual(hint(hits[0]), "prior-incoming-position")
+
+    def test_normalization_only_changes_added_json_lines(self) -> None:
+        repair = guard["repair_json"]
+        source = '[  \n  "literal,}  ",  \n  2,\n]\n'
+        self.assertEqual(repair(source, {2, 3}), '[  \n  "literal,}  ",\n  2\n]\n')
+        self.assertEqual(repair('[1, 2]  \r\n', {1}), '[1, 2]\r\n')
+        with self.assertRaises(ValueError):
+            repair(source, {1, 2})
+        for bad in ('[,]', '{,}', '[1,,]', '{"x":}', '{"x":1,"x":2}', '[1,] other'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                repair(bad, {1})
+
     def test_incoming_approval_is_bound_to_commit_file_and_span(self) -> None:
         commit = "a" * 40
         body = b"upstream\nsample\n"

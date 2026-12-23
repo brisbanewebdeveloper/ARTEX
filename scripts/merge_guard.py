@@ -36,6 +36,10 @@ def supervise(args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit("Another merge review is active in this checkout.")
+        if args == ["--status"]:
+            helper = Path(__file__).with_name("merge_checkpoint.py")
+            return subprocess.call([sys.executable, "-I", helper, "status"],
+                                   env=dict(os.environ, MERGE_CHECKPOINT=str(Path(git_dir) / "artex-merge.pause")))
         return run_worker(args, git_dir)
     finally:
         os.close(lock)
@@ -567,6 +571,19 @@ def unreviewed_count(leaks, *, findings: list | None = None, incoming_commit: st
     return blocked
 
 
+def review_hint(hit: dict) -> str:
+    """Compare only redacted coordinates. Never change a scanner decision."""
+    name = hit["location"]
+    key = (hit["rule"], *hit["span"])
+    if name in REVIEWED_MATCHES and key in REVIEWED_MATCHES[name][1]:
+        return "prior-position"
+    if any(path == name and key in entries for (path, _), entries in REVIEWED_VERSIONS.items()):
+        return "prior-position"
+    if any(path == name and key in entries for (_, path, _), entries in INCOMING_ONLY.items()):
+        return "prior-incoming-position"
+    return "unclassified"
+
+
 def secrets(phase: str = "candidate", *, incoming_commit: str | None = None) -> None:
     # Force built-in rules, even if the incoming checkout contains allowlists.
     Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
@@ -582,6 +599,9 @@ def secrets(phase: str = "candidate", *, incoming_commit: str | None = None) -> 
                                incoming_commit=incoming_commit if phase == "incoming" else None)
     reviewed = len(leaks) - blocked
     if blocked:
+        if phase == "incoming":
+            for hit in findings:
+                hit["hint"] = review_hint(hit)
         record("gitleaks", phase=phase, result="blocked", severity="CRITICAL",
                count=blocked, reviewed=reviewed, locations=findings)
         if phase == "offline":
@@ -591,6 +611,81 @@ def secrets(phase: str = "candidate", *, incoming_commit: str | None = None) -> 
                          f"match{'es' if blocked != 1 else ''} ({reviewed} reviewed). "
                          "Review the redacted locations before retrying.")
     record("gitleaks", phase=phase, result="passed", count=0, reviewed=reviewed)
+
+
+def protected_paths(base: str, head: str, *, staged: bool = False) -> list[bytes]:
+    """Use the same no-renames pathspec for previews and mandatory review."""
+    protected = (".github", "deploy", "hardening", "docs/examples", "scripts",
+                 "internal/hostguard", "cmd/artex-review", "evidence/exportverify",
+                 "cmd/artex/main.go", "cmd/artex-runner/main.go",
+                 "server/update_check.go", "db/secrets.go", "db/task_credentials.go",
+                 "server/secrets_api.go", "server/task_credentials.go",
+                 "server/llm_credential_route.go", "server/tools_secrets_api.go")
+    protected += tuple(":(glob,icase)**/" + name for name in (
+        "*.sh", "*.ps1", "*.bat", "*.cmd", "*.service", "*.timer", "Makefile",
+        ".env*", ".npmrc", ".gitmodules", ".gitattributes", "go.mod", "go.sum",
+        "go.work", "go.work.sum", "package.json", "package-lock.json",
+        "npm-shrinkwrap.json", "requirements*.txt", "requirements*.lock",
+        "pyproject.toml", "Dockerfile*", "*.dockerfile", "*.dockerignore"))
+    revisions = ["--cached", base] if staged else [base, head]
+    changed = git("diff", "--no-renames", "--name-only", "-z", *revisions, "--", *protected)
+    return changed.split(b"\0")[:-1]
+
+
+def repair_json(text: str, added: set[int]) -> str:
+    """Only remove insignificant whitespace and a single extra closing comma."""
+    lines = text.split("\n")
+    for number in added:
+        if 0 < number <= len(lines):
+            line = lines[number - 1]
+            ending = "\r" if line.endswith("\r") else ""
+            lines[number - 1] = line.removesuffix(ending).rstrip(" \t") + ending
+    clean = "\n".join(lines)
+    try:
+        json.loads(clean, object_pairs_hook=unique_fields)
+    except json.JSONDecodeError as error:
+        # A parser-confirmed close following a value and comma. Do not infer
+        # missing values, modify strings, or accept a second syntax error.
+        prefix = clean[:error.pos].rstrip()
+        if (clean[error.pos:error.pos + 1] not in ("]", "}") or not prefix.endswith(",")
+                or prefix[:-1].rstrip().endswith(("[", "{"))
+                or prefix.count("\n") + 1 not in added):
+            raise
+        clean = clean[:len(prefix) - 1].rstrip(" \t") + clean[len(prefix):]
+        json.loads(clean, object_pairs_hook=unique_fields)
+    return clean
+
+
+def prepare_candidate(base: str) -> None:
+    """Make bounded, deterministic fixes only in the fresh staged merge."""
+    protected = set(protected_paths(base, "", staged=True))
+    paths = git("diff", "--cached", "--no-renames", "--name-only", "-z", "--diff-filter=AM",
+                base, "--", "*.json").split(b"\0")[:-1]
+    for raw in paths:
+        if raw in protected:
+            continue
+        name = os.fsdecode(raw)
+        path = Path("candidate") / name
+        if (not re.fullmatch(r"[A-Za-z0-9_./-]+", name) or not path.is_file()
+                or path.resolve() != path.absolute() or path.stat().st_nlink != 1
+                or path.stat().st_size > 1024 * 1024):
+            continue
+        delta = git("--literal-pathspecs", "diff", "--cached", "--no-ext-diff", "--no-textconv",
+                    "--no-color", "--no-renames", "-U0", base, "--", name)
+        added = set()
+        for match in re.finditer(rb"^@@ -[0-9,]+ \+(\d+)(?:,(\d+))? @@", delta, re.M):
+            start = int(match[1])
+            added.update(range(start, start + int(match[2] or b"1")))
+        try:
+            original = path.read_bytes().decode("utf-8")
+            corrected = repair_json(original, added)
+        except (ValueError, RecursionError):
+            record("validation", value="json-review", location=fingerprint(name))
+            raise ReviewStop("JSON needs manual review. See the validation fingerprint.") from None
+        if original != corrected:
+            path.write_bytes(corrected.encode("utf-8"))
+            git("--literal-pathspecs", "add", "--", name)
+            record("validation", value="json-normalized", location=fingerprint(name))
 
 
 def scan(base, phase):
@@ -619,22 +714,10 @@ def scan(base, phase):
             json.loads(p.read_bytes())
     # Compare both ends of moves. A rename out of a trusted directory
     # removes a control even when its new name is outside these pathspecs.
-    protected = (".github", "deploy", "hardening", "docs/examples", "scripts",
-                 "internal/hostguard", "cmd/artex-review", "evidence/exportverify",
-                 "cmd/artex/main.go", "cmd/artex-runner/main.go",
-                 "server/update_check.go", "db/secrets.go", "db/task_credentials.go",
-                 "server/secrets_api.go", "server/task_credentials.go",
-                 "server/llm_credential_route.go", "server/tools_secrets_api.go")
-    protected += tuple(":(glob,icase)**/" + name for name in (
-        "*.sh", "*.ps1", "*.bat", "*.cmd", "*.service", "*.timer", "Makefile",
-        ".env*", ".npmrc", ".gitmodules", ".gitattributes", "go.mod", "go.sum",
-        "go.work", "go.work.sum", "package.json", "package-lock.json",
-        "npm-shrinkwrap.json", "requirements*.txt", "requirements*.lock",
-        "pyproject.toml", "Dockerfile*", "*.dockerfile", "*.dockerignore"))
-    changed = git("diff", "--no-renames", "--name-only", "-z", base, head, "--", *protected)
+    changed = protected_paths(base, head)
     if changed:
         record("host-review-required", phase=phase, commit=head, tree=tree,
-               paths=[fingerprint(os.fsdecode(p)) for p in changed.split(b"\0")[:-1]])
+               paths=[fingerprint(os.fsdecode(p)) for p in changed])
         raise ReviewStop("Host-sensitive files changed. Manual review required.")
     record("static-regression", result="passed")
     print(scan_files(paths, phase))
@@ -1005,10 +1088,46 @@ def check_conflict_reply(proposal: Path) -> None:
     sys.exit(f"Codex declined conflicts. Reason {reason}. See the review summary.")
 
 
+def review_queue(events: list[dict]) -> dict:
+    """Summarize the last stop and separate predicted paths from actual gates."""
+    result = {"stage": None, "reason": None, "incoming_paths": [], "protected_paths": [],
+              "blocked_matches": [], "validation": []}
+    for event in events:
+        kind = event["event"]
+        if kind == "stage":
+            result["stage"] = event["value"]
+            result["reason"] = None
+        elif kind == "host-review-preview":
+            result["incoming_paths"] = event["paths"]
+        elif kind == "host-review-required":
+            result.update(protected_paths=event["paths"], reason="host-review")
+        elif kind == "gitleaks" and event["result"] == "blocked":
+            result.update(blocked_matches=event["locations"], reason="credential-review")
+        elif kind == "validation":
+            result["validation"].append(event)
+            if event["value"] != "json-normalized":
+                result["reason"] = event["value"]
+        elif kind == "conflict-decision" and event["value"] != "patch-validated":
+            result["reason"] = event.get("reason", event["value"])
+        elif kind == "failure":
+            result["reason"] = event["value"]
+        elif kind == "check-failed" and not result["reason"]:
+            result["reason"] = "check-incomplete"
+        elif kind == "codex" and event["effective"] == "BLOCK":
+            result["reason"] = event["reason"]
+    if events[-1]["result"] == "passed":
+        result.update(stage=None, reason=None)
+    elif not result["reason"]:
+        result["reason"] = "stopped"
+    return result
+
+
 def export_reports(path):
     directory = Path(path).with_suffix("")
     directory.mkdir(mode=0o700)
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
+    queue = review_queue(events)
+    (directory / "blockers.json").write_text(json.dumps(queue, indent=2) + "\n")
     groups = {"findings": ["codex", "scanners", "gitleaks"],
               "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
@@ -1019,6 +1138,11 @@ def export_reports(path):
         (directory / (name + ".json")).write_text(json.dumps(
             [e for e in events if e["event"] in types], indent=2) + "\n")
     lines = ["# ARTEX merge review", "", "Result **" + events[-1]["result"] + "**", ""]
+    if queue["reason"]:
+        lines.append(f"- Stopped during {queue['stage'] or 'setup'} — {queue['reason']}")
+    if queue["incoming_paths"]:
+        lines.append(f"- Incoming protected paths for review — {len(queue['incoming_paths'])} "
+                     "(preliminary, see blockers.json)")
     for event in events:
         kind = event["event"]
         if kind == "codex":
@@ -1041,7 +1165,11 @@ def export_reports(path):
                          f"{event['count']} unreviewed, {event['reviewed']} reviewed")
             for hit in event.get("locations", []):
                 span = ":".join(map(str, hit["span"]))
-                lines.append(f"  - {hit['rule']} at `{hit['location']}` {span}")
+                hint = f" ({hit['hint']}, review required)" if "hint" in hit else ""
+                lines.append(f"  - {hit['rule']} at `{hit['location']}` {span}{hint}")
+        elif kind == "validation":
+            where = f" at `{event['location']}`" if "location" in event else ""
+            lines.append(f"- Validation — {event['value']}{where}")
         elif kind == "conflict-path":
             lines.append(f"  - {event['kind']} at `{event['location']}`")
         elif kind == "conflict-decision":
@@ -1095,10 +1223,20 @@ if __name__ == "__main__":
         elif task == "verdict":
             verdict(*params)
         elif task == "incoming":
-            snapshot_scan(Path.cwd() / "candidate", *params, incoming=True)
+            if len(params) == 2:
+                tip, base = params
+                if not all(re.fullmatch("[0-9a-f]{40}", oid) for oid in params):
+                    raise ValueError("Invalid preview revisions")
+                ancestor = git("merge-base", base, tip).decode().strip()
+                paths = protected_paths(ancestor, tip)
+                record("host-review-preview", commit=tip, ancestor=ancestor,
+                       paths=[fingerprint(os.fsdecode(p)) for p in paths])
+            snapshot_scan(Path.cwd() / "candidate", params[0], incoming=True)
         elif task == "conflicts":
             inventory_conflicts()
             secrets("conflicted")
+        elif task == "prepare-candidate":
+            prepare_candidate(*params)
         elif task == "conflict-reply":
             check_conflict_reply(Path(params[0]))
         elif task == "secrets":

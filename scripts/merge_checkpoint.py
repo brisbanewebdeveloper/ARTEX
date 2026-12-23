@@ -18,6 +18,9 @@ def digest(stream) -> bytes:
     return hashlib.file_digest(stream, "sha256").hexdigest().encode("ascii")
 
 
+PINS_ONLY = ("incoming", "conflicts")
+
+
 def save(path: Path, base: str, tip: str, candidate: str) -> None:
     """Atomically replace the last checkpoint. Exclude both parents from the bundle."""
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
@@ -26,7 +29,7 @@ def save(path: Path, base: str, tip: str, candidate: str) -> None:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(b"ARTEX1 " + b"0" * 64 + b"\n")
             stream.write(f"{base} {tip} {candidate}\n".encode("ascii"))
-            if candidate != "conflicts":
+            if candidate not in PINS_ONLY:
                 subprocess.run(["git", "-C", "candidate", "bundle", "create", "-", "HEAD",
                                 "^" + base, "^" + tip], stdout=stream, check=True)
             stream.seek(72)
@@ -47,14 +50,23 @@ def load(path: Path, action: str) -> None:
         require(header == b"ARTEX1 " + digest(stream) + b"\n")
         stream.seek(72)
         fields = stream.readline(128)
-        require(bool(re.fullmatch(rb"[0-9a-f]{40} [0-9a-f]{40} (conflicts|[0-9a-f]{40})\n", fields)))
+        require(bool(re.fullmatch(rb"[0-9a-f]{40} [0-9a-f]{40} (incoming|conflicts|[0-9a-f]{40})\n", fields)))
         base, tip, candidate = fields.decode("ascii").split()
+        if candidate in PINS_ONLY:
+            require(not stream.read(1))
+        else:
+            require(info.st_size > stream.tell())
+        if action == "status":
+            print("Paused stage", candidate if candidate in PINS_ONLY else "candidate")
+            print("Pinned custom", base)
+            print("Pinned main", tip)
+            if candidate not in PINS_ONLY:
+                print("Saved candidate", candidate)
+            return
         if action == "abort":
             path.unlink()
             return
-        if candidate == "conflicts":
-            require(not stream.read(1))
-        else:
+        if candidate not in PINS_ONLY and action == "load":
             with Path("resume.bundle").open("xb") as bundle:
                 while chunk := stream.read(1024 * 1024):
                     bundle.write(chunk)
@@ -67,7 +79,9 @@ if __name__ == "__main__":
         task, *args = sys.argv[1:]
         if task == "save":
             save(state, *args)
-        elif task in ("load", "abort"):
+        elif task == "status" and not os.path.lexists(state):
+            print("No paused merge.")
+        elif task in ("load", "abort", "status", "pins"):
             load(state, task)
         else:
             raise ValueError("Unknown checkpoint task")

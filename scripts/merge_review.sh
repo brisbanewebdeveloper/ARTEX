@@ -148,12 +148,14 @@ resolve_conflicts(){
 
 check_candidate(){
   local path
-  git diff --cached --check "$base"
+  git diff --cached --check "$base" >"$scratch/diff-check" 2>&1 ||
+    { event validation diff-check; die "Git whitespace or marker check failed. Manual review required."; }
   git diff --quiet || die "Unstaged candidate changes."
   git diff --cached --name-only --diff-filter=AM -z "$base" -- '*.sh' > "$scratch/shell-files"
   while IFS= read -r -d '' path; do
     [[ -f $path && ! -L $path ]] || die "Unexpected shell file type."
-    env -i bash --noprofile --norc -n -- "$path" || die "Invalid shell syntax in $path"
+    env -i bash --noprofile --norc -n -- "$path" 2>"$scratch/shell-check" ||
+      { event validation shell-syntax; die "Invalid shell syntax. Manual review required."; }
   done < "$scratch/shell-files"
 }
 
@@ -169,7 +171,10 @@ checkpoint(){
 save_progress(){
   [[ $mode == merge ]] || return 0
   checkpoint save "$base" "$tip" "$1"
-  if [[ $1 == conflicts ]]; then event checkpoint conflicts; else event checkpoint candidate; fi
+  case "$1" in
+    incoming|conflicts) event checkpoint "$1" ;;
+    *) event checkpoint candidate ;;
+  esac
 }
 
 restore_candidate(){
@@ -194,6 +199,7 @@ review(){
     fi
     echo "$tree" >> "$scratch/seen"
     for phase in review final; do
+      event stage "$phase"
       printf 'Verification round %s, %s pass.\n' "$((attempt+1))" "$phase"
       event phase "$phase"
       count=$(cd "$scratch" && python3 -I "$guard" scan "$base" "$phase")
@@ -247,6 +253,7 @@ PROMPT
       previous=$count
       cp "$reply" "$scratch/findings"
       event repair "$((attempt+1))"
+      event stage repair
       printf 'Applying defensive repair %s of %s.\n' "$((attempt+1))" "$limit"
       (
         cd "$scratch/candidate" || exit 1

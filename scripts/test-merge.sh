@@ -336,8 +336,28 @@ for sensitive in scripts/test-host-safety.sh deploy/helm/example.yaml .github/wo
   if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
   grep -q 'Host-sensitive files changed' ../log
   grep -Fq 'Manual review required for protected paths (1)' "$(sed -n 's/^Review summary //p' ../log)"
+  grep -Fq 'Incoming protected paths for review — 1' "$(sed -n 's/^Review summary //p' ../log)"
   test "$refs" = "$(git show-ref)"
   test "$(remote main)" = "$original"
+  git -C ../upstream revert --no-edit HEAD >/dev/null
+done
+# Protected manifests and ambiguous syntax cannot be repaired automatically.
+for input in web/package.json sample.json; do
+  mkdir -p ../upstream/web
+  if [[ $input == web/package.json ]]; then
+    printf '{"keep":true,}  \n' > "../upstream/$input"
+    reason=diff-check
+  else
+    printf '{"broken":}\n' > "../upstream/$input"
+    reason=json-review
+  fi
+  git -C ../upstream add "$input"
+  git -C ../upstream commit -qm 'ambiguous or protected input'
+  if ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
+  summary=$(sed -n 's/^Review summary //p' ../log)
+  grep -q "Validation — $reason" "$summary" || { cat ../log; exit 1; }
+  if grep -q json-normalized "$summary"; then exit 1; fi
+  test "$refs" = "$(git show-ref)"
   git -C ../upstream revert --no-edit HEAD >/dev/null
 done
 RESULT=auth_fail reject 'Codex preflight failed [codex-auth]'
@@ -357,6 +377,31 @@ RESULT=pass
 SYNC_FAIL=yes reject 'GitHub fork sync failed'
 test "$(remote main)" = "$original"
 test "$(git rev-parse main)" = "$original"
+state=.git/artex-merge.pause
+./merge.sh --status >../status
+grep -q 'No paused merge' ../status
+if RESULT=incoming_leak ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Gitleaks blocked incoming' ../log || { cat ../log; exit 1; }
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q '"reason": "credential-review"' "${summary%/*}/blockers.json"
+grep -q 'unclassified, review required' "$summary"
+test -f "$state"
+cp "$state" ../pins
+./merge.sh --status >../status
+grep -q 'Paused stage incoming' ../status
+grep -q "$base" ../status
+if ./merge.sh --resolve >../log 2>&1; then exit 1; fi
+grep -q 'No pending conflicts' ../log
+if SYNC_FAIL=yes RESULT=incoming_leak ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'Gitleaks blocked incoming' ../log
+cmp "$state" ../pins
+if SYNC_FAIL=yes RESULT=block ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'Review blocked' ../log || { cat ../log; exit 1; }
+./merge.sh --status >../status
+grep -q 'Paused stage candidate' ../status
+test ! -e resume.bundle
+./merge.sh --abort >../log 2>&1
+test "$(git rev-parse HEAD)" = "$base"
 for RESULT in block wrong bad_json; do reject 'Review blocked'; done
 test "$(remote main)" = "$(git -C ../upstream rev-parse main)"
 test "$(git rev-parse main)" = "$(remote main)"
@@ -515,6 +560,26 @@ test "$(git rev-parse HEAD^1)" = "$base"
 test "$(git rev-parse HEAD^2)" = "$(remote main)"
 test ! -e "$state"
 test "$(cat followup)" = followup
+# A changed base requires an explicit restart. Never reuse the old candidate.
+printf '{"value": 1,}   \n' > ../upstream/sample.json
+git -C ../upstream add sample.json
+git -C ../upstream commit -qm json
+if RESULT=incoming_leak ./merge.sh >../log 2>&1; then exit 1; fi
+if ./merge.sh --restart >../log 2>&1; then exit 1; fi
+grep -q 'requires a new descendant' ../log
+git commit --allow-empty -qm 'independent review change'
+base=$(git rev-parse HEAD)
+if ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'Checkpoint branches changed' ../log
+SYNC_FAIL=yes RESULT=pass ./merge.sh --restart >../log 2>&1 || { cat ../log; exit 1; }
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q 'Gitleaks (incoming) .*passed' "$summary"
+grep -q 'json-normalized' "$summary"
+test "$(cat sample.json)" = '{"value": 1}'
+test "$(git rev-parse HEAD^1)" = "$base"
+test "$(git rev-parse HEAD^2)" = "$(remote main)"
+test ! -e "$state"
+if grep -rEq 'PRIVATE_CANARY|SENSITIVE_CANARY' .git/merge-reports; then exit 1; fi
 base=$(git rev-parse HEAD)
 local_commit=$(git commit-tree -m private 'main^{tree}' -p main)
 git update-ref refs/heads/main "$local_commit"
@@ -531,7 +596,7 @@ reasons = set()
 for report in reports:
     bundle = report.with_suffix("")
     assert (bundle/"summary.md").is_file()
-    for name in ("findings", "remediation", "regression", "verification"):
+    for name in ("findings", "remediation", "regression", "verification", "blockers"):
         json.loads((bundle/(name+".json")).read_text())
     assert report.stat().st_mode & 0o077 == 0
     events = [json.loads(line) for line in report.read_text().splitlines()]

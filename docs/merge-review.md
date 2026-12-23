@@ -16,8 +16,10 @@ workflow, script and dependency manifest changes. See the
 | `./merge.sh --audit-only` | Check the current commit without fetching or applying fixes. |
 | `./merge.sh --dry-run` | Fetch and review the proposed merge, including repairs, inside the disposable clone. Fail if the fork and upstream have diverged. |
 | `./merge.sh` | Sync the GitHub fork, fast-forward local main and apply approved changes to local custom. |
+| `./merge.sh --status` | Inspect the private checkpoint and pinned commit IDs without a sync, new report, scanner run or checkout. |
 | `./merge.sh --resolve` | Retry an unresolved text merge from the saved parent commits. |
 | `./merge.sh --continue` | Resume the last checkpoint, including fresh scans and reviews, without syncing the fork again. |
+| `./merge.sh --restart` | After a separate reviewed commit advances local custom, rebuild against the same pinned main. Discard previous candidate work when the new incoming checkpoint is saved. |
 | `./merge.sh --abort` | Discard only the private checkpoint. Leave all branches and reports intact. |
 | `./merge.sh --push` | Also publish a newly approved commit to origin/custom. |
 
@@ -34,9 +36,13 @@ Run `./merge.sh` once. Git attempts the merge in a disposable clone. Eligible te
 
 The scanner wrapper retries timeouts and transient operating-system errors (`EAGAIN` and `ETXTBSY`) at most twice, waiting one then two seconds within the overall deadline. Each attempt uses the original scanner isolation. Findings, permission failures and malformed results receive no automatic scanner retry.
 
-Normal mode saves one private checkpoint under the checkout’s Git directory at `artex-merge.pause`. Treat it as private source material. It contains the pinned parents and, after a candidate passes the initial Git, shell and Gitleaks checks, a Git bundle for its commit. Until then a conflict checkpoint recreates the merge from its parents. Partial edits, raw model replies and approvals are never restored. An interruption can lose work since the last completed checkpoint. Audit and dry-run modes remain disposable.
+Normal mode saves one private checkpoint under the checkout’s Git directory at `artex-merge.pause`. Treat it as private source material. The `incoming` checkpoint pins both parents before the incoming scan. A `conflicts` checkpoint recreates the merge from those parents. After the initial Git, shell and Gitleaks checks pass, the `candidate` checkpoint includes a Git bundle. Partial edits, raw model replies and approvals are never restored. An interruption can lose work since the last completed checkpoint. Audit and dry-run modes remain disposable.
 
-When the command reports a pause, check the summary first. Use `./merge.sh --continue` after resolving the cause. It starts a fresh bounded review in a clean clone, checks the saved parents against local `custom`, `main` and `origin/main`, checks the remote custom history and repeats the applicable gates. It still requires GitHub authentication and fetch access. Neither resume command accepts `--push`. A checkpoint cannot approve a protected change. Manual review requirements still block integration.
+When the command reports a pause, check the summary and run `./merge.sh --status`. Use `./merge.sh --continue` after resolving the cause. It starts a fresh bounded review in a clean clone, checks the saved parents against local `custom`, `main` and `origin/main`, checks the remote custom history and repeats the applicable gates. It still requires GitHub authentication and fetch access. Recovery commands run alone and cannot push. A checkpoint cannot approve a protected change. Manual review requirements still block integration.
+
+If reviewing a finding requires a separate local commit, use `./merge.sh --restart` only after reviewing the new base. It must be a strict descendant of the saved custom commit, with the pinned incoming tip still outstanding. Both main refs must match the saved tip. The script reruns preflight and the incoming scan before attempting a new merge. If main has changed, review the new history before discarding the checkpoint and starting a fresh sync.
+
+Before committing a fresh candidate, the worker checks for secret matches and can normalize newly added lines of unprotected UTF-8 JSON files up to 1 MiB. This is limited to trailing horizontal whitespace and one extra comma before a closing bracket or brace when parsing then succeeds. It repeats Git, shell and secret checks. Ambiguous syntax, protected changes, conflict markers and other whitespace violations still require review.
 
 Use `./merge.sh --abort` to retire a valid checkpoint before starting over. This does not undo a completed GitHub sync or a local fast-forward. If the checkpoint fails integrity or ownership checks, stop and inspect the private state. Successful local integration retires the checkpoint automatically.
 
@@ -300,8 +306,10 @@ and tree IDs, fingerprints of changed paths, scanner rule IDs where safe,
 severity, outstanding and resolved finding IDs, repair attempts, approvals
 and the exit status. Each completed run, including a blocked review, writes
 a sibling directory with `summary.md`, `findings.json`, `remediation.json`,
-`regression.json` and `verification.json`. Exit 124 indicates a timeout.
+`regression.json`, `verification.json` and `blockers.json`. Exit 124 indicates a timeout.
 A failed push can leave a reviewed local commit in place.
+
+Use `blockers.json` to identify the last stage and reason for a stop. The preliminary `incoming_paths` fingerprints compare the common ancestor with the incoming tip. The mandatory `protected_paths` check uses the actual candidate against custom. A previous match at the same path, rule and coordinates is labelled `prior-position` or `prior-incoming-position`. These hints never establish that a value is safe or that the file, commit or count is approved. Review every blocked match, including duplicates.
 
 Codex must return a structured verdict for the exact candidate. The report
 distinguishes the requested decision from the decision enforced by the
