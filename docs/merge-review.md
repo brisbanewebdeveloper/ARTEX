@@ -52,9 +52,9 @@ When the incoming scan flags a previously approved Go test sample in a changed f
 
 1. The guard looks for a previously approved whole-file SHA-256 at the pinned custom base or in the last 16 changes to that path in the incoming history. It reads local Git blobs without fetching or executing them. For each file it uses one approved version. Only a single occurrence with the exact test path, rule, coordinates and byte-identical complete line qualifies. The check is limited to regular, non-executable UTF-8 `_test.go` files up to 1 MiB with LF line endings.
 2. If any matches qualify, the guard asks Codex CLI for one structured decision per match in a separate temporary directory. The prompt contains the verification criteria, a fresh request ID, numbered items and known rule IDs. Two flags indicate whether earlier lines are identical and whether the file has other unproven hits. It omits source, values, paths, commit IDs and file hashes. Shell tools, web search and subagents are disabled for this call. A missing, malformed or stale reply grants nothing. More than 64 eligible matches stops automatic review.
-3. A separate [investigation](#previously-unreviewed-matches) covers matches without repeat proof. Neither stage may retry a refusal. The batch limit is 64 unreviewed matches across both stages.
-4. If Codex confirms any eligible matches, the guard reruns isolated Gitleaks with the same rules. The entire set of rule IDs, paths, spans and counts must agree across scans. The guard also rechecks each confirmed file's new SHA-256. Unproven matches, changed samples, duplicates, uncertain decisions and commit-restricted fixtures stay blocked, even in a file with confirmed repeats.
-5. Only a clean incoming result can produce a receipt in private scratch. Subsequent conflict, candidate, review and final scans still run. They can recognize only the same set of confirmed matches with identical whole-file hashes in that run. The receipt is bound to the incoming commit and fresh scratch directory. It never enters a checkpoint, Git or the approval tables. A resume starts over.
+3. A separate [investigation](#previously-unreviewed-matches) covers matches without repeat proof. The guard reserves two [pinned sources](#pinned-source-review) for a third request when their provenance checks pass. Each match gets at most one vote. The batch limit is 64 unreviewed matches across all stages.
+4. If Codex confirms any eligible matches, the guard reruns isolated Gitleaks with the same rules. The entire set of rule IDs, paths, spans and counts must agree across scans. The guard also rechecks each confirmed file's new SHA-256. Unproven matches, changed samples, duplicates and uncertain decisions stay blocked, even in a file with confirmed repeats.
+5. Only a clean incoming result can produce a receipt in private scratch. Subsequent conflict, candidate, review and final scans still run. They can recognize only the exact set of transferable matches with identical whole-file hashes in that run. The receipt excludes incoming-only decisions and is bound to the incoming commit and fresh scratch directory. It never enters a checkpoint, Git or the approval tables. A resume starts over.
 
 Look for **Codex fixture review** in `summary.md`. The `rechecked` entries show the matches verified for this run. The Gitleaks result and `blocked_matches` in `blockers.json` show what still needs investigation. Resolve a new or changed credential separately before retrying. If the review failed, check the Codex CLI and local history. An inaccessible reference or failed rescan cannot clear a finding.
 
@@ -68,7 +68,16 @@ The other eligible case is a `shifted-line`. Removing a single insertion of comp
 
 The investigation records `paired-redaction`, `shifted-line`, `commit-restricted`, `unknown-source` or `insufficient-proof` in the summary and `blockers.json`. Only the first two categories can advance to the rescan. The final Gitleaks result controls whether review proceeds. A failed or malformed reply stops the run. No matched values or source snippets enter the prompt.
 
-Run `python3 -IB scripts/test-merge-fixtures.py` for synthetic regressions. The optional `--live-new` mode exercises both stages using isolated Gitleaks and two signed-in Codex CLI requests on a disposable synthetic repository. The original `--live` mode checks repeats alone.
+### Pinned source review
+
+Only incoming commit `c3f4b554beed7679a46a202ab5ad573e5c8fdc35` qualifies. The guard verifies the exact path, non-executable Git blob, ancestor, whole-file digest, rule, span and single occurrence before requesting a fresh redacted Codex decision. It repeats those checks during the isolated rescan. A path fingerprint alone cannot qualify.
+
+- `checkpoint-sentinel` covers a simulated command with a dummy marker and a test that checks the marker stays out of the checkpoint. The file must match the reviewed version from `3657df56`.
+- `incoming-only` covers the identical environment fixture previously reviewed at `a313d6eb`. The upstream helper can log inherited values. It never enters the receipt and remains blocked in conflicted trees, candidates and standalone checks.
+
+Look for **Codex source review** in the summary. Only a fresh `CONFIRM` can advance a proven source to the rescan. A refusal is final for that run.
+
+Run `python3 -IB scripts/test-merge-fixtures.py` for synthetic regressions. The optional `--live-new` mode exercises the first two stages using isolated Gitleaks and two signed-in Codex CLI requests on a disposable synthetic repository. The original `--live` mode checks repeats alone.
 
 Use `python3 -IB scripts/test-merge-fixtures.py --check-incoming FULL_MAIN_COMMIT` on the trusted checkout to check a local main snapshot with the same guard. Both local main refs must match the supplied ID. This can contact Codex for redacted review. It performs no GitHub sync, merge, checkout or checkpoint update. A block returns nonzero. The temporary evidence and any receipt are discarded.
 

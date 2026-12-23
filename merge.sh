@@ -173,7 +173,7 @@ main(){
     event stage incoming
     if [[ -z $restored ]]; then save_progress incoming; fi
     # The supervisor allocates fresh private scratch for every run, including resumes.
-    (cd "$scratch" && python3 -I "$guard" incoming-investigate "$tip" "$base") > "$scratch/fixture-receipt"
+    (cd "$scratch" && python3 -I "$guard" incoming-sources "$tip" "$base") > "$scratch/fixture-receipt"
   fi
   if [[ -n $restored && $restored != conflicts && $restored != incoming ]]; then
     (

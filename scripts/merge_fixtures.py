@@ -15,6 +15,16 @@ from typing import NamedTuple
 MAX_FILE = 1024 * 1024
 MAX_VOTES = 64
 
+# Evidence pins for a fresh vote. These never enter the permanent approval tables.
+SOURCE_TIP = "c3f4b554beed7679a46a202ab5ad573e5c8fdc35"
+CHECKPOINT_PATH = "agent/auto_checkpoint_test.go"
+CHECKPOINT_ID = hashlib.sha256(CHECKPOINT_PATH.encode()).hexdigest()[:20]
+CHECKPOINT_ORIGIN = "3657df562e14e4ff52ddc90b3838e0778dcaae74"
+CHECKPOINT_SHA = "d8552f3669651a06633f4f61560beaf11c7340dbb91a8c234f7e83dece91d500"
+CHECKPOINT_KEY = ("curl-auth-user", 163, 49, 163, 77)
+ENV_PATH = "server/envseal_linux_test.go"
+ENV_ORIGIN = "a313d6eb4d6d279fc755cdb57b88c462c732b201"
+
 
 class Proof(NamedTuple):
     digest: str
@@ -190,6 +200,52 @@ def prove(hits: list[dict], read: Callable[..., bytes], base: str, tip: str,
     return eligible
 
 
+def exact_report(leaks: list[dict], path: str, key: tuple) -> bool:
+    rows = [row for row in leaks if row["File"] == "candidate/" + path]
+    fields = ("RuleID", "StartLine", "StartColumn", "EndLine", "EndColumn")
+    if len(rows) != 1:
+        return False
+    actual = tuple(rows[0].get(k) for k in fields)
+    return actual == key and all(type(n) is int for n in actual[1:])
+
+
+def source_evidence(hits: list[dict], leaks: list[dict], read: Callable[..., bytes],
+                    tip: str, restricted: dict) -> dict[int, Proof]:
+    """Verify the two reviewed sources without inferring identity from a short fingerprint."""
+    if tip != SOURCE_TIP:
+        return {}
+    evidence = {}
+    for i, hit in enumerate(hits):
+        location = hit["location"]
+        if location not in (CHECKPOINT_ID, ENV_PATH):
+            continue
+        if sum(h["location"] == location for h in hits) != 1:
+            continue
+        path, origin = ((CHECKPOINT_PATH, CHECKPOINT_ORIGIN) if location == CHECKPOINT_ID
+                        else (ENV_PATH, ENV_ORIGIN))
+        key = (hit["rule"], *hit["span"])
+        if not exact_report(leaks, path, key):
+            continue
+        body = fixture_bytes(path)
+        if not body:
+            continue
+        digest = hashlib.sha256(body).hexdigest()
+        if path == CHECKPOINT_PATH:
+            if digest != CHECKPOINT_SHA or key != CHECKPOINT_KEY:
+                continue
+            category = "checkpoint-sentinel"
+        else:
+            if restricted.get((origin, path, digest)) != {key: 1}:
+                continue
+            category = "incoming-only"
+        oid = source_blob(read, tip, path)
+        if (oid and source_blob(read, origin, path) == oid
+                and read("merge-base", origin, tip).strip() == origin.encode()
+                and read("cat-file", "blob", oid) == body):
+            evidence[i] = Proof(digest, True, category)
+    return evidence
+
+
 def stamp(tip: str, hits: list[dict], digests: dict[int, str]) -> str:
     """Bind the complete vote set to one incoming commit and whole files."""
     rows = sorted((hits[i]["location"], digest, hits[i]["rule"], *hits[i]["span"])
@@ -197,7 +253,8 @@ def stamp(tip: str, hits: list[dict], digests: dict[int, str]) -> str:
     return hashlib.sha256(json.dumps([os.environ["MERGE_SCRATCH"], tip, rows]).encode()).hexdigest()
 
 
-def same_fixtures(tip: str, expected: str, hits: list[dict], primary: dict, restricted: dict) -> bool:
+def same_fixtures(tip: str, expected: str, hits: list[dict], primary: dict, restricted: dict,
+                  leaks: list[dict] | None = None) -> bool:
     """Only exact incoming bytes may carry a vote into later scans of this run."""
     if not 1 <= len(hits) <= MAX_VOTES:
         return False
@@ -205,6 +262,15 @@ def same_fixtures(tip: str, expected: str, hits: list[dict], primary: dict, rest
     files = {}
     for i, hit in enumerate(hits):
         name = hit["location"]
+        if name == CHECKPOINT_ID and tip == SOURCE_TIP:
+            if (not exact_report(leaks or [], CHECKPOINT_PATH, CHECKPOINT_KEY)
+                    or (hit["rule"], *hit["span"]) != CHECKPOINT_KEY):
+                return False
+            body = fixture_bytes(CHECKPOINT_PATH)
+            if not body or hashlib.sha256(body).hexdigest() != CHECKPOINT_SHA:
+                return False
+            digests[i] = CHECKPOINT_SHA
+            continue
         if (name not in primary or not name.endswith("_test.go")
                 or any(p == name for _, p, _ in restricted)):
             return False
@@ -218,13 +284,15 @@ def same_fixtures(tip: str, expected: str, hits: list[dict], primary: dict, rest
 
 
 def review(hits: list[dict], proven: dict[int, Proof], unique_fields: Callable,
-           *, investigation: dict[int, str] | None = None) -> set[int]:
+           *, investigation: dict[int, str] | None = None, sources: bool = False) -> set[int]:
     """No source, filenames, digests, raw scanner fields or inherited merge environment."""
     indices = sorted(proven if investigation is None else investigation)
     if not 1 <= len(indices) <= MAX_VOTES:
         raise ValueError("Invalid vote count")
     nonce = os.urandom(16).hex()
     decision = "REPEAT" if investigation is None else "SYNTHETIC"
+    if sources:
+        decision = "CONFIRM"
     unresolved = {h["location"] for i, h in enumerate(hits) if i not in proven}
     evidence = []
     for n, i in enumerate(indices, 1):
@@ -265,6 +333,17 @@ def review(hits: list[dict], proven: dict[int, Proof], unique_fields: Callable,
             "insertion above a unique identical sample with matching rule, columns and count. "
             "Vote SYNTHETIC only for these proofs if sufficient for a run-only rescan. "
             "Vote BLOCK for all other findings, commit restrictions or uncertainty. "
+        )
+    if sources:
+        prompt = (
+            "Review pinned redacted source evidence without tools. The guard independently verified "
+            "the exact incoming commit, ancestor, unchanged regular blob, reviewed SHA-256, path, "
+            "rule, coordinates and single occurrence. checkpoint-sentinel is a simulated activity "
+            "record using a reserved test domain, a dummy marker and a non-disclosure assertion. "
+            "incoming-only is an identical previously reviewed test literal in a helper that could "
+            "log inherited values. It is eligible ONLY for the incoming snapshot scan. Never allow "
+            "that helper in a candidate. Vote CONFIRM only for sufficient evidence within these "
+            "limits for one run. Vote BLOCK if uncertain. No vote authorizes a merge. "
         )
     prompt += "Return the request ID and one vote per ID.\n" + json.dumps({"request": nonce, "evidence": evidence})
     with tempfile.TemporaryDirectory(prefix="artex-fixture-vote-") as tmp:

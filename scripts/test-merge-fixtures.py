@@ -537,6 +537,126 @@ def check_incoming(tip: str) -> None:
                             print("Reviewed", event["reviewed"], "blocked", event["count"], flush=True)
 
 
+class SourceReview(unittest.TestCase):
+    def setUp(self) -> None:
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        self.enterContext(patch.dict(os.environ, MERGE_SCRATCH=str(Path.cwd())))
+        self.enterContext(redirect_stderr(StringIO()))
+        self.enterContext(patch("runpy.run_path", return_value=FIXTURES))
+        self.tip = FIXTURES["SOURCE_TIP"]
+        self.cp = FIXTURES["CHECKPOINT_PATH"]
+        self.env = FIXTURES["ENV_PATH"]
+        self.origins = {self.cp: FIXTURES["CHECKPOINT_ORIGIN"], self.env: FIXTURES["ENV_ORIGIN"]}
+        self.bodies = {self.cp: b"synthetic checkpoint\n", self.env: b"synthetic helper\n"}
+        self.blobs = {self.cp: BASE, self.env: TIP}
+        for name, body in self.bodies.items():
+            path = Path("candidate") / name
+            path.parent.mkdir(parents=True)
+            path.write_bytes(body)
+        self.enterContext(patch.dict(FIXTURES["source_evidence"].__globals__,
+                                    CHECKPOINT_SHA=digest(self.bodies[self.cp])))
+        self.checkpoint = hit(File="candidate/" + self.cp, RuleID="curl-auth-user",
+                              StartLine=163, StartColumn=49, EndLine=163, EndColumn=77)
+        self.helper = hit(File="candidate/" + self.env, StartLine=57, StartColumn=5,
+                          EndLine=57, EndColumn=41)
+        restricted = {(self.origins[self.env], self.env, digest(self.bodies[self.env])):
+                      {("generic-api-key", 57, 5, 57, 41): 1}}
+        self.events = []
+        self.scanner = Mock(return_value=[self.checkpoint, self.helper])
+        self.enterContext(patch.dict(SCAN.__globals__, REVIEWED_MATCHES={self.env: (digest(BEFORE), {})},
+                                    REVIEWED_VERSIONS={}, INCOMING_ONLY=restricted, gitleaks_scan=self.scanner,
+                                    record=lambda event, **fields: self.events.append(dict(event=event, **fields))))
+        self.decisions = ["CONFIRM", "CONFIRM"]
+        self.cli = self.enterContext(patch("subprocess.run", side_effect=self.vote))
+
+    def read(self, *args: str) -> bytes:
+        if args[0] == "merge-base":
+            return args[1].encode()
+        if args[0] == "ls-tree":
+            name = args[-1]
+            if args[2] not in (self.tip, self.origins[name]):
+                return b""
+            return f"100644 blob {self.blobs[name]} 20\t{name}\0".encode()
+        if args[0] == "cat-file":
+            return self.bodies[self.cp if args[-1] == BASE else self.env]
+        raise AssertionError("Unexpected Git read")
+
+    def vote(self, argv, **options) -> None:
+        prompt = options["input"].decode()
+        self.assertTrue(prompt.startswith("Review pinned redacted source"))
+        for private in (self.cp, self.env, self.tip, "PRIVATE_CANARY", FIXTURES["CHECKPOINT_ID"]):
+            self.assertNotIn(private, prompt)
+        msg = json.loads(prompt.splitlines()[-1])
+        votes = [{"id": item["id"], "decision": self.decisions[n]} for n, item in enumerate(msg["evidence"])]
+        (options["cwd"] / "vote.json").write_text(json.dumps({"request": msg["request"], "votes": votes}))
+
+    def incoming(self) -> str:
+        return SCAN("incoming", incoming_commit=self.tip, review=(BASE, self.read), investigate=True)
+
+    def test_helper_never_transfers_even_with_both_confirmed(self) -> None:
+        receipt = self.incoming()
+        self.assertTrue(receipt.startswith(self.tip + ":"))
+        self.cli.assert_called_once()
+        self.assertEqual(self.scanner.call_count, 2)
+        path = Path("fixture-receipt")
+        path.write_text(receipt)
+        path.chmod(0o600)
+        for phase in ("candidate", "conflicted", "review", "final", "offline"):
+            with self.assertRaises(STOP):
+                SCAN(phase)
+        self.scanner.return_value = [self.checkpoint]
+        SCAN("candidate")
+        with self.assertRaises(STOP):
+            SCAN("offline")
+        (Path("candidate") / self.cp).write_bytes(b"changed\n")
+        with self.assertRaises(STOP):
+            SCAN("candidate")
+        self.assertNotIn(self.cp, str(self.events))
+
+    def test_helper_alone_issues_no_receipt(self) -> None:
+        self.scanner.return_value = [self.helper]
+        self.assertEqual(self.incoming(), "")
+        self.assertEqual(self.events[-1]["reviewed"], 1)
+
+    def test_overlapping_proofs_cannot_reopen_a_vote(self) -> None:
+        with patch.dict(FIXTURES, prove=Mock(return_value={0: FIXTURES["Proof"](BASE, True)})):
+            with self.assertRaises(STOP):
+                self.incoming()
+        self.cli.assert_not_called()
+        self.scanner.assert_called_once()
+
+    def test_wrong_tip_path_rule_positions_duplicates_or_history_are_ineligible(self) -> None:
+        def eligible(rows, tip=self.tip, read=self.read):
+            return FIXTURES["source_evidence"]([GUARD["leak_location"](x) for x in rows], rows, read,
+                                               tip, SCAN.__globals__["INCOMING_ONLY"])
+        self.assertEqual(set(eligible([self.checkpoint, self.helper])), {0, 1})
+        self.assertFalse(eligible([self.checkpoint, self.helper], tip=BASE))
+        for item in (self.checkpoint, self.helper):
+            self.assertFalse(eligible([item, item]))
+            for key, value in (("File", item["File"].removeprefix("candidate/")), ("RuleID", "other"),
+                               ("StartLine", 1), ("EndColumn", 1), ("StartColumn", True)):
+                self.assertFalse(eligible([dict(item, **{key: value})]))
+            for denied in ("ls-tree", "merge-base", "cat-file"):
+                self.assertFalse(eligible([item], read=lambda *a: b"" if a[0] == denied else self.read(*a)))
+
+    def test_block_is_final_and_old_vote_type_is_invalid(self) -> None:
+        for decision in ("BLOCK", "SYNTHETIC"):
+            self.decisions[1] = decision
+            with self.assertRaises(STOP):
+                self.incoming()
+        self.assertEqual(self.cli.call_count, 2)
+        self.assertEqual(self.scanner.call_count, 3)
+
+    def test_mutation_during_rescan_stops(self) -> None:
+        def change():
+            if self.scanner.call_count == 2:
+                (Path("candidate") / self.env).write_bytes(b"other\n")
+            return [self.helper]
+        self.scanner.side_effect = change
+        with self.assertRaisesRegex(STOP, "rescan changed"):
+            self.incoming()
+
+
 class TestLiveHarness(unittest.TestCase):
     def test_live_new_checks_both_cli_decisions_and_rescans(self) -> None:
         real_run = subprocess.run
