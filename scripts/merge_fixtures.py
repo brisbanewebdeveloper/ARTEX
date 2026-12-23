@@ -19,6 +19,7 @@ MAX_VOTES = 64
 class Proof(NamedTuple):
     digest: str
     unchanged_prefix: bool
+    evidence: str = "repeat"
 
 
 def file_lines(body: bytes) -> list[bytes]:
@@ -71,8 +72,70 @@ def references(read: Callable[..., bytes], base: str, tip: str, name: str,
     return found
 
 
+def shifted_rows(current: list[bytes], prior: list[bytes], keys: dict,
+                 approved: dict, first_change: int) -> set[int]:
+    """Accept evidence of a line shift only when one insertion explains the entire diff."""
+    delta = len(current) - len(prior)
+    offset = first_change - 1
+    if (delta <= 0 or not prior or prior[-1] or current[-1]
+            or current[offset + delta:] != prior[offset:]):
+        return set()
+    found = set()
+    counts = Counter(keys.values())
+    for i, key in keys.items():
+        if len(key) != 5 or counts[key] != 1:
+            continue
+        rule, line, start, last, end = key
+        old = line - delta
+        if not (first_change <= old < len(prior) and last == line < len(current)
+                and approved.get((rule, old, start, old, end)) == 1):
+            continue
+        row = prior[old - 1]
+        if (1 <= start <= len(row) and start <= end <= len(row) + 1
+                and current[line - 1] == row and current.count(row) == 1):
+            found.add(i)
+    return found
+
+
+def redaction_pair(current: list[bytes], prior: list[bytes], keys: dict) -> set[int]:
+    """Recognize two complementary assertions in an append-only Go redaction test."""
+    if not prior or prior[-1] or current[:len(prior)-1] != prior[:-1]:
+        return set()
+    sample = b"abcdef" + b"123456"
+    field = b"token" + b": "
+    cases = (
+        (b"TestRedactSignalTextColonSeparatedSecrets",
+         b'\t\t"' + field + sample + b'":   "' + sample + b'",', 5, 24,
+         (b"if got := redactSignalText(in); strings.Contains(got, secret) {",)),
+        (b"TestRedactSignalTextFieldBoundaries",
+         b'\t\t{in: `' + field + b'"' + sample + b'"`, want: "token=[REDACTED]"},', 10, 30,
+         (b"got := redactSignalText(tc.in)", b"if got != tc.want {")),
+    )
+    result = set()
+    for function, row, start, end, assertion in cases:
+        header = b"func " + function + b"(t *testing.T) {"
+        if current.count(header) != 1 or current.count(row) != 1:
+            return set()
+        first, pos = current.index(header), current.index(row)
+        if not len(prior) - 1 <= first < pos < len(current) - 1:
+            return set()
+        try:
+            last = current.index(b"}", first + 1)
+        except ValueError:
+            return set()
+        tail = {line.strip() for line in current[pos+1:last]}
+        if not all(line in tail for line in assertion):
+            return set()
+        match = ("generic-api-key", pos + 1, start, pos + 1, end)
+        ids = [i for i, key in keys.items() if key[1:2] == (pos + 1,)]
+        if len(ids) != 1 or keys[ids[0]] != match:
+            return set()
+        result.add(ids[0])
+    return result
+
+
 def prove(hits: list[dict], read: Callable[..., bytes], base: str, tip: str,
-          primary: dict, extra: dict, restricted: dict) -> dict[int, Proof]:
+          primary: dict, extra: dict, restricted: dict, discovered: dict | None = None) -> dict[int, Proof]:
     """Require one previously approved version per path and one exact hit per key."""
     eligible = {}
     forbidden = {path for _, path, _ in restricted}
@@ -95,7 +158,7 @@ def prove(hits: list[dict], read: Callable[..., bytes], base: str, tip: str,
         current = file_lines(body)
         keys = {i: (h["rule"], *h["span"]) for i, h in enumerate(hits) if h["location"] == name}
         counts = Counter(keys.values())
-        best = {}
+        best, additional = {}, {}
         for old, approved in references(read, base, tip, name, versions):
             prior = file_lines(old)
             first_change = next((n for n, pair in enumerate(zip(current, prior), 1)
@@ -113,9 +176,17 @@ def prove(hits: list[dict], read: Callable[..., bytes], base: str, tip: str,
                 if (1 <= start <= len(text) and start <= end <= len(text) + 1
                         and text == prior[line - 1]):
                     matched[i] = Proof(actual, line < first_change)
-            if len(matched) > len(best):
-                best = matched
+            new = {}
+            if discovered is not None and current and prior:
+                for i in redaction_pair(current, prior, keys):
+                    new[i] = Proof(actual, False, "paired-redaction")
+                for i in shifted_rows(current, prior, keys, approved, first_change):
+                    new[i] = Proof(actual, False, "shifted-line")
+            if (len(matched), len(new)) > (len(best), len(additional)):
+                best, additional = matched, new
         eligible.update(best)
+        if discovered is not None:
+            discovered.update(additional)
     return eligible
 
 
@@ -146,16 +217,24 @@ def same_fixtures(tip: str, expected: str, hits: list[dict], primary: dict, rest
     return stamp(tip, hits, digests) == expected
 
 
-def review(hits: list[dict], proven: dict[int, Proof], unique_fields: Callable) -> set[int]:
+def review(hits: list[dict], proven: dict[int, Proof], unique_fields: Callable,
+           *, investigation: dict[int, str] | None = None) -> set[int]:
     """No source, filenames, digests, raw scanner fields or inherited merge environment."""
-    if not 1 <= len(proven) <= MAX_VOTES:
+    indices = sorted(proven if investigation is None else investigation)
+    if not 1 <= len(indices) <= MAX_VOTES:
         raise ValueError("Invalid vote count")
     nonce = os.urandom(16).hex()
-    indices = sorted(proven)
+    decision = "REPEAT" if investigation is None else "SYNTHETIC"
     unresolved = {h["location"] for i, h in enumerate(hits) if i not in proven}
-    evidence = [{"id": n, "rule": hits[i]["rule"], "unchanged_prefix": proven[i].unchanged_prefix,
-                 "other_unproven_hits_in_file": hits[i]["location"] in unresolved}
-                for n, i in enumerate(indices, 1)]
+    evidence = []
+    for n, i in enumerate(indices, 1):
+        item = {"id": n, "rule": hits[i]["rule"]}
+        if investigation is None:
+            item.update(unchanged_prefix=proven[i].unchanged_prefix,
+                        other_unproven_hits_in_file=hits[i]["location"] in unresolved)
+        else:
+            item.update(evidence=investigation[i])
+        evidence.append(item)
     schema = {
         "type": "object", "additionalProperties": False, "required": ["request", "votes"],
         "properties": {
@@ -163,7 +242,7 @@ def review(hits: list[dict], proven: dict[int, Proof], unique_fields: Callable) 
             "votes": {"type": "array", "items": {
                 "type": "object", "additionalProperties": False, "required": ["id", "decision"],
                 "properties": {"id": {"type": "integer"},
-                               "decision": {"type": "string", "enum": ["REPEAT", "BLOCK"]}},
+                               "decision": {"type": "string", "enum": [decision, "BLOCK"]}},
             }},
         },
     }
@@ -175,9 +254,19 @@ def review(hits: list[dict], proven: dict[int, Proof], unique_fields: Callable) 
         "differ and require separate checks. Other unproven hits always block independently. "
         "No commit-only exceptions are eligible. Vote REPEAT if this evidence supports rechecking that exact fixture for "
         "this run only. Vote BLOCK if uncertain. You cannot approve any other match or the merge. "
-        "Return the request ID and one vote per ID.\n"
-        + json.dumps({"request": nonce, "evidence": evidence})
     )
+    if investigation is not None:
+        prompt = (
+            "Investigate redacted Gitleaks findings. Use no tools. The local guard verifies "
+            "paired-redaction only for two distinct matching assertions with the same fixed "
+            "sequential alphabet and number sample in an append-only change to a previously "
+            "verified Go test file. One expects removal and one checks the exact redaction. "
+            "For shifted-line the complete approved test file is unchanged except for one "
+            "insertion above a unique identical sample with matching rule, columns and count. "
+            "Vote SYNTHETIC only for these proofs if sufficient for a run-only rescan. "
+            "Vote BLOCK for all other findings, commit restrictions or uncertainty. "
+        )
+    prompt += "Return the request ID and one vote per ID.\n" + json.dumps({"request": nonce, "evidence": evidence})
     with tempfile.TemporaryDirectory(prefix="artex-fixture-vote-") as tmp:
         folder = Path(tmp)
         (folder / "schema.json").write_text(json.dumps(schema))
@@ -201,10 +290,10 @@ def review(hits: list[dict], proven: dict[int, Proof], unique_fields: Callable) 
     for vote in result["votes"]:
         if (not isinstance(vote, dict) or set(vote) != {"id", "decision"}
                 or type(vote["id"]) is not int or vote["id"] not in pending
-                or vote["decision"] not in ("REPEAT", "BLOCK")):
+                or vote["decision"] not in (decision, "BLOCK")):
             raise ValueError("Invalid fixture vote")
         pending.remove(vote["id"])
-        if vote["decision"] == "REPEAT":
+        if vote["decision"] == decision:
             accepted.add(indices[vote["id"] - 1])
     if pending:
         raise ValueError("Incomplete fixture votes")

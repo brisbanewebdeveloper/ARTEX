@@ -613,20 +613,54 @@ def scan_identity(leaks: list[dict]) -> Counter:
 
 
 def incoming_fixtures(helper: dict, findings: list[dict], leaks: list[dict], tip: str,
-                      base: str, read: Callable[..., bytes]) -> str:
+                      base: str, read: Callable[..., bytes], investigate: bool = False) -> str:
     """Only trust locally proven occurrences agreed by Codex and independently rescanned."""
+    discovered = {}
     try:
-        proven = helper["prove"](findings, read, base, tip, REVIEWED_MATCHES, REVIEWED_VERSIONS, INCOMING_ONLY)
+        proven = helper["prove"](findings, read, base, tip, REVIEWED_MATCHES, REVIEWED_VERSIONS,
+                                 INCOMING_ONLY, discovered if investigate else None)
     except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
         record("fixture-review", result="reference-failed", eligible=0, confirmed=0)
         return ""
-    if not proven or len(proven) > helper["MAX_VOTES"]:
-        record("fixture-review", result="limit" if proven else "no-proof", eligible=len(proven), confirmed=0)
+    if len(findings) > helper["MAX_VOTES"]:
+        record("fixture-review", result="limit", eligible=len(proven), confirmed=0)
         return ""
-    print(f"Gitleaks found {len(findings)} unreviewed. Asking Codex CLI about "
-          f"{len(proven)} verified fixture repeats using redacted evidence.", file=sys.stderr)
+    agreed = set()
     try:
-        agreed = helper["review"](findings, proven, unique_fields)
+        if proven:
+            print(f"Gitleaks found {len(findings)} unreviewed. Asking Codex CLI to check "
+                  f"{len(proven)} repeated fixture matches.", file=sys.stderr)
+            agreed = helper["review"](findings, proven, unique_fields)
+        if investigate and len(proven) < len(findings):
+            # A refusal on an existing repeat is final. Never submit it for a second vote.
+            restricted = {name for _, name, _ in INCOMING_ONLY}
+            evidence = {}
+            for i, hit in enumerate(findings):
+                if i in proven:
+                    continue
+                if i in discovered:
+                    evidence[i] = discovered[i].evidence
+                elif hit["location"] in restricted:
+                    evidence[i] = "commit-restricted"
+                elif hit["location"] not in REVIEWED_MATCHES:
+                    evidence[i] = "unknown-source"
+                else:
+                    evidence[i] = "insufficient-proof"
+            print(f"Codex CLI investigating {len(evidence)} additional redacted findings.", file=sys.stderr)
+            votes = helper["review"](findings, discovered, unique_fields, investigation=evidence)
+            # Both complementary assertions must agree. A model cannot expand eligibility.
+            confirmed = {i for i in votes if evidence[i] == "shifted-line"}
+            paired = {i for i in discovered if evidence[i] == "paired-redaction"}
+            for name in {findings[i]["location"] for i in paired}:
+                pair = {i for i in paired if findings[i]["location"] == name}
+                if len(pair) == 2 and pair <= votes:
+                    confirmed.update(pair)
+            record("fixture-investigation", count=len(evidence), eligible=len(discovered),
+                   confirmed=len(confirmed), decisions=[
+                       dict(**findings[i], evidence=reason, decision="rescan" if i in confirmed else "hold")
+                       for i, reason in evidence.items()])
+            agreed.update(confirmed)
+            proven.update(discovered)
     except (KeyError, ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError) as error:
         reason = "codex-failed" if isinstance(error, (OSError, subprocess.SubprocessError)) else "invalid-vote"
         record("fixture-review", result=reason, eligible=len(proven), confirmed=0)
@@ -651,7 +685,7 @@ def incoming_fixtures(helper: dict, findings: list[dict], leaks: list[dict], tip
     record("fixture-review", result="rechecked", eligible=len(proven), confirmed=len(agreed),
            locations=accepted)
     findings[:] = [hit for i, hit in enumerate(findings) if i not in agreed]
-    print(f"Isolated Gitleaks rescan verified {len(agreed)} repeats for this run. "
+    print(f"Isolated Gitleaks rescan verified {len(agreed)} fixture matches for this run. "
           f"{len(findings)} unreviewed remain.", file=sys.stderr)
     return tip + ":" + stamp if not findings else ""
 
@@ -669,7 +703,7 @@ def worker_receipt() -> str:
 
 
 def secrets(phase: str = "candidate", *, incoming_commit: str | None = None,
-            review: tuple[str, Callable[..., bytes]] | None = None) -> str:
+            review: tuple[str, Callable[..., bytes]] | None = None, investigate: bool = False) -> str:
     leaks = gitleaks_scan()
     findings = []
     blocked = unreviewed_count(leaks, findings=findings,
@@ -681,7 +715,7 @@ def secrets(phase: str = "candidate", *, incoming_commit: str | None = None,
     if blocked and ((phase == "incoming" and review and incoming_commit) or receipt):
         helper = runpy.run_path(str(Path(__file__).resolve().with_name("merge_fixtures.py")))
         if phase == "incoming":
-            issued = incoming_fixtures(helper, findings, leaks, incoming_commit, *review)
+            issued = incoming_fixtures(helper, findings, leaks, incoming_commit, *review, investigate)
         elif re.fullmatch("[0-9a-f]{40}:[0-9a-f]{64}", receipt):
             tip, stamp = receipt.split(":")
             if helper["same_fixtures"](tip, stamp, findings, REVIEWED_MATCHES, INCOMING_ONLY):
@@ -907,7 +941,8 @@ def scan_files(paths, phase: str = "offline"):
     return len(ids)
 
 
-def snapshot_scan(root: Path, revision: str, *, incoming: bool, review_base: str = "") -> int:
+def snapshot_scan(root: Path, revision: str, *, incoming: bool, review_base: str = "",
+                  investigate: bool = False) -> int:
     """Read committed blobs without checkout filters, hooks or network fetches."""
     def read(*args, **streams):
         return subprocess.run(
@@ -958,7 +993,8 @@ def snapshot_scan(root: Path, revision: str, *, incoming: bool, review_base: str
             if review_base:
                 def read_local(*args: str) -> bytes:
                     return read(*args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-                print(secrets("incoming", incoming_commit=commit, review=(review_base, read_local)))
+                print(secrets("incoming", incoming_commit=commit, review=(review_base, read_local),
+                              investigate=investigate))
             else:
                 secrets("incoming", incoming_commit=commit)
             return 0
@@ -1203,6 +1239,8 @@ def review_queue(events: list[dict]) -> dict:
                 result.update(blocked_matches=event["locations"], reason="credential-review")
             else:
                 result["blocked_matches"] = []
+        elif kind == "fixture-investigation":
+            result["fixture_investigation"] = event["decisions"]
         elif kind == "fixture-review":
             result.setdefault("fixture_reviews", []).append(event)
             if event["result"] == "rescan":
@@ -1232,7 +1270,7 @@ def export_reports(path):
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     queue = review_queue(events)
     (directory / "blockers.json").write_text(json.dumps(queue, indent=2) + "\n")
-    groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review"],
+    groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review", "fixture-investigation"],
               "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot", "host-review-required"],
@@ -1264,9 +1302,14 @@ def export_reports(path):
         elif kind in ("mode", "base", "incoming", "conflict", "resolution", "phase", "failure", "preflight", "repair", "checkpoint",
                       "repair-result", "approved", "blocked", "applied", "pushed"):
             lines.append(f"- {kind} — {event['value']}")
+        elif kind == "fixture-investigation":
+            lines.append(f"- Codex investigation — {event['count']} additional findings, "
+                         f"{event['confirmed']} eligible for rescan")
+            for hit in event["decisions"]:
+                lines.append(f"  - {hit['location']} {hit['span']} — {hit['evidence']} — {hit['decision']}")
         elif kind == "fixture-review":
             lines.append(f"- Codex fixture review — {event['result']}, {event['confirmed']} of "
-                         f"{event['eligible']} proven repeats (this run only)")
+                         f"{event['eligible']} proven fixture matches (this run only)")
             for hit in event.get("locations", []):
                 span = ":".join(map(str, hit["span"]))
                 lines.append(f"  - Rechecked {hit['rule']} at `{hit['location']}` {span}")
@@ -1332,8 +1375,8 @@ if __name__ == "__main__":
                 print("Scanner caches and isolated tool startup checks passed. No repository scan or merge performed.")
         elif task == "verdict":
             verdict(*params)
-        elif task in ("incoming", "incoming-review"):
-            if task == "incoming-review" and (len(params) != 2 or os.environ.get("MERGE_SCRATCH") != str(Path.cwd())):
+        elif task in ("incoming", "incoming-review", "incoming-investigate"):
+            if task != "incoming" and (len(params) != 2 or os.environ.get("MERGE_SCRATCH") != str(Path.cwd())):
                 raise ValueError("Missing incoming review pins or worker")
             if len(params) == 2:
                 tip, base = params
@@ -1344,7 +1387,8 @@ if __name__ == "__main__":
                 record("host-review-preview", commit=tip, ancestor=ancestor,
                        paths=[fingerprint(os.fsdecode(p)) for p in paths])
             snapshot_scan(Path.cwd() / "candidate", params[0], incoming=True,
-                          review_base=params[1] if task == "incoming-review" else "")
+                          review_base=params[1] if task != "incoming" else "",
+                          investigate=task == "incoming-investigate")
         elif task == "conflicts":
             inventory_conflicts()
             secrets("conflicted")

@@ -124,6 +124,18 @@ cat > codex <<'MOCK'
 set -eu
 [[ $* == *"--sandbox read-only"* ]]
 prompt=$(cat)
+if [[ $prompt == 'Investigate redacted Gitleaks findings.'* ]]; then
+  [[ -z ${MERGE_LOG-} && ! -e candidate && ! -e .git && $prompt != *CANARY* ]]
+  echo investigate >> "$(dirname "$0")/calls"
+  while [[ $1 != --output-last-message ]]; do shift; done
+  python3 -I -c '
+import json, sys
+msg = json.loads(sys.stdin.read().splitlines()[-1])
+assert msg["evidence"] == [{"id":1, "rule":"generic-api-key","evidence":"unknown-source"}]
+print(json.dumps({"request":msg["request"],"votes":[{"id":1,"decision":"SYNTHETIC"}]}))
+' <<< "$prompt" > "$2"
+  exit 0
+fi
 if [[ $prompt == Perform* ]]; then [[ $* == *"--output-schema"* ]]; fi
 if [[ $prompt == 'Review redacted Gitleaks fixture evidence.'* ]]; then
   [[ $* == *"--output-schema schema.json"* && $* == *"features.shell_tool=false"* ]]
@@ -365,6 +377,8 @@ if RESULT=incoming_leak ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
 grep -q 'Gitleaks blocked incoming with 1 unreviewed' ../log
 summary=$(sed -n 's/^Review summary //p' ../log)
 grep -q 'generic-api-key at .* 2:3:2:24' "$summary"
+grep -q 'unknown-source — hold' "$summary"
+test "$(grep -c '^investigate$' ../calls)" = 1
 if grep -Eq 'Task:|Perform a fresh' ../calls || grep -q 'Automatic merge' ../log; then exit 1; fi
 if grep -rEq 'PRIVATE_CANARY|SENSITIVE_CANARY' ../log .git/merge-reports; then exit 1; fi
 test "$refs" = "$(git show-ref)"

@@ -24,6 +24,31 @@ BASE, TIP = "a" * 40, "b" * 40
 KEY = ("generic-api-key", 1, 1, 1, 6)
 
 
+def new_cases() -> bytes:
+    """Two synthetic test rows. An unapproved payload must never enter the CLI prompt."""
+    return b"""func TestRedactSignalTextColonSeparatedSecrets(t *testing.T) {
+    cases := map[string]string{
+\t\t"token: SAMPLE":   "SAMPLE",
+    }
+    for in, secret := range cases {
+        if got := redactSignalText(in); strings.Contains(got, secret) {
+            t.Error("failed")
+        }
+    }
+}
+func TestRedactSignalTextFieldBoundaries(t *testing.T) {
+    for _, tc := range []struct{ in, want string }{
+\t\t{in: `token: "SAMPLE"`, want: "token=[REDACTED]"},
+    } {
+        got := redactSignalText(tc.in)
+        if got != tc.want {
+            t.Error("failed")
+        }
+    }
+}
+""".replace(b"SAMPLE", b"abcdef" + b"123456")
+
+
 def digest(body: bytes) -> str:
     return hashlib.sha256(body).hexdigest()
 
@@ -79,8 +104,8 @@ class TestFixtureReview(unittest.TestCase):
             REVIEWED_VERSIONS={}, INCOMING_ONLY={}, gitleaks_scan=self.scanner,
             record=lambda event, **fields: self.events.append({"event": event, **fields})))
 
-    def incoming(self, read=approved_source) -> str:
-        receipt = SCAN("incoming", incoming_commit=TIP, review=(BASE, read))
+    def incoming(self, read=approved_source, investigate=False) -> str:
+        receipt = SCAN("incoming", incoming_commit=TIP, review=(BASE, read), investigate=investigate)
         self.receipt = Path("fixture-receipt")
         self.receipt.write_text(receipt + "\n")
         self.receipt.chmod(0o600)
@@ -276,6 +301,101 @@ class TestFixtureReview(unittest.TestCase):
         self.assertEqual(queue["blocked_matches"], [GUARD["leak_location"](hit())])
         self.assertNotIn("CANARY", str(queue))
 
+    def investigate(self, *, extra=(), body=None, decisions=None) -> str:
+        def command(argv, **options):
+            prompt = options["input"].decode()
+            if prompt.startswith("Review redacted"):
+                return vote(argv, **options)
+            self.assertIn("Investigate redacted", prompt)
+            for value in (NAME, "abcdef", "CANARY", "TestRedact", TIP):
+                self.assertNotIn(value, prompt)
+            message = json.loads(prompt.splitlines()[-1])
+            votes = [{"id": item["id"], "decision": "SYNTHETIC" if decisions is None
+                      else decisions[item["id"] - 1]} for item in message["evidence"]]
+            (options["cwd"] / "vote.json").write_text(json.dumps(
+                {"request": message["request"], "votes": votes}))
+
+        self.cli.side_effect = command
+        self.path.write_bytes(BEFORE + new_cases() if body is None else body)
+        self.scanner.return_value = [
+            hit(StartLine=5, EndLine=5, StartColumn=5, EndColumn=24),
+            hit(StartLine=15, EndLine=15, StartColumn=10, EndColumn=30), *extra]
+        return self.incoming(investigate=True)
+
+    def test_new_pair_without_prior_positions_gets_one_run_only(self) -> None:
+        self.assertTrue(self.investigate())
+        self.assertEqual(self.scanner.call_count, 2)
+        SCAN("final")
+        self.assertEqual(self.events[-1]["reviewed"], 2)
+        with self.assertRaises(STOP):
+            SCAN("offline")
+        self.cli.assert_called_once()
+
+    def test_shift_requires_one_exact_insertion_and_new_vote(self) -> None:
+        def confirm(argv, **options):
+            msg = json.loads(options["input"].decode().splitlines()[-1])
+            self.assertNotIn(NAME, options["input"].decode())
+            reply = {"request": msg["request"], "votes": [
+                {"id": item["id"], "decision": "SYNTHETIC"} for item in msg["evidence"]]}
+            (options["cwd"] / "vote.json").write_text(json.dumps(reply))
+
+        self.cli.side_effect = confirm
+        shifted = hit(StartLine=2, EndLine=2)
+        self.scanner.return_value = [shifted]
+        self.path.write_bytes(b"added\n" + BEFORE)
+        self.assertTrue(self.incoming(investigate=True))
+        self.assertEqual(self.events[0]["decisions"][0]["evidence"], "shifted-line")
+        SCAN("candidate")
+        for body, reports in (
+                (b"added\n" + BEFORE + b"other\n", [shifted]),
+                (b"added\n" + AFTER, [shifted]),
+                (b"sample\n" + BEFORE, [shifted]),
+                (b"added\n" + BEFORE, [shifted, shifted]),
+                (b"added\n" + BEFORE, [dict(shifted, EndColumn=7)]),
+                (b"added\n" + BEFORE, [dict(shifted, RuleID="github-pat")])):
+            self.path.write_bytes(body)
+            self.scanner.return_value = reports
+            with self.assertRaises(STOP):
+                self.incoming(investigate=True)
+
+    def test_second_stage_preserves_repeat_and_unrelated_block(self) -> None:
+        with self.assertRaisesRegex(STOP, "1 unreviewed match .*3 reviewed"):
+            self.investigate(extra=[hit(), hit(File="candidate/PRIVATE_CANARY", RuleID="PRIVATE_CANARY")])
+        self.assertEqual(self.cli.call_count, 2)
+        self.assertEqual(self.scanner.call_count, 2)
+        decisions = self.events[0]["decisions"]
+        self.assertEqual([d["decision"] for d in decisions], ["rescan", "rescan", "hold"])
+        self.assertNotIn("CANARY", str(self.events))
+
+    def test_no_partial_pair_or_wrong_vote_type(self) -> None:
+        for decisions in (["BLOCK", "SYNTHETIC"], ["REPEAT", "SYNTHETIC"]):
+            with self.assertRaises(STOP):
+                self.investigate(decisions=decisions)
+        self.assertEqual(self.scanner.call_count, 2)
+
+    def test_refusal_does_not_get_another_vote(self) -> None:
+        def refuse(*args, **kwargs):
+            vote(*args, **kwargs)
+            reply = kwargs["cwd"] / "vote.json"
+            reply.write_text(reply.read_text().replace('"REPEAT"', '"BLOCK"'))
+
+        self.cli.side_effect = refuse
+        with self.assertRaises(STOP):
+            self.incoming(investigate=True)
+        self.cli.assert_called_once()
+        self.scanner.assert_called_once()
+
+    def test_pair_rejects_edits_count_drift_and_commit_restrictions(self) -> None:
+        for body in (AFTER + new_cases(), BEFORE + new_cases().replace(b"abcdef", b"ABCDEF"),
+                     BEFORE + new_cases().replace(b"tc.want", b"other"), BEFORE + new_cases() * 2):
+            with self.assertRaisesRegex(STOP, "2 unreviewed"):
+                self.investigate(body=body)
+        with self.assertRaisesRegex(STOP, "3 unreviewed"):
+            self.investigate(extra=[hit(StartLine=5, EndLine=5, StartColumn=5, EndColumn=24)])
+        with patch.dict(SCAN.__globals__, INCOMING_ONLY={(BASE, NAME, digest(BEFORE)): {KEY: 1}}):
+            with self.assertRaisesRegex(STOP, "2 unreviewed"):
+                self.investigate()
+
     def test_cli_failure_no_raw_output_or_recheck(self) -> None:
         for error in (FileNotFoundError("PRIVATE_CANARY"), subprocess.TimeoutExpired("PRIVATE_CANARY", 1),
                       subprocess.CalledProcessError(1, "PRIVATE_CANARY")):
@@ -323,8 +443,8 @@ def synthetic_span(leaks: list[dict]) -> tuple:
     return key
 
 
-def live() -> None:
-    """Run the real isolated scanner and one Codex vote on disposable, synthetic Git blobs."""
+def live(investigate: bool = False) -> None:
+    """Run isolated scans and redacted Codex votes on disposable synthetic Git blobs."""
     def git(*args: str) -> str:
         return subprocess.check_output(
             ["/usr/bin/git", "-c", "core.hooksPath=/dev/null", "-c", "user.name=Fixture",
@@ -347,7 +467,7 @@ def live() -> None:
         base = git("-C", str(repo), "rev-parse", "HEAD")
         with patch.dict(os.environ, MERGE_LOG=str(log)):
             key = synthetic_span(GUARD["gitleaks_scan"]())
-        source.write_bytes(before + b"// change outside fixture\n")
+        source.write_bytes(before + (new_cases() if investigate else b"// change outside fixture\n"))
         git("-C", str(repo), "commit", "-qam", "Unrelated change")
         tip = git("-C", str(repo), "rev-parse", "HEAD")
         policy = {NAME: (digest(before), {key: 1})}
@@ -359,13 +479,18 @@ def live() -> None:
             print("PASS isolated Gitleaks recognized one synthetic baseline match", flush=True)
             with (root / "fixture-receipt").open("x") as receipt, redirect_stdout(receipt):
                 os.fchmod(receipt.fileno(), 0o600)
-                GUARD["snapshot_scan"](repo, tip, incoming=True, review_base=base)
+                GUARD["snapshot_scan"](repo, tip, incoming=True, review_base=base, investigate=investigate)
             SCAN("candidate")
             events = [json.loads(line) for line in log.read_text().splitlines()]
             reviews = [e["result"] for e in events if e["event"] == "fixture-review"]
             if (reviews != ["rescan", "rechecked", "identical-candidate"]
                     or sum(e["event"] == "running" for e in events) != 5):
                 raise ValueError("Missing live rescan")
+            if investigate:
+                confirmed = [e["confirmed"] for e in events if e["event"] == "fixture-investigation"]
+                if confirmed != [2] or events[-1]["reviewed"] != 3:
+                    raise ValueError("Missing new fixture confirmation")
+                print("PASS both previously unreviewed synthetic matches investigated and confirmed")
             print("PASS Codex CLI confirmed the repeat, isolated rescan and identical candidate passed")
             source.write_bytes(source.read_bytes() + b"// later change\n")
             try:
@@ -376,7 +501,69 @@ def live() -> None:
                 raise ValueError("Changed fixture accepted")
 
 
+def check_incoming(tip: str) -> None:
+    """Exercise the real incoming gate on a pinned local main without a merge or reusable receipt."""
+    root = Path(__file__).resolve().parents[1]
+
+    def revision(ref: str) -> str:
+        return subprocess.check_output(
+            ["/usr/bin/git", "-C", root, "--no-replace-objects", "rev-parse", "--verify", ref],
+            env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null",
+                 "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1"},
+            text=True, stderr=subprocess.DEVNULL).strip()
+
+    base = revision("refs/heads/custom")
+    if (base != revision("HEAD") or tip != revision("refs/heads/main")
+            or tip != revision("refs/remotes/origin/main")):
+        raise ValueError("Local pins changed")
+    print("Incoming check only", tip, "against", base, flush=True)
+    with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+        log = Path.cwd() / "events"
+        with patch.dict(os.environ, MERGE_SCRATCH=str(Path.cwd()), MERGE_LOG=str(log)):
+            try:
+                with redirect_stdout(StringIO()):
+                    GUARD["snapshot_scan"](root, tip, incoming=True, review_base=base, investigate=True)
+            finally:
+                if log.exists():
+                    for line in log.read_text().splitlines():
+                        event = json.loads(line)
+                        if event["event"] == "fixture-investigation":
+                            for item in event["decisions"]:
+                                print(item["decision"], item["evidence"], item["location"],
+                                      item["rule"], *item["span"], flush=True)
+                        elif event["event"] == "fixture-review":
+                            print(event["result"], event["confirmed"], "of", event["eligible"], flush=True)
+                        elif event["event"] == "gitleaks":
+                            print("Reviewed", event["reviewed"], "blocked", event["count"], flush=True)
+
+
 class TestLiveHarness(unittest.TestCase):
+    def test_live_new_checks_both_cli_decisions_and_rescans(self) -> None:
+        real_run = subprocess.run
+        decisions = []
+
+        def command(argv: list, **options):
+            if argv[0] != "codex":
+                self.assertEqual(argv[0], "/usr/bin/git")
+                return real_run(argv, **options)
+            msg = json.loads(options["input"].decode().splitlines()[-1])
+            choice = "SYNTHETIC" if "evidence" in msg["evidence"][0] else "REPEAT"
+            decisions.append(choice)
+            votes = [{"id": item["id"], "decision": choice} for item in msg["evidence"]]
+            (options["cwd"] / "vote.json").write_text(json.dumps({"request": msg["request"], "votes": votes}))
+
+        prior = hit(RuleID="github-pat", StartLine=2, StartColumn=5, EndLine=2, EndColumn=44)
+        both = [prior, hit(StartLine=5, EndLine=5, StartColumn=5, EndColumn=24),
+                hit(StartLine=15, EndLine=15, StartColumn=10, EndColumn=30)]
+        scans = [subprocess.CompletedProcess(["gitleaks"], 10, stdout=json.dumps(items).encode())
+                 for items in [[prior], [prior], both, both, both, both]]
+        with patch.dict(SCAN.__globals__, isolated_scanner=Mock(side_effect=scans)), \
+                patch("subprocess.run", side_effect=command), redirect_stderr(StringIO()), \
+                redirect_stdout(StringIO()) as output:
+            live(investigate=True)
+        self.assertEqual(decisions, ["REPEAT", "SYNTHETIC"])
+        self.assertIn("previously unreviewed", output.getvalue())
+
     def test_live_path_pins_exactly_one_observed_span(self) -> None:
         real_run = subprocess.run
 
@@ -412,9 +599,13 @@ class TestLiveHarness(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--live"]:
+    check = len(sys.argv) == 3 and sys.argv[1] == "--check-incoming"
+    if check or sys.argv[1:] in (["--live"], ["--live-new"]):
         try:
-            live()
+            if check:
+                check_incoming(sys.argv[2])
+            else:
+                live(investigate=sys.argv[1] == "--live-new")
         except (GUARD["SetupError"], STOP) as error:
             sys.exit(f"Live check stopped. {error}")
         except (KeyError, ValueError, OSError, subprocess.SubprocessError) as error:

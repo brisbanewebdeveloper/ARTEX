@@ -4,7 +4,7 @@
 # Normal mode updates the GitHub fork and local main BEFORE security review.
 # --push controls only publication of custom. Requires authenticated gh and Codex.
 # Text conflicts and by default up to five defensive fixes are attempted automatically.
-# Codex may confirm locally proven test fixture repeats for this run only.
+# Codex investigates redacted findings. Only locally proven fixtures can clear this run.
 # Any ambiguity, failed validation or missing approval stops the custom merge.
 set -euo pipefail
 umask 077
@@ -173,7 +173,7 @@ main(){
     event stage incoming
     if [[ -z $restored ]]; then save_progress incoming; fi
     # The supervisor allocates fresh private scratch for every run, including resumes.
-    (cd "$scratch" && python3 -I "$guard" incoming-review "$tip" "$base") > "$scratch/fixture-receipt"
+    (cd "$scratch" && python3 -I "$guard" incoming-investigate "$tip" "$base") > "$scratch/fixture-receipt"
   fi
   if [[ -n $restored && $restored != conflicts && $restored != incoming ]]; then
     (
