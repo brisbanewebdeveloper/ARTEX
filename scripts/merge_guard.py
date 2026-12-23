@@ -1,5 +1,7 @@
 """Trusted side of merge.sh. Never import or execute modules from the candidate."""
 import ast
+from collections import Counter
+from collections.abc import Callable
 import contextlib
 import errno
 import fcntl
@@ -11,6 +13,7 @@ import re
 from pathlib import Path
 import runpy
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -527,7 +530,7 @@ REPORT_RULES = {key[0] for _, entries in REVIEWED_MATCHES.values() for key in en
 def leak_location(leak: dict) -> dict:
     """Never copy match text, arbitrary rule IDs or incoming filenames into reports."""
     name = leak["File"].removeprefix("candidate/")
-    known = name in REVIEWED_MATCHES or name == "scripts/merge_guard.py"
+    known = leak["File"] == "candidate/" + name and (name in REVIEWED_MATCHES or name == "scripts/merge_guard.py")
     rule = leak.get("RuleID")
     span = [leak.get(k) for k in ("StartLine", "StartColumn", "EndLine", "EndColumn")]
     return {
@@ -584,7 +587,7 @@ def review_hint(hit: dict) -> str:
     return "unclassified"
 
 
-def secrets(phase: str = "candidate", *, incoming_commit: str | None = None) -> None:
+def gitleaks_scan() -> list[dict]:
     # Force built-in rules, even if the incoming checkout contains allowlists.
     Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
     Path("empty.ignore").write_text("")
@@ -594,9 +597,97 @@ def secrets(phase: str = "candidate", *, incoming_commit: str | None = None) -> 
                      allowed=(0, 10))
     if bool(array(leaks)) != (code == 10):
         raise ValueError("Inconsistent Gitleaks result")
+    return leaks
+
+
+def scan_identity(leaks: list[dict]) -> Counter:
+    """Reject drift between the original and repeat scans, including extra copies."""
+    keys = Counter()
+    for item in leaks:
+        span = tuple(item[k] for k in ("StartLine", "StartColumn", "EndLine", "EndColumn"))
+        if (not isinstance(item["File"], str) or not isinstance(item["RuleID"], str)
+                or any(type(n) is not int or n < 1 for n in span)):
+            raise ValueError("Invalid Gitleaks location")
+        keys[(item["File"], item["RuleID"], *span)] += 1
+    return keys
+
+
+def incoming_fixtures(helper: dict, findings: list[dict], leaks: list[dict], tip: str,
+                      base: str, read: Callable[..., bytes]) -> str:
+    """Only trust locally proven occurrences agreed by Codex and independently rescanned."""
+    try:
+        proven = helper["prove"](findings, read, base, tip, REVIEWED_MATCHES, REVIEWED_VERSIONS, INCOMING_ONLY)
+    except (KeyError, ValueError, TypeError, OSError, subprocess.SubprocessError):
+        record("fixture-review", result="reference-failed", eligible=0, confirmed=0)
+        return ""
+    if not proven or len(proven) > helper["MAX_VOTES"]:
+        record("fixture-review", result="limit" if proven else "no-proof", eligible=len(proven), confirmed=0)
+        return ""
+    print(f"Gitleaks found {len(findings)} unreviewed. Asking Codex CLI about "
+          f"{len(proven)} verified fixture repeats using redacted evidence.", file=sys.stderr)
+    try:
+        agreed = helper["review"](findings, proven, unique_fields)
+    except (KeyError, ValueError, TypeError, OSError, RecursionError, subprocess.SubprocessError) as error:
+        reason = "codex-failed" if isinstance(error, (OSError, subprocess.SubprocessError)) else "invalid-vote"
+        record("fixture-review", result=reason, eligible=len(proven), confirmed=0)
+        print(f"Fixture review stopped ({reason}). No repeat exceptions granted.", file=sys.stderr)
+        return ""
+    if not agreed:
+        record("fixture-review", result="declined", eligible=len(proven), confirmed=0)
+        return ""
+    # Keep the first scan's redacted locations available if the rescan fails or times out.
+    record("fixture-review", result="rescan", eligible=len(proven), confirmed=len(agreed),
+           pending=findings.copy())
+    again = gitleaks_scan()
+    checked = []
+    unreviewed_count(again, findings=checked, incoming_commit=tip)
+    accepted = [hit for i, hit in enumerate(findings) if i in agreed]
+    stamp = helper["stamp"](tip, findings, {i: proven[i].digest for i in agreed})
+    if (scan_identity(leaks) != scan_identity(again)
+            or Counter(map(json.dumps, checked)) != Counter(map(json.dumps, findings))
+            or not helper["same_fixtures"](tip, stamp, accepted, REVIEWED_MATCHES, INCOMING_ONLY)):
+        record("fixture-review", result="rescan-mismatch", eligible=len(proven), confirmed=0)
+        raise ReviewStop("Gitleaks fixture rescan changed. No repeat exceptions granted.")
+    record("fixture-review", result="rechecked", eligible=len(proven), confirmed=len(agreed),
+           locations=accepted)
+    findings[:] = [hit for i, hit in enumerate(findings) if i not in agreed]
+    print(f"Isolated Gitleaks rescan verified {len(agreed)} repeats for this run. "
+          f"{len(findings)} unreviewed remain.", file=sys.stderr)
+    return tip + ":" + stamp if not findings else ""
+
+
+def worker_receipt() -> str:
+    """Only the supervisor's private scratch may contain this run's receipt."""
+    source = Path("fixture-receipt")
+    if os.environ.get("MERGE_SCRATCH") != str(Path.cwd()) or not source.exists():
+        return ""
+    info = source.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_nlink != 1
+            or info.st_uid != os.geteuid() or info.st_size > 106):
+        return ""
+    return source.read_text("ascii").strip()
+
+
+def secrets(phase: str = "candidate", *, incoming_commit: str | None = None,
+            review: tuple[str, Callable[..., bytes]] | None = None) -> str:
+    leaks = gitleaks_scan()
     findings = []
     blocked = unreviewed_count(leaks, findings=findings,
                                incoming_commit=incoming_commit if phase == "incoming" else None)
+    issued = ""
+    receipt = ""
+    if blocked and phase in ("conflicted", "candidate", "review", "final"):
+        receipt = worker_receipt()
+    if blocked and ((phase == "incoming" and review and incoming_commit) or receipt):
+        helper = runpy.run_path(str(Path(__file__).resolve().with_name("merge_fixtures.py")))
+        if phase == "incoming":
+            issued = incoming_fixtures(helper, findings, leaks, incoming_commit, *review)
+        elif re.fullmatch("[0-9a-f]{40}:[0-9a-f]{64}", receipt):
+            tip, stamp = receipt.split(":")
+            if helper["same_fixtures"](tip, stamp, findings, REVIEWED_MATCHES, INCOMING_ONLY):
+                record("fixture-review", result="identical-" + phase, eligible=blocked, confirmed=blocked)
+                findings.clear()
+        blocked = len(findings)
     reviewed = len(leaks) - blocked
     if blocked:
         if phase == "incoming":
@@ -611,6 +702,7 @@ def secrets(phase: str = "candidate", *, incoming_commit: str | None = None) -> 
                          f"match{'es' if blocked != 1 else ''} ({reviewed} reviewed). "
                          "Review the redacted locations before retrying.")
     record("gitleaks", phase=phase, result="passed", count=0, reviewed=reviewed)
+    return issued
 
 
 def protected_paths(base: str, head: str, *, staged: bool = False) -> list[bytes]:
@@ -815,7 +907,7 @@ def scan_files(paths, phase: str = "offline"):
     return len(ids)
 
 
-def snapshot_scan(root: Path, revision: str, *, incoming: bool) -> int:
+def snapshot_scan(root: Path, revision: str, *, incoming: bool, review_base: str = "") -> int:
     """Read committed blobs without checkout filters, hooks or network fetches."""
     def read(*args, **streams):
         return subprocess.run(
@@ -863,7 +955,12 @@ def snapshot_scan(root: Path, revision: str, *, incoming: bool) -> int:
                 if blobs.read(1) != b"\n":
                     raise ValueError("Truncated blob")
         if incoming:
-            secrets("incoming", incoming_commit=commit)
+            if review_base:
+                def read_local(*args: str) -> bytes:
+                    return read(*args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                print(secrets("incoming", incoming_commit=commit, review=(review_base, read_local)))
+            else:
+                secrets("incoming", incoming_commit=commit)
             return 0
         count = scan_files(paths)
         for event in Path("events").read_text().splitlines():
@@ -1101,8 +1198,15 @@ def review_queue(events: list[dict]) -> dict:
             result["incoming_paths"] = event["paths"]
         elif kind == "host-review-required":
             result.update(protected_paths=event["paths"], reason="host-review")
-        elif kind == "gitleaks" and event["result"] == "blocked":
-            result.update(blocked_matches=event["locations"], reason="credential-review")
+        elif kind == "gitleaks":
+            if event["result"] == "blocked":
+                result.update(blocked_matches=event["locations"], reason="credential-review")
+            else:
+                result["blocked_matches"] = []
+        elif kind == "fixture-review":
+            result.setdefault("fixture_reviews", []).append(event)
+            if event["result"] == "rescan":
+                result["blocked_matches"] = event["pending"]
         elif kind == "validation":
             result["validation"].append(event)
             if event["value"] != "json-normalized":
@@ -1128,7 +1232,7 @@ def export_reports(path):
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     queue = review_queue(events)
     (directory / "blockers.json").write_text(json.dumps(queue, indent=2) + "\n")
-    groups = {"findings": ["codex", "scanners", "gitleaks"],
+    groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review"],
               "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot", "host-review-required"],
@@ -1160,6 +1264,12 @@ def export_reports(path):
         elif kind in ("mode", "base", "incoming", "conflict", "resolution", "phase", "failure", "preflight", "repair", "checkpoint",
                       "repair-result", "approved", "blocked", "applied", "pushed"):
             lines.append(f"- {kind} — {event['value']}")
+        elif kind == "fixture-review":
+            lines.append(f"- Codex fixture review — {event['result']}, {event['confirmed']} of "
+                         f"{event['eligible']} proven repeats (this run only)")
+            for hit in event.get("locations", []):
+                span = ":".join(map(str, hit["span"]))
+                lines.append(f"  - Rechecked {hit['rule']} at `{hit['location']}` {span}")
         elif kind == "gitleaks":
             lines.append(f"- Gitleaks ({event['phase']}) — {event['result']}, "
                          f"{event['count']} unreviewed, {event['reviewed']} reviewed")
@@ -1222,7 +1332,9 @@ if __name__ == "__main__":
                 print("Scanner caches and isolated tool startup checks passed. No repository scan or merge performed.")
         elif task == "verdict":
             verdict(*params)
-        elif task == "incoming":
+        elif task in ("incoming", "incoming-review"):
+            if task == "incoming-review" and (len(params) != 2 or os.environ.get("MERGE_SCRATCH") != str(Path.cwd())):
+                raise ValueError("Missing incoming review pins or worker")
             if len(params) == 2:
                 tip, base = params
                 if not all(re.fullmatch("[0-9a-f]{40}", oid) for oid in params):
@@ -1231,7 +1343,8 @@ if __name__ == "__main__":
                 paths = protected_paths(ancestor, tip)
                 record("host-review-preview", commit=tip, ancestor=ancestor,
                        paths=[fingerprint(os.fsdecode(p)) for p in paths])
-            snapshot_scan(Path.cwd() / "candidate", params[0], incoming=True)
+            snapshot_scan(Path.cwd() / "candidate", params[0], incoming=True,
+                          review_base=params[1] if task == "incoming-review" else "")
         elif task == "conflicts":
             inventory_conflicts()
             secrets("conflicted")

@@ -34,7 +34,7 @@ authorise a later run. Each run checks its own candidate.
 
 Run `./merge.sh` once. Git attempts the merge in a disposable clone. Eligible text conflicts go to the read-only resolver. The trusted worker checks the proposed edits, stages them and verifies the result. During review, an eligible defensive repair triggers a new verification round. Each round starts with fresh scans. The review and final passes must both approve the same commit. A final refusal, unsafe repair, repeated tree, lack of progress or exhausted budget stops the run.
 
-The scanner wrapper retries timeouts and transient operating-system errors (`EAGAIN` and `ETXTBSY`) at most twice, waiting one then two seconds within the overall deadline. Each attempt uses the original scanner isolation. Findings, permission failures and malformed results receive no automatic scanner retry.
+The scanner wrapper retries timeouts and transient operating-system errors (`EAGAIN` and `ETXTBSY`) at most twice, waiting one then two seconds within the overall deadline. Each attempt uses the original scanner isolation. Permission failures and malformed results stop the review. The only extra Gitleaks scan for a finding is the [verified fixture check](#repeated-gitleaks-fixtures).
 
 Normal mode saves one private checkpoint under the checkout’s Git directory at `artex-merge.pause`. Treat it as private source material. The `incoming` checkpoint pins both parents before the incoming scan. A `conflicts` checkpoint recreates the merge from those parents. After the initial Git, shell and Gitleaks checks pass, the `candidate` checkpoint includes a Git bundle. Partial edits, raw model replies and approvals are never restored. An interruption can lose work since the last completed checkpoint. Audit and dry-run modes remain disposable.
 
@@ -45,6 +45,21 @@ If reviewing a finding requires a separate local commit, use `./merge.sh --resta
 Before committing a fresh candidate, the worker checks for secret matches and can normalize newly added lines of unprotected UTF-8 JSON files up to 1 MiB. This is limited to trailing horizontal whitespace and one extra comma before a closing bracket or brace when parsing then succeeds. It repeats Git, shell and secret checks. Ambiguous syntax, protected changes, conflict markers and other whitespace violations still require review.
 
 Use `./merge.sh --abort` to retire a valid checkpoint before starting over. This does not undo a completed GitHub sync or a local fast-forward. If the checkpoint fails integrity or ownership checks, stop and inspect the private state. Successful local integration retires the checkpoint automatically.
+
+### Repeated Gitleaks fixtures
+
+When the incoming scan flags a previously approved Go test sample in a changed file, `./merge.sh` can recheck it automatically. A proven repeat needs no human reread of the file. Normal runs, dry runs and resumes use the same process.
+
+1. The guard looks for a previously approved whole-file SHA-256 at the pinned custom base or in the last 16 changes to that path in the incoming history. It reads local Git blobs without fetching or executing them. For each file it uses one approved version. Only a single occurrence with the exact test path, rule, coordinates and byte-identical complete line qualifies. The check is limited to regular, non-executable UTF-8 `_test.go` files up to 1 MiB with LF line endings.
+2. If any matches qualify, the guard asks Codex CLI for one structured decision per match in a separate temporary directory. The prompt contains the verification criteria, a fresh request ID, numbered items and known rule IDs. Two flags indicate whether earlier lines are identical and whether the file has other unproven hits. It omits source, values, paths, commit IDs and file hashes. Shell tools, web search and subagents are disabled for this call. A missing, malformed or stale reply grants nothing. More than 64 eligible matches stops automatic review.
+3. If Codex confirms any repeats, the guard reruns isolated Gitleaks with the same rules. The entire set of rule IDs, paths, spans and counts must agree across scans. The guard also rechecks each confirmed file's new SHA-256. New matches, changed lines, duplicates, uncertain decisions and commit-restricted fixtures stay blocked, even in a file with confirmed repeats.
+4. Only a clean incoming result can produce a receipt in private scratch. Subsequent conflict, candidate, review and final scans still run. They can recognize only the same set of confirmed matches with identical whole-file hashes in that run. The receipt is bound to the incoming commit and fresh scratch directory. It never enters a checkpoint, Git or the approval tables. A resume starts over.
+
+Look for **Codex fixture review** in `summary.md`. The `rechecked` entries show the matches verified for this run. The Gitleaks result and `blocked_matches` in `blockers.json` show what still needs investigation. Resolve a new or changed credential separately before retrying. If the review failed, check the Codex CLI and local history. An inaccessible reference or failed rescan cannot clear a finding.
+
+Run-only decisions do not apply to standalone offline checks or a later preflight on `custom`. Those checks can still block a changed fixture after integration. A permanent exception requires a separate reviewed policy change.
+
+Run `python3 -IB scripts/test-merge-fixtures.py` for synthetic regressions. The optional `--live` mode uses an isolated scanner and one signed-in Codex CLI request on a disposable synthetic example. It requires no GitHub access, merge, build or installation.
 
 ## Deployment hold
 
@@ -251,7 +266,7 @@ cannot guarantee later API availability or permission to sync.
 ## Where a merge can stop
 
 1. Once the incoming commit is pinned, the guard reads its committed files into a separate temporary directory without running checkout filters. It scans that snapshot with isolated Gitleaks before Git attempts the disposable merge. This step also applies to previews that bring in new history. An already integrated tip needs no incoming scan.
-2. An unreviewed incoming match stops the run before conflict resolution. Review the exact incoming version. An approval for a combined file applies only to that combined version. A different snapshot can produce a different count.
+2. The guard checks for [repeated fixtures](#repeated-gitleaks-fixtures). Any remaining unreviewed incoming match stops the run before conflict resolution. An approval for a combined file applies only to that combined version. A different snapshot can produce a different count.
 3. When Git reports conflicts, the guard inventories the unmerged index before attempting resolution. Structural conflicts, mode disagreements and unsupported paths require manual review. The conflicted working tree must pass Gitleaks before the resolver can propose edits.
 4. The guard rescans the candidate after the merge or resolution, before committing it in the temporary clone. Protected changes still stop for separate manual review. The report identifies the candidate commit, tree and affected path fingerprints. Normal mode retains the last checkpoint on failure. There is no approval override.
 5. Eligible candidates must still pass both independent reviews. A stopped run leaves local `custom` unchanged. Check the reported stage before retrying. A conflict in the temporary clone needs no `git merge --abort` in the source checkout.
@@ -259,8 +274,9 @@ cannot guarantee later API availability or permission to sync.
 ## Decisions and limits
 
 - The incoming scan of `a313d6eb` has one additional approval for the leading-equals fixture at `server/envseal_linux_test.go:57`. `INCOMING_ONLY` binds it to the full incoming commit, file digest, path, rule, coordinates and count. The upstream helper can log inherited values on failure. Its file version remains blocked in conflicted trees, resolved candidates and offline checks. Keep the isolated helper from `custom`. A different incoming commit requires fresh review.
-- Gitleaks scans the working files before Codex receives a candidate. New or
-  unreviewed matches stop review. The trusted checkout's `REVIEWED_MATCHES`
+- Gitleaks scans the working files before Codex receives a candidate. The
+  earlier fixture vote receives redacted evidence only. Any unreviewed
+  matches stop review. The trusted checkout's `REVIEWED_MATCHES`
   table in `scripts/merge_guard.py` covers specific test fixtures and a public
   Git revision. For a path already in that table, `REVIEWED_VERSIONS` can
   record another manually reviewed version without retiring the original.
@@ -268,8 +284,9 @@ cannot guarantee later API availability or permission to sync.
   count limits. Each entry requires the exact path, SHA-256 of the whole file,
   rule, start and end coordinates, and a per-scan count limit. Any file change
   invalidates that file's exceptions. Reports count reviewed and blocked hits
-  separately. Only update the table after manually confirming each match and
-  reviewing the complete file. Never automatically refresh these hashes.
+  separately. Keep permanent table updates separate from automatic repeat
+  checks. Verify the provenance and context of every new sample before any
+  permanent change. Never automatically refresh these hashes.
   Investigate and rotate actual credentials separately. This snapshot check
   does not clear secrets from Git history.
 - ShellCheck checks shell scripts at error severity. Trivy checks high and

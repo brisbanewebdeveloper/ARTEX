@@ -8,12 +8,15 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
-cp merge.sh scripts/merge_guard.py scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
+cp merge.sh scripts/merge_guard.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
 mkdir "$temp/scripts"
 cp scripts/merge_review.sh "$temp/scripts/"
 # These shell fixtures simulate scanner exits and reports. Only replace the
 # sandbox in the disposable copy. test-scanner-isolation.py tests real bwrap.
 sed -i '/^def _launch_isolated(/a\    return subprocess.run(command, capture_output=True)' "$temp/merge_guard.py"
+# Register one synthetic, previously reviewed version only in this test copy.
+prior_digest=$(printf 'sample\n' | sha256sum | cut -d' ' -f1)
+sed -i "/^REVIEWED_MATCHES = {/a\    \"example_test.go\": (\"$prior_digest\", {(\"generic-api-key\", 1, 1, 1, 6): 1})," "$temp/merge_guard.py"
 cd "$temp"
 (
   source ./merge.sh
@@ -76,6 +79,11 @@ case "$(basename "$0")" in
   gitleaks)
     while [[ $1 != --report-path ]]; do shift; done
     [[ $2 == - ]]
+    if [[ $RESULT == fixture* ]]; then
+      echo scan >> "$TMPDIR/fixture-scans"
+      echo '[{"File":"candidate/example_test.go","RuleID":"generic-api-key","StartLine":1,"StartColumn":1,"EndLine":1,"EndColumn":6,"Secret":"SENSITIVE_CANARY"}]'
+      exit 10
+    fi
     if { [[ $RESULT == incoming_leak && ! -e candidate/.git ]]; } ||
        { [[ $RESULT == conflict_leak ]] && grep -q '^<<<<<<< ' candidate/file; } ||
        { [[ $RESULT == resolved_leak ]] && [[ $(cat candidate/file) == $'local\nconflicting' ]]; }; then
@@ -117,6 +125,23 @@ set -eu
 [[ $* == *"--sandbox read-only"* ]]
 prompt=$(cat)
 if [[ $prompt == Perform* ]]; then [[ $* == *"--output-schema"* ]]; fi
+if [[ $prompt == 'Review redacted Gitleaks fixture evidence.'* ]]; then
+  [[ $* == *"--output-schema schema.json"* && $* == *"features.shell_tool=false"* ]]
+  [[ $* == *"web_search="* && $* == *"--ignore-user-config"* && $* == *"--ephemeral"* ]]
+  [[ -z ${MERGE_LOG-} && -z ${RESULT-} && -z ${MERGE_SCRATCH-} && ! -e candidate && ! -e .git ]]
+  [[ $prompt != *CANARY* && $prompt != *example_test.go* && $prompt != *sample* ]]
+  root=$(dirname "$0")
+  echo vote >> "$root/calls"
+  while [[ $1 != --output-last-message ]]; do shift; done
+  python3 -I -c '
+import json, sys
+msg = json.loads(sys.stdin.read().splitlines()[-1])
+assert msg["evidence"] == [{"id":1, "rule":"generic-api-key",
+                            "unchanged_prefix":True, "other_unproven_hits_in_file":False}]
+print(json.dumps({"request":msg["request"], "votes":[{"id":1, "decision":sys.argv[1]}]}))
+' "$(cat "$root/vote")" <<< "$prompt" > "$2"
+  exit 0
+fi
 while [[ $1 != --output-last-message ]]; do shift; done
 exec > "$2"
 echo "${prompt%%$'\n'*}" >> "$TMPDIR/calls"
@@ -227,7 +252,8 @@ MOCK
 chmod +x codex gh
 git init -q -b main upstream
 echo base > upstream/file
-git -C upstream add file
+echo sample > upstream/example_test.go
+git -C upstream add file example_test.go
 git -C upstream commit -qm initial
 git clone -q --bare upstream fork
 git clone -q fork local
@@ -240,17 +266,18 @@ git remote set-url origin "$url"
 git remote add upstream "$temp/upstream"
 git switch -qc custom
 mkdir -p scripts
-cp ../merge_guard.py ../merge_checkpoint.py ../scanner_support.py ../compose_policy.py scripts/
+cp ../merge_guard.py ../merge_fixtures.py ../merge_checkpoint.py ../scanner_support.py ../compose_policy.py scripts/
 cp ../scripts/merge_review.sh scripts/
 cp ../merge.sh .
 echo custom > feature
 touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
-git add merge.sh feature scripts/merge_guard.py scripts/merge_checkpoint.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
+git add merge.sh feature scripts/merge_guard.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
 base=$(git rev-parse HEAD)
 original=$(git rev-parse main)
 echo incoming > ../upstream/file
+echo another-line >> ../upstream/example_test.go
 git -C ../upstream commit -qam incoming
 remote(){ git --git-dir=../fork rev-parse "$1"; }
 reject(){
@@ -313,6 +340,26 @@ test ! -e "$temp/unexpected-hook"
 ./merge.sh --dry-run
 test "$refs" = "$(git show-ref)"
 test "$(remote main)" = "$original"
+: > ../calls
+echo REPEAT > ../vote
+RESULT=fixture ./merge.sh --dry-run >../log 2>&1 || { cat ../log; exit 1; }
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q 'rechecked, 1 of 1' "$summary"
+grep -q 'identical-final, 1 of 1' "$summary"
+test "$(grep -c '^vote$' ../calls)" = 1
+test "$(grep -c '^Perform a fresh' ../calls)" = 2
+test "$(wc -l <../fixture-scans)" = 6
+test "$refs" = "$(git show-ref)"
+# The next invocation cannot reuse the accepted decision. A refusal stops before Git.
+echo BLOCK > ../vote
+: > ../calls
+if RESULT=fixture ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
+grep -q 'Gitleaks blocked incoming' ../log
+grep -q 'declined, 0 of 1' "$(sed -n 's/^Review summary //p' ../log)"
+test "$(grep -c '^vote$' ../calls)" = 1
+test "$(wc -l <../fixture-scans)" = 7
+if grep -Eq 'Task:|Perform a fresh' ../calls; then exit 1; fi
+test "$refs" = "$(git show-ref)"
 : > ../calls
 if RESULT=incoming_leak ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
 grep -q 'Gitleaks blocked incoming with 1 unreviewed' ../log
