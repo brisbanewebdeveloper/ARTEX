@@ -776,6 +776,73 @@ def protected_paths(base: str, head: str, *, staged: bool = False) -> list[bytes
     return changed.split(b"\0")[:-1]
 
 
+def crlf_blob(revision: str, name: str) -> tuple[bytes, bytes] | None:
+    """Read a bounded regular UTF-8 blob with exclusively CRLF line endings."""
+    meta, _, path = git("--literal-pathspecs", "ls-tree", "-lz", revision, "--", name).partition(b"\t")
+    if path != name.encode() + b"\0":
+        return None
+    mode, kind, oid, size = meta.split()
+    if mode != b"100644" or kind != b"blob" or int(size) > 1024 * 1024:
+        return None
+    data = git("cat-file", "blob", oid.decode("ascii"))
+    rest = data.replace(b"\r\n", b"")
+    if rest == data or b"\r" in rest or b"\n" in rest or b"\0" in rest:
+        return None
+    data.decode("utf-8")
+    return oid, data
+
+
+def check_crlf(base: str, tip: str) -> None:
+    """Explain every Git diagnostic before accepting an inherited line ending."""
+    report = Path("diff-check")
+    if not 0 < report.stat().st_size <= 1024 * 1024:
+        raise ReviewStop("Whitespace diagnostics require review.")
+    rows = report.read_bytes().split(b"\n")
+    if rows.pop() or not rows:
+        raise ReviewStop("Unexpected Git diagnostic format.")
+    problems = {}
+    for index in range(0, len(rows), 2):
+        match = re.fullmatch(rb"([A-Za-z0-9_./-]+):([1-9][0-9]{0,8}): (.+)", rows[index])
+        if not match:
+            raise ReviewStop("Unresolved whitespace or marker diagnostic.")
+        name = match[1].decode("ascii")
+        number = int(match[2])
+        line = rows[index + 1] if index + 1 < len(rows) else b""
+        if (match[3] != b"trailing whitespace." or not name.endswith((".md", ".py", ".js"))
+                or not line.startswith(b"+") or not line.endswith(b"\r") or line.endswith((b" \r", b"\t\r"))):
+            reason = {b"trailing whitespace.": "whitespace-review",
+                      b"new blank line at EOF.": "blank-eof-review",
+                      b"leftover conflict marker": "marker-review"}.get(match[3], "diff-review")
+            record("validation", value=reason, location=fingerprint(name), line=number)
+            raise ReviewStop("Unresolved whitespace or marker diagnostic.")
+        problems.setdefault(name, []).append((number, line[1:]))
+    if len(problems) > 32:
+        raise ReviewStop("Too many files for automatic line-ending review.")
+    if git("config", "--default", "", "--get", "core.whitespace").strip():
+        raise ReviewStop("Custom whitespace rules require review.")
+    protected = set(protected_paths(base, "", staged=True))
+    for name, diagnostics in problems.items():
+        raw = name.encode()
+        old = crlf_blob(base, name)
+        new = crlf_blob(tip, name)
+        entry = git("--literal-pathspecs", "ls-files", "--stage", "-z", "--", name)
+        attrs = git("check-attr", "--cached", "-z", "whitespace", "--", name)
+        if (raw in protected or not old or not new or old[0] == new[0]
+                or entry != b"100644 " + new[0] + b" 0\t" + raw + b"\0"
+                or attrs != raw + b"\0whitespace\0unspecified\0"):
+            record("validation", value="crlf-review", location=fingerprint(name))
+            raise ReviewStop("Unverified line ending or staged identity.")
+        lines = new[1].split(b"\n")
+        if any(n > len(lines) or lines[n - 1] != line for n, line in diagnostics):
+            raise ReviewStop("Whitespace evidence changed.")
+        # This option applies only to one proven path in this subprocess. Git
+        # still checks spaces before CR, conflict markers and blank lines at EOF.
+        git("--literal-pathspecs", "-c", "core.whitespace=cr-at-eol", "diff",
+            "--cached", "--check", "--no-color", base, "--", name)
+    for name, diagnostics in problems.items():
+        record("validation", value="crlf-verified", location=fingerprint(name), count=len(diagnostics))
+
+
 def repair_json(text: str, added: set[int]) -> str:
     """Only remove insignificant whitespace and a single extra closing comma."""
     lines = text.split("\n")
@@ -1265,7 +1332,7 @@ def review_queue(events: list[dict]) -> dict:
                 result["blocked_matches"] = event["pending"]
         elif kind == "validation":
             result["validation"].append(event)
-            if event["value"] != "json-normalized":
+            if event["value"] not in ("json-normalized", "crlf-verified"):
                 result["reason"] = event["value"]
         elif kind == "conflict-decision" and event["value"] != "patch-validated":
             result["reason"] = event.get("reason", event["value"])
@@ -1341,7 +1408,10 @@ def export_reports(path):
                 lines.append(f"  - {hit['rule']} at `{hit['location']}` {span}{hint}")
         elif kind == "validation":
             where = f" at `{event['location']}`" if "location" in event else ""
-            lines.append(f"- Validation — {event['value']}{where}")
+            if "line" in event:
+                where += f" line {event['line']}"
+            count = f" ({event['count']} lines)" if "count" in event else ""
+            lines.append(f"- Validation — {event['value']}{where}{count}")
         elif kind == "conflict-path":
             lines.append(f"  - {event['kind']} at `{event['location']}`")
         elif kind == "conflict-decision":
@@ -1411,6 +1481,8 @@ if __name__ == "__main__":
         elif task == "conflicts":
             inventory_conflicts()
             secrets("conflicted")
+        elif task == "check-crlf":
+            check_crlf(*params)
         elif task == "prepare-candidate":
             prepare_candidate(*params)
         elif task == "conflict-reply":

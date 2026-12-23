@@ -42,7 +42,11 @@ When the command reports a pause, check the summary and run `./merge.sh --status
 
 If reviewing a finding requires a separate local commit, use `./merge.sh --restart` only after reviewing the new base. It must be a strict descendant of the saved custom commit, with the pinned incoming tip still outstanding. Both main refs must match the saved tip. The script reruns preflight and the incoming scan before attempting a new merge. If main has changed, review the new history before discarding the checkpoint and starting a fresh sync.
 
-Before committing a fresh candidate, the worker checks for secret matches and can normalize newly added lines of unprotected UTF-8 JSON files up to 1 MiB. This is limited to trailing horizontal whitespace and one extra comma before a closing bracket or brace when parsing then succeeds. It repeats Git, shell and secret checks. Ambiguous syntax, protected changes, conflict markers and other whitespace violations still require review.
+Before committing a fresh candidate, the worker checks for secret matches and can normalize newly added lines of unprotected UTF-8 JSON files up to 1 MiB. This is limited to trailing horizontal whitespace and one extra comma before a closing bracket or brace when parsing then succeeds. It repeats Git, shell and secret checks.
+
+If Git flags carriage returns as trailing whitespace, the worker checks each diagnostic against the pinned incoming bytes. Both parents must use consistent CRLF endings in the same regular, non-executable UTF-8 file. Only unprotected `.md`, `.py` and `.js` files up to 1 MiB qualify. The staged blob must exactly match the incoming version. The guard checks at most 32 files and 1 MiB of diagnostics.
+
+For proven paths only, Git repeats its check with `cr-at-eol` for that process. The worker preserves the files and repository settings. The summary records `crlf-verified`, path fingerprints and counts. Mixed endings, actual trailing spaces or tabs, markers, explicit whitespace settings, unverified diagnostics and protected changes still require review.
 
 Use `./merge.sh --abort` to retire a valid checkpoint before starting over. This does not undo a completed GitHub sync or a local fast-forward. If the checkpoint fails integrity or ownership checks, stop and inspect the private state. Successful local integration retires the checkpoint automatically.
 

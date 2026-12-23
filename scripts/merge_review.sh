@@ -147,9 +147,15 @@ resolve_conflicts(){
 }
 
 check_candidate(){
-  local path
-  git diff --cached --check "$base" >"$scratch/diff-check" 2>&1 ||
-    { event validation diff-check; die "Git whitespace or marker check failed. Manual review required."; }
+  local path status=0
+  LC_ALL=C git diff --cached --check --no-color "$base" >"$scratch/diff-check" 2>&1 || status=$?
+  if ((status != 0)); then
+    # Only a Git check diagnostic can qualify. Never retry a Git execution failure.
+    if ((status != 2)) || ! (cd "$scratch" && python3 -I "$guard" check-crlf "$base" "$tip"); then
+      event validation diff-check
+      die "Git whitespace or marker check failed. Manual review required."
+    fi
+  fi
   git diff --quiet || die "Unstaged candidate changes."
   git diff --cached --name-only --diff-filter=AM -z "$base" -- '*.sh' > "$scratch/shell-files"
   while IFS= read -r -d '' path; do

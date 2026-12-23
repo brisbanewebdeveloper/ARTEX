@@ -5,6 +5,7 @@
 # --push controls only publication of custom. Requires authenticated gh and Codex.
 # Text conflicts and by default up to five defensive fixes are attempted automatically.
 # Codex investigates redacted findings. Only locally proven fixtures can clear this run.
+# Validation distinguishes inherited CRLF endings from newly introduced whitespace errors.
 # Any ambiguity, failed validation or missing approval stops the custom merge.
 set -euo pipefail
 umask 077

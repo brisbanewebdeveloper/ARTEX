@@ -8,6 +8,7 @@ export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
+python3 -IB scripts/test-merge-crlf.py
 cp merge.sh scripts/merge_guard.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
 mkdir "$temp/scripts"
 cp scripts/merge_review.sh "$temp/scripts/"
@@ -265,7 +266,8 @@ chmod +x codex gh
 git init -q -b main upstream
 echo base > upstream/file
 echo sample > upstream/example_test.go
-git -C upstream add file example_test.go
+printf 'old\r\n' > upstream/notes.md
+git -C upstream add file example_test.go notes.md
 git -C upstream commit -qm initial
 git clone -q --bare upstream fork
 git clone -q fork local
@@ -623,7 +625,8 @@ test ! -e "$state"
 test "$(cat followup)" = followup
 # A changed base requires an explicit restart. Never reuse the old candidate.
 printf '{"value": 1,}   \n' > ../upstream/sample.json
-git -C ../upstream add sample.json
+printf 'new\r\n' > ../upstream/notes.md
+git -C ../upstream add sample.json notes.md
 git -C ../upstream commit -qm json
 if RESULT=incoming_leak ./merge.sh >../log 2>&1; then exit 1; fi
 if ./merge.sh --restart >../log 2>&1; then exit 1; fi
@@ -636,6 +639,8 @@ SYNC_FAIL=yes RESULT=pass ./merge.sh --restart >../log 2>&1 || { cat ../log; exi
 summary=$(sed -n 's/^Review summary //p' ../log)
 grep -q 'Gitleaks (incoming) .*passed' "$summary"
 grep -q 'json-normalized' "$summary"
+grep -q 'crlf-verified' "$summary"
+cmp notes.md ../upstream/notes.md
 test "$(cat sample.json)" = '{"value": 1}'
 test "$(git rev-parse HEAD^1)" = "$base"
 test "$(git rev-parse HEAD^2)" = "$(remote main)"
