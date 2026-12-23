@@ -105,8 +105,8 @@ def prove(hits: list[dict], read: Callable[..., bytes], base: str, tip: str,
                 if counts[key] != 1 or approved.get(key) != 1:
                     continue
                 _, line, start, last, end = key
-                # A reviewed end column may include the terminating LF. Both
-                # split lines must have that LF, not just equal unterminated text.
+                # Gitleaks can count both columns from the preceding LF. Require
+                # complete LF-terminated lines and the exact reviewed coordinates.
                 if not 1 <= line == last < min(len(current), len(prior)):
                     continue
                 text = current[line - 1]

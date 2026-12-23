@@ -311,6 +311,18 @@ class TestFixtureReview(unittest.TestCase):
         self.assertNotIn("CANARY", str(self.events))
 
 
+def synthetic_span(leaks: list[dict]) -> tuple:
+    """Pin one exact 40-byte span. Some versions count from the preceding LF."""
+    if len(leaks) != 1 or leaks[0].get("File") != "candidate/" + NAME:
+        raise ValueError("Unexpected synthetic match set")
+    location = GUARD["leak_location"](leaks[0])
+    key = (location["rule"], *location["span"])
+    print("Synthetic baseline rule and coordinates", *key, flush=True)
+    if key not in (("github-pat", 2, 4, 2, 43), ("github-pat", 2, 5, 2, 44)):
+        raise ValueError("Unexpected synthetic match span")
+    return key
+
+
 def live() -> None:
     """Run the real isolated scanner and one Codex vote on disposable, synthetic Git blobs."""
     def git(*args: str) -> str:
@@ -333,10 +345,12 @@ def live() -> None:
         git("-C", str(repo), "add", "--", NAME)
         git("-C", str(repo), "commit", "-qm", "Known synthetic line")
         base = git("-C", str(repo), "rev-parse", "HEAD")
+        with patch.dict(os.environ, MERGE_LOG=str(log)):
+            key = synthetic_span(GUARD["gitleaks_scan"]())
         source.write_bytes(before + b"// change outside fixture\n")
         git("-C", str(repo), "commit", "-qam", "Unrelated change")
         tip = git("-C", str(repo), "rev-parse", "HEAD")
-        policy = {NAME: (digest(before), {("github-pat", 2, 4, 2, 43): 1})}
+        policy = {NAME: (digest(before), {key: 1})}
         with patch.dict(os.environ, MERGE_SCRATCH=str(root), MERGE_LOG=str(log)), patch.dict(
                 SCAN.__globals__, REVIEWED_MATCHES=policy, REVIEWED_VERSIONS={}, INCOMING_ONLY={}):
             GUARD["snapshot_scan"](repo, base, incoming=True)
@@ -350,7 +364,7 @@ def live() -> None:
             events = [json.loads(line) for line in log.read_text().splitlines()]
             reviews = [e["result"] for e in events if e["event"] == "fixture-review"]
             if (reviews != ["rescan", "rechecked", "identical-candidate"]
-                    or sum(e["event"] == "running" for e in events) != 4):
+                    or sum(e["event"] == "running" for e in events) != 5):
                 raise ValueError("Missing live rescan")
             print("PASS Codex CLI confirmed the repeat, isolated rescan and identical candidate passed")
             source.write_bytes(source.read_bytes() + b"// later change\n")
@@ -360,6 +374,41 @@ def live() -> None:
                 print("PASS a subsequent file change invalidated the run-only receipt")
             else:
                 raise ValueError("Changed fixture accepted")
+
+
+class TestLiveHarness(unittest.TestCase):
+    def test_live_path_pins_exactly_one_observed_span(self) -> None:
+        real_run = subprocess.run
+
+        def command(argv: list, **options):
+            if argv[0] != "codex":
+                self.assertEqual(argv[0], "/usr/bin/git")
+                return real_run(argv, **options)
+            message = json.loads(options["input"].decode().splitlines()[-1])
+            self.assertEqual(message["evidence"][0]["rule"], "github-pat")
+            reply = {"request": message["request"], "votes": [{"id": 1, "decision": "REPEAT"}]}
+            (options["cwd"] / "vote.json").write_text(json.dumps(reply))
+
+        for start, end in ((4, 43), (5, 44)):
+            match = hit(RuleID="github-pat", StartLine=2, StartColumn=start, EndLine=2, EndColumn=end)
+            scanner = Mock(return_value=subprocess.CompletedProcess(
+                ["gitleaks"], 10, stdout=json.dumps([match]).encode()))
+            with self.subTest(end), patch.dict(SCAN.__globals__, isolated_scanner=scanner), \
+                    patch("subprocess.run", side_effect=command), redirect_stderr(StringIO()), \
+                    redirect_stdout(StringIO()) as output:
+                live()
+                self.assertEqual(scanner.call_count, 6)
+                self.assertIn("PASS a subsequent file change", output.getvalue())
+                self.assertNotIn("CANARY", output.getvalue())
+
+    def test_synthetic_baseline_rejects_changed_identity_and_redacts_unknown_rule(self) -> None:
+        match = hit(RuleID="github-pat", StartLine=2, StartColumn=4, EndLine=2, EndColumn=43)
+        for other in ([], [match, match], [dict(match, RuleID="PRIVATE_CANARY")],
+                      [dict(match, StartColumn=5)], [dict(match, EndColumn=44)], [dict(match, EndColumn=45)],
+                      [dict(match, File="candidate/other_test.go")]):
+            with redirect_stdout(StringIO()) as output, self.assertRaises(ValueError):
+                synthetic_span(other)
+            self.assertNotIn("CANARY", output.getvalue())
 
 
 if __name__ == "__main__":
