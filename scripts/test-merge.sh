@@ -9,6 +9,7 @@ export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=test@example.invalid
 export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
 python3 -IB scripts/test-merge-crlf.py
+python3 -IB scripts/test-merge-recovery.py
 cp merge.sh scripts/merge_guard.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
 mkdir "$temp/scripts"
 cp scripts/merge_review.sh "$temp/scripts/"
@@ -232,6 +233,10 @@ case "$RESULT" in
   combined) if [[ $(cat candidate/feature) == custom ]]; then decision=FIX; fi ;;
   timeout) sleep 10 ;;
   final_block) if [[ $prompt == *"the final pass"* ]]; then decision=BLOCK; fi ;;
+  moved_main)
+    if [[ $prompt == *"the final pass"* ]]; then
+      git -C "$TMPDIR/local" update-ref refs/remotes/origin/main refs/heads/custom
+    fi ;;
   block) decision=BLOCK ;;
   wrong) commit=another-commit ;;
   bad_json) echo 'SENSITIVE_CANARY'; exit 0 ;;
@@ -400,6 +405,10 @@ for sensitive in scripts/test-host-safety.sh deploy/helm/example.yaml .github/wo
   grep -q 'Host-sensitive files changed' ../log
   grep -Fq 'Manual review required for protected paths (1)' "$(sed -n 's/^Review summary //p' ../log)"
   grep -Fq 'Incoming protected paths for review — 1' "$(sed -n 's/^Review summary //p' ../log)"
+  summary=$(sed -n 's/^Review summary //p' ../log)
+  grep -Fq 'Compared with custom — incoming-only 1' "$summary"
+  grep -Fq 'Candidate changes — added 1' "$summary"
+  grep -q '"reason": "host-review"' "${summary%/*}/blockers.json"
   test "$refs" = "$(git show-ref)"
   test "$(remote main)" = "$original"
   git -C ../upstream revert --no-edit HEAD >/dev/null
@@ -453,6 +462,28 @@ cp "$state" ../pins
 ./merge.sh --status >../status
 grep -q 'Paused stage incoming' ../status
 grep -q "$base" ../status
+# A dirty checkout can report the pinned metadata, never resume or sync.
+: > ../calls
+printf 'PRIVATE_CANARY\n' > PRIVATE_CANARY
+if SYNC_FAIL=yes ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Save staged' ../log
+grep -q 'Preliminary protected paths' ../log
+test "$(cat PRIVATE_CANARY)" = PRIVATE_CANARY
+test ! -s ../calls
+if grep -q PRIVATE_CANARY ../log; then exit 1; fi
+cmp "$state" ../pins
+mv PRIVATE_CANARY ../
+for option in --push '--max-iterations 1'; do
+  read -ra args <<< "$option"
+  if ./merge.sh "${args[@]}" >../log 2>&1; then exit 1; fi
+  grep -q 'merge is paused' ../log
+  cmp "$state" ../pins
+done
+test ! -s ../calls
+if SYNC_FAIL=yes RESULT=incoming_leak ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Gitleaks blocked incoming' ../log
+grep -q 'checkpoint — auto-continue' "$(sed -n 's/^Review summary //p' ../log)"
+cmp "$state" ../pins
 if ./merge.sh --resolve >../log 2>&1; then exit 1; fi
 grep -q 'No pending conflicts' ../log
 if SYNC_FAIL=yes RESULT=incoming_leak ./merge.sh --continue >../log 2>&1; then exit 1; fi
@@ -558,18 +589,39 @@ RESULT=block reject 'Review blocked'
 state=.git/artex-merge.pause
 if RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
 test -f "$state"
+cp "$state" ../conflict-pins
+: > ../calls
+if SYNC_FAIL=yes RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Codex declined conflicts' ../log
+test "$(grep -c '^Task: conflicts' ../calls)" = 1
+cmp "$state" ../conflict-pins
+# A new custom commit may not discard conflict or candidate work implicitly.
+advanced=$(git commit-tree -m advanced 'HEAD^{tree}' -p "$base")
+git update-ref refs/heads/custom "$advanced" "$base"
 if ./merge.sh >../log 2>&1; then exit 1; fi
-grep -q 'merge is paused' ../log
+grep -q 'Saved work retained' ../log
+cmp "$state" ../conflict-pins
+git update-ref refs/heads/custom "$base" "$advanced"
 if SYNC_FAIL=yes RESULT=block ./merge.sh --resolve >../log 2>&1; then exit 1; fi
 grep -q 'Review blocked' ../log || { cat ../log; exit 1; }
 if ./merge.sh --resolve >../log 2>&1; then exit 1; fi
 grep -q 'No pending conflicts' ../log
 cp "$state" ../saved
+git update-ref refs/heads/custom "$advanced" "$base"
+if ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Saved work retained' ../log
+cmp "$state" ../saved
+git update-ref refs/heads/custom "$base" "$advanced"
 printf 'damage' >> "$state"
+if ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Checkpoint unavailable or invalid' ../log
 if ./merge.sh --continue >../log 2>&1; then exit 1; fi
 grep -q 'Checkpoint unavailable or invalid' ../log
 cp ../saved "$state"
 git update-ref refs/heads/main "$original"
+if ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Checkpoint branches changed' ../log
+cmp "$state" ../saved
 if ./merge.sh --continue >../log 2>&1; then exit 1; fi
 grep -q 'Checkpoint branches changed' ../log
 git update-ref refs/heads/main "$(remote main)"
@@ -615,15 +667,23 @@ git -C ../upstream commit -qm followup
 if RESULT=final_block ./merge.sh >../log 2>&1; then exit 1; fi
 test -f "$state"
 test "$(git rev-parse HEAD)" = "$base"
+cp "$state" ../before-move
+if SYNC_FAIL=yes RESULT=moved_main ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'Main changed during review' ../log
+grep -q 'failure — main-moved' "$(sed -n 's/^Review summary //p' ../log)"
+test "$(git rev-parse HEAD)" = "$base"
+cmp "$state" ../before-move
+git update-ref refs/remotes/origin/main "$(remote main)" "$base"
 : > ../calls
-SYNC_FAIL=yes RESULT=pass ./merge.sh --continue >../log 2>&1 || { cat ../log; exit 1; }
+SYNC_FAIL=yes RESULT=pass ./merge.sh >../log 2>&1 || { cat ../log; exit 1; }
+grep -q 'checkpoint — auto-continue' "$(sed -n 's/^Review summary //p' ../log)"
 grep -q 'checkpoint — restored' "$(sed -n 's/^Review summary //p' ../log)"
 test "$(grep -c '^Perform a fresh' ../calls)" = 2
 test "$(git rev-parse HEAD^1)" = "$base"
 test "$(git rev-parse HEAD^2)" = "$(remote main)"
 test ! -e "$state"
 test "$(cat followup)" = followup
-# A changed base requires an explicit restart. Never reuse the old candidate.
+# Only an incoming checkpoint can restart automatically on a strict descendant.
 printf '{"value": 1,}   \n' > ../upstream/sample.json
 printf 'new\r\n' > ../upstream/notes.md
 git -C ../upstream add sample.json notes.md
@@ -635,6 +695,24 @@ git commit --allow-empty -qm 'independent review change'
 base=$(git rev-parse HEAD)
 if ./merge.sh --continue >../log 2>&1; then exit 1; fi
 grep -q 'Checkpoint branches changed' ../log
+./merge.sh --status >../status
+grep -q 'Eligible for an incoming restart' ../status
+cp "$state" ../old-pins
+for other in "$(git commit-tree -m divergent 'HEAD^{tree}')" \
+             "$(git commit-tree -m integrated 'HEAD^{tree}' -p HEAD -p main)"; do
+  git update-ref refs/heads/custom "$other" "$base"
+  if ./merge.sh >../log 2>&1; then exit 1; fi
+  grep -Eq 'requires a new descendant|already integrated' ../log
+  cmp "$state" ../old-pins
+  git update-ref refs/heads/custom "$base" "$other"
+done
+if SYNC_FAIL=yes RESULT=incoming_leak ./merge.sh >../log 2>&1; then exit 1; fi
+grep -q 'Gitleaks blocked incoming' ../log
+grep -q 'checkpoint — auto-restart' "$(sed -n 's/^Review summary //p' ../log)"
+./merge.sh --status >../status
+grep -q "Pinned custom $base" ../status
+test "$(git rev-parse HEAD)" = "$base"
+cp ../old-pins "$state"
 SYNC_FAIL=yes RESULT=pass ./merge.sh --restart >../log 2>&1 || { cat ../log; exit 1; }
 summary=$(sed -n 's/^Review summary //p' ../log)
 grep -q 'Gitleaks (incoming) .*passed' "$summary"
@@ -644,6 +722,23 @@ cmp notes.md ../upstream/notes.md
 test "$(cat sample.json)" = '{"value": 1}'
 test "$(git rev-parse HEAD^1)" = "$base"
 test "$(git rev-parse HEAD^2)" = "$(remote main)"
+test ! -e "$state"
+# Auto-restart can finish locally after a fresh scan and two approvals.
+echo approved >> ../upstream/followup
+git -C ../upstream commit -qam 'more incoming work'
+if RESULT=incoming_leak ./merge.sh >../log 2>&1; then exit 1; fi
+git commit --allow-empty -qm 'reviewed fix'
+base=$(git rev-parse HEAD)
+before=$(remote custom)
+: > ../calls
+SYNC_FAIL=yes RESULT=pass ./merge.sh >../log 2>&1 || { cat ../log; exit 1; }
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q 'checkpoint — auto-restart' "$summary"
+grep -q 'Gitleaks (incoming) .*passed' "$summary"
+test "$(grep -c '^Perform a fresh' ../calls)" = 2
+test "$(git rev-parse HEAD^1)" = "$base"
+test "$(git rev-parse HEAD^2)" = "$(remote main)"
+test "$(remote custom)" = "$before"
 test ! -e "$state"
 if grep -rEq 'PRIVATE_CANARY|SENSITIVE_CANARY' .git/merge-reports; then exit 1; fi
 base=$(git rev-parse HEAD)

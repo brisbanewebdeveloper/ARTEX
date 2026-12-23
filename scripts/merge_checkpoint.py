@@ -40,7 +40,7 @@ def save(path: Path, base: str, tip: str, candidate: str) -> None:
         pending.replace(path)
 
 
-def load(path: Path, action: str) -> None:
+def load(path: Path, action: str) -> tuple[str, str, str] | None:
     """Check private ownership and integrity before extracting into new scratch space."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -62,7 +62,7 @@ def load(path: Path, action: str) -> None:
             print("Pinned main", tip)
             if candidate not in PINS_ONLY:
                 print("Saved candidate", candidate)
-            return
+            return base, tip, candidate
         if action == "abort":
             path.unlink()
             return

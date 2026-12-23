@@ -40,9 +40,7 @@ def supervise(args):
         except BlockingIOError:
             sys.exit("Another merge review is active in this checkout.")
         if args == ["--status"]:
-            helper = Path(__file__).with_name("merge_checkpoint.py")
-            return subprocess.call([sys.executable, "-I", helper, "status"],
-                                   env=dict(os.environ, MERGE_CHECKPOINT=str(Path(git_dir) / "artex-merge.pause")))
+            return paused_preview(Path(git_dir) / "artex-merge.pause", report=False)
         return run_worker(args, git_dir)
     finally:
         os.close(lock)
@@ -82,7 +80,7 @@ def run_worker(args: list[str], git_dir: str) -> int:
             print("Merge timed out or interrupted", file=sys.stderr)
     if code and checkpoint.exists():
         record("checkpoint", value="paused")
-        print("Private checkpoint retained. Use ./merge.sh --continue or ./merge.sh --abort.", file=sys.stderr)
+        print("Private checkpoint retained. Inspect ./merge.sh --status before retrying.", file=sys.stderr)
     record("complete", result="passed" if code == 0 else "stopped", exit_code=code)
     export_reports(path)
     return code
@@ -757,7 +755,7 @@ def secrets(phase: str = "candidate", *, incoming_commit: str | None = None,
     return issued
 
 
-def protected_paths(base: str, head: str, *, staged: bool = False) -> list[bytes]:
+def protected_paths(base: str, head: str, *, staged: bool = False, read: Callable = git) -> list[bytes]:
     """Use the same no-renames pathspec for previews and mandatory review."""
     protected = (".github", "deploy", "hardening", "docs/examples", "scripts",
                  "internal/hostguard", "cmd/artex-review", "evidence/exportverify",
@@ -772,8 +770,130 @@ def protected_paths(base: str, head: str, *, staged: bool = False) -> list[bytes
         "npm-shrinkwrap.json", "requirements*.txt", "requirements*.lock",
         "pyproject.toml", "Dockerfile*", "*.dockerfile", "*.dockerignore"))
     revisions = ["--cached", base] if staged else [base, head]
-    changed = git("diff", "--no-renames", "--name-only", "-z", *revisions, "--", *protected)
+    changed = read("diff", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-z",
+                   *revisions, "--", *protected)
     return changed.split(b"\0")[:-1]
+
+
+def review_area(path: bytes) -> str:
+    """Classify already protected paths for reporting only."""
+    root, name = path.split(b"/", 1)[0], path.rsplit(b"/", 1)[-1].lower()
+    if root == b".github":
+        return "github"
+    if root in (b"deploy", b"hardening") or path.startswith(b"docs/examples/"):
+        return "deployment"
+    if root in (b"internal", b"cmd", b"evidence", b"server", b"db"):
+        return "host-boundary"
+    if name.startswith((b"dockerfile", b".env")) or name.endswith((b".dockerfile", b".dockerignore")):
+        return "container-config"
+    if name.startswith((b"go.", b"package", b"npm-", b"requirements", b"pyproject")):
+        return "dependencies"
+    if root == b"scripts" or name.endswith((b".sh", b".bat", b".ps1", b".cmd")):
+        return "scripts"
+    return "host-config"
+
+
+def review_details(base: str, head: str, paths: list[bytes], *, custom: str = "",
+                   read: Callable = git) -> list[dict]:
+    """Compare committed modes and object IDs only. Never grant an approval."""
+    if not paths:
+        return []
+    wanted = set(paths)
+
+    def entries(rev: str) -> dict[bytes, bytes]:
+        result = {}
+        for row in read("ls-tree", "-rz", rev).split(b"\0")[:-1]:
+            meta, path = row.split(b"\t", 1)
+            if path in wanted:
+                result[path] = meta
+        return result
+
+    before, after = entries(base), entries(head)
+    local = entries(custom) if custom else {}
+    details = []
+    for path in paths:
+        old, new = before.get(path), after.get(path)
+        if old == new:
+            raise ValueError("Inconsistent protected path inventory")
+        if old is None:
+            change = "added"
+        elif new is None:
+            change = "deleted"
+        elif old.split()[0] != new.split()[0]:
+            change = "mode-or-type"
+        else:
+            change = "modified"
+        item = dict(location=fingerprint(os.fsdecode(path)), area=review_area(path), change=change)
+        if custom:
+            current = local.get(path)
+            item["comparison"] = ("matches-custom" if current == new else
+                                  "incoming-only" if current == old else "both-changed")
+        details.append(item)
+    return details
+
+
+def incoming_review(base: str, tip: str, *, read: Callable = git, report: bool = True) -> list[dict]:
+    """Preview sensitive changes separately from the mandatory candidate comparison."""
+    ancestor = read("merge-base", base, tip).decode().strip()
+    paths = protected_paths(ancestor, tip, read=read)
+    details = review_details(ancestor, tip, paths, custom=base, read=read)
+    if report:
+        record("host-review-preview", commit=tip, ancestor=ancestor, base=base,
+               paths=[d["location"] for d in details], details=details)
+    return details
+
+
+def review_counts(details: list[dict], field: str) -> str:
+    counts = Counter(d[field] for d in details)
+    return ", ".join(f"{key} {counts[key]}" for key in sorted(counts))
+
+
+def paused_preview(path: Path, *, report: bool) -> int:
+    """Inspect local commit metadata without extracting a bundle or touching private files."""
+    if not os.path.lexists(path):
+        print("No paused merge.")
+        return 0
+    helper = runpy.run_path(str(Path(__file__).with_name("merge_checkpoint.py")))
+    try:
+        saved, tip, stage = helper["load"](path, "status")
+    except (ValueError, OSError, subprocess.SubprocessError):
+        print("Checkpoint unavailable or invalid. Inspect the private merge state.", file=sys.stderr)
+        return 1
+
+    def read(*args: str) -> bytes:
+        return subprocess.check_output(
+            ["/usr/bin/git", "--no-replace-objects", "--no-optional-locks", *args],
+            env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            stderr=subprocess.DEVNULL)
+
+    try:
+        def revision(ref: str) -> str:
+            return read("rev-parse", "--verify", ref + "^{commit}").decode().strip()
+
+        base = revision("refs/heads/custom")
+        if tip != revision("refs/heads/main") or tip != revision("refs/remotes/origin/main"):
+            print("Main refs differ from the checkpoint. Automatic recovery unavailable.")
+            return 0
+        if saved == base:
+            print("Eligible to resume the pinned stage after checkout checks.")
+        else:
+            print("Current custom", base)
+            if stage != "incoming" or read("merge-base", saved, base).strip() != saved.encode():
+                print("Changed base requires manual review. Saved work retained.")
+            elif read("merge-base", tip, base).strip() == tip.encode():
+                print("Incoming commit already integrated. Automatic restart unavailable.")
+            else:
+                print("Eligible for an incoming restart after checkout checks.")
+        details = incoming_review(base, tip, read=read, report=report)
+        print("Preliminary protected paths", len(details))
+        if details:
+            print(review_counts(details, "area"))
+            print(review_counts(details, "comparison"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("Local comparison unavailable. Verify the pinned histories.", file=sys.stderr)
+        return 1
+    return 0
 
 
 def crlf_blob(revision: str, name: str) -> tuple[bytes, bytes] | None:
@@ -928,7 +1048,8 @@ def scan(base, phase):
     changed = protected_paths(base, head)
     if changed:
         record("host-review-required", phase=phase, commit=head, tree=tree,
-               paths=[fingerprint(os.fsdecode(p)) for p in changed])
+               paths=[fingerprint(os.fsdecode(p)) for p in changed],
+               details=review_details(base, head, changed))
         raise ReviewStop("Host-sensitive files changed. Manual review required.")
     record("static-regression", result="passed")
     print(scan_files(paths, phase))
@@ -1317,8 +1438,12 @@ def review_queue(events: list[dict]) -> dict:
             result["reason"] = None
         elif kind == "host-review-preview":
             result["incoming_paths"] = event["paths"]
+            result["incoming_review"] = event.get("details", [])
+            result["incoming_refs"] = {key: event[key] for key in ("base", "ancestor", "commit") if key in event}
         elif kind == "host-review-required":
-            result.update(protected_paths=event["paths"], reason="host-review")
+            result.update(protected_paths=event["paths"], protected_review=event.get("details", []),
+                          reason="host-review")
+            result["candidate_refs"] = {key: event[key] for key in ("commit", "tree") if key in event}
         elif kind == "gitleaks":
             if event["result"] == "blocked":
                 result.update(blocked_matches=event["locations"], reason="credential-review")
@@ -1370,6 +1495,9 @@ def export_reports(path):
     if queue["incoming_paths"]:
         lines.append(f"- Incoming protected paths for review — {len(queue['incoming_paths'])} "
                      "(preliminary, see blockers.json)")
+        if queue["incoming_review"]:
+            lines.append("- Incoming areas — " + review_counts(queue["incoming_review"], "area"))
+            lines.append("- Compared with custom — " + review_counts(queue["incoming_review"], "comparison"))
     for event in events:
         kind = event["event"]
         if kind == "codex":
@@ -1426,6 +1554,9 @@ def export_reports(path):
         elif kind == "host-review-required":
             lines.append(f"- Manual review required for protected paths ({len(event['paths'])}) "
                          f"at commit `{event['commit']}`, tree `{event['tree']}`.")
+            if event.get("details"):
+                lines.append("- Candidate areas — " + review_counts(event["details"], "area"))
+                lines.append("- Candidate changes — " + review_counts(event["details"], "change"))
         elif kind == "check-failed":
             lines.append(f"- {event['stage']} stopped — {event['error']}")
         elif kind in ("static-regression", "cache", "checking-cache", "running"):
@@ -1462,6 +1593,8 @@ if __name__ == "__main__":
                 Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
                 SUPPORT["check_startup"](isolated_scanner, record)
                 print("Scanner caches and isolated tool startup checks passed. No repository scan or merge performed.")
+        elif task == "paused-preview":
+            sys.exit(paused_preview(Path(os.environ["MERGE_CHECKPOINT"]), report=True))
         elif task == "verdict":
             verdict(*params)
         elif task in ("incoming", "incoming-review", "incoming-investigate", "incoming-sources"):
@@ -1471,10 +1604,7 @@ if __name__ == "__main__":
                 tip, base = params
                 if not all(re.fullmatch("[0-9a-f]{40}", oid) for oid in params):
                     raise ValueError("Invalid preview revisions")
-                ancestor = git("merge-base", base, tip).decode().strip()
-                paths = protected_paths(ancestor, tip)
-                record("host-review-preview", commit=tip, ancestor=ancestor,
-                       paths=[fingerprint(os.fsdecode(p)) for p in paths])
+                incoming_review(base, tip)
             snapshot_scan(Path.cwd() / "candidate", params[0], incoming=True,
                           review_base=params[1] if task != "incoming" else "",
                           investigate=task in ("incoming-investigate", "incoming-sources"))

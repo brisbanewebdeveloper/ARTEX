@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Recovery commands: ./merge.sh --status | --continue | --resolve | --restart | --abort
 # ./merge.sh [--check-scanners | --check-codex | --push | --dry-run | --audit-only] [--max-iterations N]
-# Normal mode updates the GitHub fork and local main BEFORE security review.
+# Plain runs recover valid checkpoints first. Only fresh runs sync fork main.
 # --push controls only publication of custom. Requires authenticated gh and Codex.
 # Text conflicts and by default up to five defensive fixes are attempted automatically.
 # Codex investigates redacted findings. Only locally proven fixtures can clear this run.
@@ -13,14 +13,30 @@ cd "$(dirname "${BASH_SOURCE[0]}")"
 die(){ printf 'merge.sh: %s\n' "$*" >&2; exit 1; }
 
 require_clean_custom(){
-  local status
+  local status tracked
   [[ $(git symbolic-ref -q HEAD) == refs/heads/custom ]] || die "Switch to custom first."
   status=$(git status --porcelain --untracked-files=normal)
-  [[ -z $status ]] || die "Save staged, unstaged and untracked changes first."
+  if [[ -n $status ]]; then
+    event failure checkout-dirty
+    # For untracked-only stops, give the operator the pinned tree comparison.
+    # Never copy, stash, ignore or open the untracked files.
+    if [[ ${1:-} == auto ]] && tracked=$(git status --porcelain --untracked-files=no) && [[ -z $tracked ]]; then
+      python3 -I scripts/merge_guard.py paused-preview || echo "Checkpoint preview unavailable." >&2
+    fi
+    die "Save staged, unstaged and untracked changes first. No files were moved."
+  fi
   local marker
   for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply sequencer; do
     [[ ! -e $(git rev-parse --git-path "$marker") ]] || die "Finish the pending Git operation first."
   done
+}
+
+require_pinned_main(){
+  if [[ $(git rev-parse --verify refs/heads/main) != "$1" ||
+        $(git rev-parse --verify refs/remotes/origin/main) != "$1" ]]; then
+    event failure main-moved
+    die "$2"
+  fi
 }
 
 # shellcheck source=scripts/merge_review.sh
@@ -31,6 +47,10 @@ main(){
   local mode=merge limit=5 scratch=$MERGE_SCRATCH
   local resume=no saved_base restored='' saved
   root=$(git rev-parse --show-toplevel)
+  # Only an unqualified invocation can select recovery automatically.
+  if [[ $# == 0 && ( -e $MERGE_CHECKPOINT || -L $MERGE_CHECKPOINT ) ]]; then
+    resume=auto
+  fi
   if [[ ${1:-} == --abort ]]; then
     [[ $# == 1 ]] || die "--abort must be used alone."
     checkpoint abort
@@ -75,20 +95,44 @@ main(){
   [[ $push == no || $mode == merge ]] || die "Cannot push a preview."
   event mode "$mode"
   event stage checkout
-  require_clean_custom
+  require_clean_custom "$resume"
   guard=$root/scripts/merge_guard.py
   base=$(git rev-parse HEAD)
   event base "$base"
   if [[ $resume != no ]]; then
-    if [[ $resume == --restart ]]; then saved=$(checkpoint pins); else saved=$(checkpoint load); fi
+    event stage recovery
+    if [[ $resume == --restart ]]; then
+      saved=$(checkpoint pins)
+    else
+      saved=$(checkpoint load)
+    fi
     read -r saved_base tip restored <<< "$saved"
     [[ $resume != --resolve || $restored == conflicts ]] || die "No pending conflicts. Use --continue."
-    [[ $tip == "$(git rev-parse refs/heads/main)" &&
-       $tip == "$(git rev-parse refs/remotes/origin/main)" ]] || die "Checkpoint branches changed."
-    if [[ $resume == --restart ]]; then
-      [[ $base != "$saved_base" ]] && git merge-base --is-ancestor "$saved_base" "$base" ||
+    require_pinned_main "$tip" "Checkpoint branches changed."
+    if [[ $resume == auto ]]; then
+      if [[ $base == "$saved_base" ]]; then
+        resume=--continue
+        event checkpoint auto-continue
+        echo "Resuming the pinned review without a new fork sync."
+      elif [[ $restored == incoming ]]; then
+        resume=auto-restart
+      else
+        event failure saved-work
+        die "Checkpoint branches changed. Saved work retained. Inspect ./merge.sh --status before an explicit restart."
+      fi
+    fi
+    if [[ $resume == --restart || $resume == auto-restart ]]; then
+      [[ $base != "$saved_base" ]] && git --no-replace-objects merge-base --is-ancestor "$saved_base" "$base" ||
         die "Restart requires a new descendant of the pinned custom commit."
-      if git merge-base --is-ancestor "$tip" "$base"; then die "Incoming commit already integrated."; fi
+      if git --no-replace-objects merge-base --is-ancestor "$tip" "$base"; then
+        die "Incoming commit already integrated."
+      elif [[ $? != 1 ]]; then
+        die "Could not verify incoming ancestry."
+      fi
+      if [[ $resume == auto-restart ]]; then
+        event checkpoint auto-restart
+        echo "Rechecking pinned main against the new custom base without a new fork sync."
+      fi
       restored=''
       event checkpoint restarting
     elif [[ $base != "$saved_base" ]]; then
@@ -96,7 +140,7 @@ main(){
     fi
     event checkpoint resuming
   elif [[ $mode == merge && ( -e $MERGE_CHECKPOINT || -L $MERGE_CHECKPOINT ) ]]; then
-    die "A merge is paused. Use --continue or --abort."
+    die "A merge is paused. Run ./merge.sh alone for recovery or inspect ./merge.sh --status."
   fi
   event preflight scanner-cache
   event stage preflight
@@ -216,7 +260,11 @@ main(){
   event stage integration
   require_clean_custom
   [[ $(git rev-parse HEAD) == "$base" ]] || die "custom changed during review."
+  require_pinned_main "$tip" "Main changed during review."
   git fetch --quiet --no-tags --no-recurse-submodules "$scratch/candidate" "$candidate"
+  require_clean_custom
+  [[ $(git rev-parse HEAD) == "$base" ]] || die "custom changed during import."
+  require_pinned_main "$tip" "Main changed during import."
   git merge --ff-only --no-overwrite-ignore "$candidate"
   [[ $(git rev-parse HEAD) == "$candidate" ]] || die "Reviewed commit was not applied."
   event applied "$candidate"

@@ -15,8 +15,8 @@ workflow, script and dependency manifest changes. See the
 | `./merge.sh --check-codex` | Test only the live Codex preflight. No scanner, fetch, sync, commit or push. |
 | `./merge.sh --audit-only` | Check the current commit without fetching or applying fixes. |
 | `./merge.sh --dry-run` | Fetch and review the proposed merge, including repairs, inside the disposable clone. Fail if the fork and upstream have diverged. |
-| `./merge.sh` | Sync the GitHub fork, fast-forward local main and apply approved changes to local custom. |
-| `./merge.sh --status` | Inspect the private checkpoint and pinned commit IDs without a sync, new report, scanner run or checkout. |
+| `./merge.sh` | Recover eligible pinned work first. If no checkpoint exists, sync the fork and fast-forward local main. Apply only an approved result to local custom. |
+| `./merge.sh --status` | Inspect the private checkpoint, pinned commits and preliminary host-sensitive changes without a sync, new report, scanner run or checkout. |
 | `./merge.sh --resolve` | Retry an unresolved text merge from the saved parent commits. |
 | `./merge.sh --continue` | Resume the last checkpoint, including fresh scans and reviews, without syncing the fork again. |
 | `./merge.sh --restart` | After a separate reviewed commit advances local custom, rebuild against the same pinned main. Discard previous candidate work when the new incoming checkpoint is saved. |
@@ -24,7 +24,7 @@ workflow, script and dependency manifest changes. See the
 | `./merge.sh --push` | Also publish a newly approved commit to origin/custom. |
 
 **Normal mode stops before fork sync if the current custom scan has open findings.**
-After a clean preflight, it changes the fork's main on GitHub before reviewing the incoming tree. A later
+After a clean preflight, a fresh run changes the fork's main on GitHub before reviewing the incoming tree. A later
 failure leaves that sync in place. The preview modes reject `--push`.
 Dry runs use the configured `upstream` remote or BaaRai/ARTEX. Normal runs
 use GitHub's parent for brisbanewebdeveloper/ARTEX. A preview does not
@@ -38,7 +38,13 @@ The scanner wrapper retries timeouts and transient operating-system errors (`EAG
 
 Normal mode saves one private checkpoint under the checkout’s Git directory at `artex-merge.pause`. Treat it as private source material. The `incoming` checkpoint pins both parents before the incoming scan. A `conflicts` checkpoint recreates the merge from those parents. After the initial Git, shell and Gitleaks checks pass, the `candidate` checkpoint includes a Git bundle. Partial edits, raw model replies and approvals are never restored. An interruption can lose work since the last completed checkpoint. Audit and dry-run modes remain disposable.
 
-When the command reports a pause, check the summary and run `./merge.sh --status`. Use `./merge.sh --continue` after resolving the cause. It starts a fresh bounded review in a clean clone, checks the saved parents against local `custom`, `main` and `origin/main`, checks the remote custom history and repeats the applicable gates. It still requires GitHub authentication and fetch access. Recovery commands run alone and cannot push. A checkpoint cannot approve a protected change. Manual review requirements still block integration.
+When the command reports a pause, check the summary and run `./merge.sh --status`. After addressing the cause, run `./merge.sh` without flags. The worker checks the checkpoint's integrity and requires both local `main` and `origin/main` to match the saved tip.
+
+- With the same `custom` commit, the worker resumes the pinned stage (`auto-continue`). It rechecks the incoming snapshot, recreates unresolved conflicts or restores the saved candidate as applicable.
+- When `custom` has advanced to a strict descendant and the incoming tip remains outstanding, only an `incoming` checkpoint can restart automatically (`auto-restart`). No saved candidate or conflict state is discarded.
+- A changed base with saved conflicts or a candidate, moved main refs, an invalid checkpoint or an unsafe checkout stops recovery. If only untracked entries block a plain retry, the worker reports a preliminary comparison of committed trees and stops before preflight or sync. It does not stash, stage, ignore or move those entries.
+
+Recovery uses a fresh disposable clone and repeats the applicable checks, including remote custom history and both independent approvals. It still requires GitHub authentication and fetch access. It cannot sync the fork, push, or override manual review. Automatic selection runs only without flags. Use `./merge.sh --continue` to require an unchanged base. The worker checks the checkout, local custom and both main refs again before applying a reviewed result.
 
 If reviewing a finding requires a separate local commit, use `./merge.sh --restart` only after reviewing the new base. It must be a strict descendant of the saved custom commit, with the pinned incoming tip still outstanding. Both main refs must match the saved tip. The script reruns preflight and the incoming scan before attempting a new merge. If main has changed, review the new history before discarding the checkpoint and starting a fresh sync.
 
@@ -352,6 +358,10 @@ A failed push can leave a reviewed local commit in place.
 
 Use `blockers.json` to identify the last stage and reason for a stop. The preliminary `incoming_paths` fingerprints compare the common ancestor with the incoming tip. The mandatory `protected_paths` check uses the actual candidate against custom. A previous match at the same path, rule and coordinates is labelled `prior-position` or `prior-incoming-position`. These hints never establish that a value is safe or that the file, commit or count is approved. Review every blocked match, including duplicates.
 
+The `incoming_review` list groups protected changes by area and change type. Each entry compares Git object identities and modes at the same path. `matches-custom` means the incoming version already matches local custom. `incoming-only` means custom still matches the common ancestor. `both-changed` means both sides changed and still differ. These are preliminary comparisons. They cannot predict a conflict or authorize an edit. The `protected_review` list covers the actual candidate and every entry still requires manual review. Neither list includes source text or raw paths.
+
+For a reproducible review, `incoming_refs` records the custom base, common ancestor and incoming commit. If protected changes block a candidate, `candidate_refs` identifies its exact commit and tree.
+
 Codex must return a structured verdict for the exact candidate. The report
 distinguishes the requested decision from the decision enforced by the
 script. Open scanner findings override approval. Only a repair request with
@@ -391,5 +401,4 @@ Run `python3 -IB scripts/test-vm.py` for the guest policy fixtures and
 
 Run `bash scripts/test-start-sh.sh` to verify that the entrypoint refuses startup with both accepted and rejected VM fixtures. Run the legacy socket resolver tests only in a disposable copy because they write to a local environment file.
 
-Run `bash scripts/test-merge.sh` for isolated workflow tests with simulated
-GitHub, Codex and scanner responses.
+Run `bash scripts/test-merge.sh` for isolated workflow tests with simulated GitHub, Codex and scanner responses. Run `python3 -IB scripts/test-merge-recovery.py` for redaction, checkpoint inspection and protected-path comparisons.
