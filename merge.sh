@@ -146,6 +146,9 @@ main(){
       elif [[ $? != 1 ]]; then
         die "Could not verify incoming ancestry."
       fi
+      if [[ $restored == conflicts ]]; then
+        python3 -I "$root/scripts/merge_checkpoint.py" restart "$base" "$resume" >/dev/null
+      fi
       if [[ $resume == auto-restart ]]; then
         event checkpoint auto-restart
         echo "Rechecking pinned main against the new custom base without a new fork sync."

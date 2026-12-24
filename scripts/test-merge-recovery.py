@@ -283,6 +283,27 @@ class ConflictRecovery(unittest.TestCase):
         self.assertEqual(calls, [True])
         self.assertNotIn(b"BLOCK", Path("checkpoint").read_bytes())
 
+    def test_refusal_needs_explicit_restart_and_corrected_scoped_blob(self) -> None:
+        base = self.fixture(["sandbox/sandbox_test.go", "sandbox/runner.go", "notes"])
+        with self.assertRaises(RESOLVER["ConflictStop"]):
+            self.drive(base, lambda *_a, **_k: b"BLOCK incomplete 1")
+        state = Path("checkpoint").resolve()
+        original = state.read_bytes()
+        with chdir("candidate"), redirect_stdout(StringIO()):
+            for name in ("notes", "sandbox/runner.go", "sandbox/sandbox_test.go"):
+                Path(name).write_text("reviewed correction\n")
+                subprocess.run(["git", "add", "--", name], check=True)
+                subprocess.run(["git", "commit", "-qm", "reviewed"], check=True)
+                current = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                with self.assertRaisesRegex(SystemExit, "Saved refusal retained"):
+                    CHECKPOINT["load"](state, "restart", current, "auto-restart")
+                if name != "sandbox/sandbox_test.go":
+                    with self.assertRaisesRegex(SystemExit, "refused inputs"):
+                        CHECKPOINT["load"](state, "restart", current, "--restart")
+                else:
+                    CHECKPOINT["load"](state, "restart", current, "--restart")
+                self.assertEqual(state.read_bytes(), original)
+
     def test_wrong_file_number_is_terminal_even_after_resume(self) -> None:
         base = self.fixture(["a"])
         calls = []

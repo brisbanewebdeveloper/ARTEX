@@ -884,7 +884,9 @@ def paused_preview(path: Path, *, report: bool) -> int:
             print("Eligible to resume the pinned stage after checkout checks.")
         else:
             print("Current custom", base)
-            if stage not in helper["PINS_ONLY"] or read("merge-base", saved, base).strip() != saved.encode():
+            if stage == "refused":
+                print("Saved refusal retained. Automatic restart unavailable.")
+            elif stage not in helper["PINS_ONLY"] or read("merge-base", saved, base).strip() != saved.encode():
                 print("Changed base requires manual review. Saved work retained.")
             elif read("merge-base", tip, base).strip() == tip.encode():
                 print("Incoming commit already integrated. Automatic restart unavailable.")
@@ -1090,13 +1092,20 @@ def scan(base: str, phase: str, tip: str = "", approval: str = "") -> None:
     changed = protected_paths(base, head)
     if changed and tip and HOST["reviewed_note"](git, base, tip, head, changed):
         record("reviewed-note", base=base, tip=tip, commit=head, tree=tree,
-               location=fingerprint(HOST["TEMPLATE"]))
+               location=fingerprint(HOST["TEMPLATE"]), decision="ACCEPT_VERIFIED")
         changed = []
     if changed:
         details = review_details(base, head, changed)
         fixed = [name for name in changed if HOST["fixed_control"](name)]
         for name, item in zip(changed, details, strict=True):
             item["action"] = "preserve-control" if name in fixed else "manual-diff"
+            item["decision"] = "REQUIRE_REVIEW"
+            if name in (b"install.sh", b"update.sh") and tip and HOST["pinned"](git, base, tip):
+                if git("ls-tree", head, "--", name.decode()).split(b"\t")[0] == HOST["token_port"](git, name.decode())[0]:
+                    item["reason"] = "exact-token-port-still-needs-custom-correction"
+                    continue
+            item["reason"] = ("unverified-fixed-control" if name in fixed
+                              else HOST["review_reason"](os.fsdecode(name)))
         binding = host_binding(base, tip, head, tree)
         record("host-review-required", phase=phase, commit=head, tree=tree,
                paths=[fingerprint(os.fsdecode(p)) for p in changed],
@@ -1573,7 +1582,8 @@ def review_queue(events: list[dict]) -> dict:
             result.update(protected_paths=[], protected_review=[], reason=None)
         elif kind == "scanners":
             result["scanner_findings"] = event["findings"]
-        elif kind in ("held-overlay", "held-preserved", "reviewed-note", "release-preserved"):
+        elif kind in ("held-overlay", "held-preserved", "reviewed-note", "release-preserved",
+                      "controls-preserved", "control-drift"):
             result.setdefault("host_decisions", []).append(event)
         elif kind == "gitleaks":
             if event["result"] == "blocked":
@@ -1617,7 +1627,8 @@ def export_reports(path):
               "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "conflict-group", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot", "host-review-required",
-                             "host-confirmed", "held-overlay", "held-preserved", "reviewed-note", "release-preserved"],
+                             "host-confirmed", "held-overlay", "held-preserved", "reviewed-note", "release-preserved",
+                             "controls-preserved", "control-drift"],
               "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
                                "phase", "complete", "running", "scanner-retry", "check-failed", "failure", "incoming-scan"]}
     for name, types in groups.items():
@@ -1710,6 +1721,12 @@ def export_reports(path):
             elif event.get("location"):
                 detail += " at " + event["location"]
             lines.append(f"- Conflict resolver — {detail}")
+        elif kind == "controls-preserved":
+            counts = Counter(item["action"] for item in event["decisions"])
+            lines.append(f"- Held controls and coupled tests — {dict(counts)}. Review deferred inputs in blockers.json.")
+            lines.append("- Review admission ranges, migration overlap, action upgrades, chart tests and socket regressions.")
+        elif kind == "control-drift":
+            lines.append("- Reviewed control inputs differ. Preservation unavailable.")
         elif kind == "release-preserved":
             lines.append("- Custom publication hold restored after verifying the incoming workflow.")
         elif kind == "reviewed-note":
@@ -1795,6 +1812,7 @@ if __name__ == "__main__":
             prepare_candidate(base)
             HOST["preserve_release"](git, base, tip, record)
             HOST["assess_denied"](git, render_compose, POLICY, record, base, tip, diagnostic_support)
+            HOST["preserve_controls"](git, base, tip, protected_paths, record)
         elif task == "resolve-groups":
             resolver = runpy.run_path(str(Path(__file__).resolve().with_name("merge_conflicts.py")))
             base, tip, mode, restored = params

@@ -809,23 +809,22 @@ if SYNC_FAIL=yes RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Codex declined conflicts' ../log
 if grep -q '^Task: conflicts' ../calls; then exit 1; fi
 cmp "$state" ../conflict-pins
-# Conflict pins can be rebuilt on a descendant, but saved candidates stay protected.
+# Neither automatic nor explicit restart can erase a refusal on unchanged inputs.
 advanced=$(git commit-tree -m advanced 'HEAD^{tree}' -p "$base")
 git update-ref refs/heads/custom "$advanced" "$base"
 if ./merge.sh --continue >../log 2>&1; then exit 1; fi
 grep -q 'Checkpoint branches changed' ../log
-cmp "$state" ../conflict-pins
 : > ../calls
-if SYNC_FAIL=yes RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
-summary=$(sed -n 's/^Review summary //p' ../log)
-grep -q 'checkpoint — auto-restart' "$summary"
-grep -q 'Gitleaks (incoming) .*passed' "$summary"
-grep -q 'Codex declined conflicts' ../log
-test "$(grep -c '^Task: conflicts' ../calls)" = 1
+for option in '' '--restart'; do
+  if SYNC_FAIL=yes RESULT=scoped ./merge.sh ${option:+"$option"} >../log 2>&1; then exit 1; fi
+  grep -q 'Saved refusal retained' ../log || { cat ../log; exit 1; }
+  cmp "$state" ../conflict-pins
+  test ! -s ../calls
+done
 test "$(git rev-parse HEAD)" = "$advanced"
 ./merge.sh --status >../status
 grep -q 'Paused stage conflicts' ../status
-grep -q "Pinned custom $advanced" ../status
+grep -q "Pinned custom $base" ../status
 grep -q "Pinned main $(git rev-parse main)" ../status
 cp ../conflict-pins-only "$state"
 git update-ref refs/heads/custom "$base" "$advanced"

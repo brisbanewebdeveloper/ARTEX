@@ -1,8 +1,9 @@
 """Trusted preservation decisions. Never load approvals from the proposed tree."""
 from collections.abc import Callable
 from pathlib import Path
-import subprocess
+import hashlib
 import os
+import subprocess
 
 
 CUSTOM = "c62c597c062ca7b953cc317d469560c3f667b774"
@@ -13,7 +14,7 @@ CONTROLS = {
     "merge.sh", "scripts/merge_guard.py", "scripts/merge_review.sh", "scripts/merge_host.py",
     "scripts/test-merge.sh", "scripts/test-merge-pinned.py", "scripts/test-merge-host.py",
     "scripts/test-merge-recovery.py", "scripts/scanner_support.py", "docs/merge-review.md",
-    "docs/host-security-review.md",
+    "docs/host-security-review.md", "scripts/merge_checkpoint.py", "scripts/merge_conflicts.py",
 }
 JEPA = "docker-compose.jepa.yml"
 ORB = "docker-compose.orbstack.yml"
@@ -22,8 +23,30 @@ TEMPLATE = ".github/pull_request_template.md"
 RELEASE = ".github/workflows/release.yml"
 HOLDS = {"install.sh", "update.sh", "start.sh", "scripts/check-host-mounts.py", "scripts/compose_policy.py",
          "scripts/test-publication-hold.py", "scripts/test-host-safety.sh", "scripts/test-host-mounts.py"}
-IMMUTABLE = HOLDS | CONTROLS | {"scripts/merge_checkpoint.py", "scripts/merge_conflicts.py",
-                               "scripts/merge_fixtures.py"}
+IMMUTABLE = HOLDS | CONTROLS | {"scripts/merge_fixtures.py"}
+# Exact auto-merge or reviewed conflict results in addition to either pinned
+# parent. Resolver output outside these files cannot authorize a substitution.
+REVIEWED_MERGES = {
+    ".github/workflows/ci.yml": b"100644 blob f939c7e22234d3f891432aa3e3c9c29fc59f2f2f",
+    "deploy/helm/artex/templates/_helpers.tpl": b"100644 blob b46208990ef8e6fb0ba5d1591e8466731c797bd5",
+    "deploy/helm/artex/templates/admission.yaml": b"100644 blob e172d02d6ec8938f332d3f7e9d1f238df99e0aee",
+    "deploy/helm/artex/templates/networkpolicy.yaml": b"100644 blob c25a9dfdc63f540683e1e8398e69e33037abdb52",
+    "deploy/helm/artex/templates/panel.yaml": b"100644 blob 6209a6548f3b3a401517ec38866295f9f21677f4",
+    "deploy/helm/artex/templates/runner.yaml": b"100644 blob 5c2141615299d7f9e1e0989a73f4f317dfad52f8",
+    "deploy/helm/artex/values.schema.json": b"100644 blob 53213e4008a3be5846e76a82f0e6444a58f433d9",
+    "deploy/helm/artex/values.yaml": b"100644 blob ee3a4f411cdff5cc0e7905ed1736b6440f598df3",
+    "install.sh": b"100755 blob afabd9aeba4d684facdf3d92d00a882c7a0515fa",
+    "sandbox/kube_chart_test.go": b"100644 blob d7df3fb3f04f3049d5515b7adc351b133249a6af",
+    "scripts/test-docker-sock.sh": b"100755 blob 288627f53ba6544d6023639427abd1195dd8ce5e",
+    "update.sh": b"100755 blob 1a9593aa7f3a25631ec0ecec1edfa119d0ab4041",
+}
+CHART_TESTS = {"sandbox/kube_chart_test.go", "sandbox/never_chart_test.go"}
+CI_INPUTS = {"scripts/test-runner-token.sh", "scripts/verify.sh", "scripts/check-migration-overlap.sh"}
+INSTALLERS = {"install.sh", "update.sh"}
+SOCKET_TEST = "scripts/test-docker-sock.sh"
+HOST_SCRIPTS = INSTALLERS | {SOCKET_TEST}
+WORKFLOWS = {".github/workflows/ci.yml", ".github/workflows/bot.yml"}
+RUNNER_TEST = "sandbox/sandbox_test.go"
 
 
 def fixed_control(path: bytes) -> bool:
@@ -44,7 +67,7 @@ def entries(read: Callable, revision: str) -> dict[bytes, bytes]:
 
 
 def trusted_custom(read: Callable, base: str, *, note: bool = False) -> bool:
-    """Permit a trusted worker-only descendant of the reviewed custom history."""
+    """Bind worker updates and check independent changes against each proof."""
     if base != CUSTOM:
         try:
             common = read("merge-base", CUSTOM, base).strip().decode()
@@ -55,6 +78,17 @@ def trusted_custom(read: Callable, base: str, *, note: bool = False) -> bool:
         changed = read("diff", "--no-renames", "--name-only", "-z", CUSTOM, base).split(b"\0")[:-1]
         if note and TEMPLATE.encode() in changed:
             changed.remove(TEMPLATE.encode())
+        # Only non-consumer notes and a separately reviewed runner test correction
+        # are independent of these holds. The editorial proof keeps every consumer.
+        if not note:
+            for script in INSTALLERS:
+                if script.encode() in changed:
+                    if read("ls-tree", base, "--", script).split(b"\t")[0] != token_port(read, script)[0]:
+                        return False
+                    changed.remove(script.encode())
+            changed = [p for p in changed if p != RUNNER_TEST.encode() and
+                       not (p.startswith(b"docs/") and p.count(b"/") == 1 and p.endswith(b".md")
+                            and p.decode(errors="surrogateescape") not in CONTROLS)]
         if not {path.decode(errors="surrogateescape") for path in changed} <= CONTROLS:
             return False
         for raw in changed:
@@ -119,6 +153,131 @@ def preserve_release(read: Callable, base: str, tip: str, record: Callable) -> N
     if entries(read, after) != candidate:
         raise ValueError("Unexpected release hold result")
     record("release-preserved", base=base, tip=tip, before=before, after=after)
+
+
+def review_reason(name: str) -> str:
+    """Name the outstanding evidence without disclosing proposed content."""
+    if name in INSTALLERS:
+        return "compare-exact-token-helper-port-and-unchanged-vm-hold"
+    if name == "scripts/check-migration-overlap.sh":
+        return "reinstate-migration-check-without-privileged-workflow"
+    if name in ("scripts/test-runner-token.sh", "scripts/verify.sh"):
+        return "reconcile-token-regressions-with-held-installers"
+    if name.startswith(("db/", "server/", "scripts/rotate-", "scripts/test-rotate-")):
+        return "credential-scope-rotation-and-redaction"
+    if name.startswith("sandbox/dockerfile_"):
+        return "check-build-architecture-copy-coverage-and-pins"
+    if name.startswith("cmd/"):
+        return "runner-api-and-host-isolation"
+    if name.startswith(("Dockerfile", ".docker", "build.sh", "scripts/test-build")):
+        return "build-context-image-pins-and-packaging"
+    if name.startswith(("go.", "web/", "jepa_service/")):
+        return "dependency-lock-provenance-and-install-hooks"
+    if name.startswith(".github/"):
+        return "review-checklist-or-bot-permissions"
+    if name.startswith(".env"):
+        return "inspect-default-credential-expansion-and-egress"
+    if name.startswith(("scripts/benchmark/", "scripts/submission_review/")):
+        return "inspect-network-targets-and-untrusted-responses"
+    if name.startswith(("scripts/posture_check", "scripts/extract-", "scripts/test-extract-")):
+        return "review-refusal-detection-and-release-text-boundaries"
+    if name.startswith("scripts/test-"):
+        return "verify-test-harness-and-extracted-code"
+    if name.startswith("scripts/"):
+        return "inspect-execution-inputs-and-test-consumers"
+    return "unverified-host-input"
+
+
+def token_port(read: Callable, name: str) -> tuple[bytes, bytes]:
+    """Derive only the offline helper delta from the two trusted parent blobs."""
+    original, upstream = (read("cat-file", "blob", ref + ":" + name) for ref in (CUSTOM, MAIN))
+    marker = b"ensure_runner_token(){\n"
+
+    def body(script: bytes) -> bytes:
+        if script.count(marker) != 1:
+            raise ValueError("Ambiguous token helper")
+        start = script.index(marker)
+        return script[start:script.index(b"\n}\n", start) + 3]
+
+    old, new = body(original), body(upstream)
+    prefix = marker + b"  [ -f .env ] || return 0\n"
+    hold = b'python3 -I internal/hostguard/check-vm.py || die "Dedicated VM required"\nexit 1\n'
+    if (not original.endswith(hold) or not old.startswith(prefix) or not new.startswith(prefix)
+            or not new.endswith(old[len(prefix):]) or original.index(old) >= original.index(b'echo "====')):
+        raise ValueError("Unexpected held entry point")
+    result = original.replace(old, new, 1)
+    oid = subprocess.check_output(["git", "hash-object", "--stdin"], input=result).strip()
+    return b"100755 blob " + oid, result
+
+
+def preserve_controls(read: Callable, base: str, tip: str, protected: Callable, record: Callable) -> None:
+    """Rebuild only the reviewed chart, CI and blocked host group in scratch."""
+    if not pinned(read, base, tip):
+        return
+    before = read("write-tree").decode().strip()
+    local, incoming, staged = (entries(read, ref) for ref in (base, tip, before))
+    paths = protected(base, before)
+    fixed = {os.fsdecode(p) for p in paths if fixed_control(p)}
+    chart = {os.fsdecode(p) for p in paths if p.startswith(b"deploy/helm/")}
+    runner = RUNNER_TEST.encode()
+    if (local.get(runner) != read("ls-tree", CUSTOM, "--", RUNNER_TEST).split(b"\t")[0]
+            and staged.get(runner) != local.get(runner)):
+        record("control-drift", base=base, tip=tip, tree=before)
+        return
+    if (not fixed.issubset(chart | WORKFLOWS | INSTALLERS)
+            or any(staged.get(p.encode()) != local.get(p.encode()) for p in IMMUTABLE - INSTALLERS)
+            or any(staged.get(p.encode()) != incoming.get(p.encode()) for p in CI_INPUTS)):
+        return
+    scope = {os.fsdecode(p) for p in local.keys() | incoming.keys() | staged.keys()
+             if p.startswith((b"deploy/helm/", b".github/workflows/"))}
+    scope |= HOST_SCRIPTS | CHART_TESTS
+    ports = {name: token_port(read, name) for name in sorted(INSTALLERS)}
+    expected = staged.copy()
+    decisions = []
+    for name in sorted(scope):
+        raw = name.encode()
+        old, proposed, current = local.get(raw), incoming.get(raw), staged.get(raw)
+        if name == RELEASE:
+            continue  # Independently verified above.
+        target = ports[name][0] if name in ports else old
+        if current == target or old == proposed == current:
+            continue
+        # Require a reviewed transition. Missing new files are already held.
+        if (old == proposed or current is None or current not in (old, proposed, REVIEWED_MERGES.get(name))
+                or not current.startswith((b"100644 blob ", b"100755 blob "))):
+            record("control-drift", base=base, tip=tip, tree=before)
+            return
+        path = Path("candidate", name)
+        if (not path.is_file() or path.resolve() != path.absolute() or path.stat().st_nlink != 1
+                or bool(path.stat().st_mode & 0o111) != current.startswith(b"100755 ")
+                or read("hash-object", "--no-filters", "--", name).strip() != current.split()[2]):
+            raise ValueError("Unverified held control input")
+        if target is None:
+            del expected[raw]
+        else:
+            expected[raw] = target
+        reason = ("held-chart-and-render-tests" if name.startswith("deploy/helm/") or name in CHART_TESTS else
+                  "held-ci-permissions" if name in WORKFLOWS else "blocked-host-entrypoints")
+        action = "MERGE_SAFE" if name in ports else "KEEP_CUSTOM" if old else "HOLD_FEATURE"
+        decisions.append(dict(location=hashlib.sha256(raw).hexdigest()[:20], action=action, reason=reason,
+                              custom=old.decode() if old else None, incoming=proposed.decode() if proposed else None,
+                              staged=current.decode(), result=target.decode() if target else None))
+    targets = sorted(os.fsdecode(p) for p in staged if staged[p] != expected.get(p))
+    if not targets:
+        return
+    # One disposable checkout only. A failed or interrupted rewrite is never saved.
+    read("--literal-pathspecs", "restore", "--source=" + base, "--staged", "--worktree", "--", *targets)
+    for name in INSTALLERS.intersection(targets):
+        Path("candidate", name).write_bytes(ports[name][1])
+        read("--literal-pathspecs", "add", "--", name)
+    after = read("write-tree").decode().strip()
+    if entries(read, after) != expected or read("diff", "--name-only", "-z", "--", *targets):
+        raise ValueError("Unexpected held control result")
+    record("controls-preserved", base=base, tip=tip, before=before, after=after, decisions=decisions,
+           counts={label: sum(d["action"] == label for d in decisions)
+                   for label in ("KEEP_CUSTOM", "MERGE_SAFE", "HOLD_FEATURE")},
+           obligations=["reconcile-admission-denials-and-chart-tests", "review-migration-overlap-and-action-pins",
+                        "retain-socket-denial-and-token-regression-coverage"])
 
 
 def held_inputs(read: Callable, base: str, tip: str, tree: str, policy: dict) -> bool:

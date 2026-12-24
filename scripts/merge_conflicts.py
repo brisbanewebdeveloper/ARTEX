@@ -78,6 +78,13 @@ def request(base: str, tip: str, scope: list[str], group: str, retry: str,
             *, context: list[str] | None = None, region: int = 0) -> bytes:
     Path("conflicts").write_bytes(b"".join(os.fsencode(path) + b"\n" for path in scope))
     Path("group-context").write_bytes(b"".join(os.fsencode(path) + b"\n" for path in context or scope))
+    dependency_note = ""
+    if group == "runner-sandbox" and "sandbox/sandbox_test.go" in scope:
+        dependency_note = (
+            "Check the Backend interface and fakeBackend cancellation contract against sandbox/runner.go "
+            "and sandbox/cancel_exec_test.go in the pinned inputs. Preserve disconnected Compose services "
+            "and engine-socket denial in scripts/compose_policy.py. Check held variants and chart consumers "
+            "independently. If the contract or isolation tests cannot be reconciled, BLOCK.\n")
     correction = ("The previous patch failed its " + retry + " check. Recheck the pinned inputs. "
                   "Use only structured replacements or BLOCK.\n") if retry else ""
     target = (f"Return only file 1 region {region}, using its original region number.\n" if region else
@@ -94,7 +101,7 @@ Never inspect checkpoints, logs or other replies.
 Custom isolation, release checks and deployment and publication holds take priority. Preserve
 read-only roots, network and VM checks, zero replicas and disabled privileged functionality.
 Never add writable host mounts, engine sockets, privileges or grants. Keep compatible behavior.
-{correction}{target}Return JSON {{"replacements":[{{"file":1,"region":1,"text":"replacement\\n"}}]}}.
+{dependency_note}{correction}{target}Return JSON {{"replacements":[{{"file":1,"region":1,"text":"replacement\\n"}}]}}.
 Files in ./conflicts and regions within each file are numbered from 1 in order.
 Replace only complete marker-delimited regions. Preserve every byte outside the regions.
 No patches, Markdown, commentary or extra keys.

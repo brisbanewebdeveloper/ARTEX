@@ -35,3 +35,19 @@ custom candidate. The [normal fork sync](merge-review.md) happens earlier and
 can change the fork's main even when candidate approval fails.
 
 The [offline review assessment](offline-review-assessment.md) covers the standalone evidence verifier and its isolation tests.
+
+## Held input review
+
+The pinned rehearsal leaves the following operator work. Use the review ID and parent commits to reproduce the exact protected diff. Match fingerprints to the local inventory using the method in [merge review](merge-review.md#pinned-preservation-and-remaining-review). Each row names evidence needed before deciding. Treat all proposed scripts and tests as untrusted data.
+
+| Remaining group | Count | Evidence to reconcile |
+| --- | ---: | --- |
+| Container configuration | 11 | Inspect build exclusions and environment defaults alongside the five existing Dockerfile updates, new feature image, and three sandbox Dockerfile tests. Check new build contexts for backup archives and credentials, verify base digests and target architectures, and trace every copied binary to its source. Compare the runner and egress identities with held Compose. |
+| Dependencies | 6 | Pair Go module and checksum changes, web manifest and lock changes, and the new service manifest and lock. Check replacements, toolchain changes, registry sources, lifecycle hooks, transitive versions and reproducibility. The chart harness has its own deferred lockfiles. |
+| GitHub | 2 | Compare the checklist limits and actual bot script inputs. Trace untrusted mention text to shell arguments and token permissions in the held workflow. Confirm the bot can still handle legitimate mentions without publishing or executing contributor text. |
+| Host boundaries | 5 | Trace both command entry points through VM checks and runner cancellation. Compare database secret handling, task credential rotation and the server credential route. Verify access checks, rollback, session invalidation and redaction on both success and failure paths. |
+| Scripts | 19 | Review packaging with the launcher name and executable mode, benchmark ports and egress, submission parsing and posture verdicts, rotation and changelog handling, and each paired test. Inspect migration overlap enforcement separately because the held CI omits the new job. Verify the token fixture and its caller against the corrected installers. Confirm each new test still has a compatible consumer. |
+
+The two held installer diffs require a separate custom review. Compare the entire resulting file with custom and restrict the port to the exact token helper. Preserve the guarded setter, unconditional VM check, shutdown, lack of socket discovery and existing entrypoint tests. Inspect the new token cases as data. The worker never runs those cases on a proposed tree.
+
+Restoring the held chart also defers incoming admission hardening, address exclusions, filesystem-mode assertions, chart rendering tests and new service support. Inspect `sandbox/kube.go` and the corresponding chart tests against the held admission model. Reconcile those checks and the skipped migration job in isolation before accepting the protected diff. The held CI and deployment inventory cannot prove backend compatibility. Publication, installation and runtime deployment remain blocked.

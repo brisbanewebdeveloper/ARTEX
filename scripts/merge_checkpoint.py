@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -35,7 +36,50 @@ def read_preview() -> dict:
     return counts
 
 
-def show_progress(progress: bytes) -> None:
+def check_restart(progress: bytes, base: str, tip: str, current: str, mode: str) -> None:
+    """Require fresh, explicitly reviewed inputs for each saved terminal decision."""
+    resolver = runpy.run_path(str(Path(__file__).with_name("merge_conflicts.py")))
+    saved = json.loads(progress, object_pairs_hook=resolver["fields"])
+    require(isinstance(saved, dict) and type(saved.get("version")) is int and saved["version"] in (1, 2))
+    if saved["version"] == 2:
+        require(saved.get("pins") == [base, tip])
+    groups, results = saved.get("groups"), saved.get("results")
+    require(isinstance(groups, dict) and isinstance(results, dict) and set(results) <= set(groups))
+    for group, result in results.items():
+        require(isinstance(result, dict) and result.get("kind") in (
+            "patch", "keep-custom", "recovery", "declined", "stopped"))
+        if result["kind"] not in ("declined", "stopped"):
+            continue
+        scope = groups[group]
+        require(isinstance(scope, list) and scope and all(isinstance(name, str) for name in scope))
+        require(resolver["group_paths"](scope) == {group: scope})
+        if result["kind"] == "declined":
+            data = result.get("data")
+            require(isinstance(data, list) and len(data) == 2 and type(data[1]) is int
+                    and 0 <= data[1] <= len(scope))
+            if data[1]:
+                scope = [scope[data[1] - 1]]
+        if mode != "--restart":
+            raise SystemExit("Saved refusal retained. Review the affected inputs before explicit --restart.")
+        if not any(changed_blob(base, current, name) for name in scope):
+            raise SystemExit("Saved refusal retained. The refused inputs still match the checkpoint.")
+
+
+def changed_blob(base: str, current: str, name: str) -> bool:
+    """Require a regular, modified conflict input. Ignore renames and mode-only edits."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", name) or set(name.split("/")) & {".", ".."}:
+        return False
+    blobs = []
+    for ref in (base, current):
+        row = subprocess.check_output(["git", "--no-replace-objects", "--literal-pathspecs",
+                                       "ls-tree", "-z", ref, "--", name], stderr=subprocess.DEVNULL)
+        if not row.startswith((b"100644 blob ", b"100755 blob ")) or row.partition(b"\t")[2] != name.encode() + b"\0":
+            return False
+        blobs.append(row.split()[2])
+    return blobs[0] != blobs[1]
+
+
+def show_progress(progress: bytes) -> bool:
     """Display only bounded counts and allowlisted labels, even for edited state."""
     try:
         document = json.loads(progress)
@@ -52,10 +96,12 @@ def show_progress(progress: bytes) -> None:
         require(isinstance(result, dict))
         label = group if group in ("runner-sandbox", "helm") else "compose" if group.startswith("compose-") else "file"
         if result.get("kind") in ("declined", "stopped"):
-            print(label, "requires manual review. Review a new custom descendant before restarting.")
+            print(label, "requires manual review. Correct the refused input on custom before explicit --restart.")
             if label == "runner-sandbox":
                 waiting = sum(name == "helm" or name.startswith("compose-") for name in groups)
                 print("Dependent groups waiting for runner review", waiting)
+                print("Check Backend.CancelExec and fakeBackend separately from Compose isolation.")
+                print("Keep socket denial and disconnected services. See docs/merge-review.md.")
         elif result.get("kind") == "recovery":
             cursor = result.get("data")
             require(isinstance(cursor, dict))
@@ -78,6 +124,7 @@ def show_progress(progress: bytes) -> None:
         else:
             print("Git diagnostics", counts["diagnostics"], "including possible CRLF lines", counts["crlf"],
                   "— verify staged identity and both parents during validation.")
+    return any(result.get("kind") in ("declined", "stopped") for result in results.values())
 
 
 def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"") -> None:
@@ -106,7 +153,7 @@ def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"")
             os.close(parent)
 
 
-def load(path: Path, action: str) -> tuple[str, str, str] | None:
+def load(path: Path, action: str, *args: str) -> tuple[str, str, str] | None:
     """Check private ownership and integrity before extracting into new scratch space."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -118,15 +165,18 @@ def load(path: Path, action: str) -> tuple[str, str, str] | None:
         fields = stream.readline(128)
         require(bool(re.fullmatch(rb"[0-9a-f]{40} [0-9a-f]{40} (incoming|conflicts|[0-9a-f]{40})\n", fields)))
         base, tip, candidate = fields.decode("ascii").split()
+        refused = False
         if candidate == "incoming":
             require(not stream.read(1))
         elif candidate == "conflicts":
             require(info.st_size - stream.tell() <= MAX_GROUP_PROGRESS)
+            if action == "restart" and (progress := stream.read()):
+                check_restart(progress, base, tip, *args)
             if action == "load" and (progress := stream.read()):
                 with GROUP_PROGRESS.open("xb") as pending:
                     pending.write(progress)
             if action == "status" and (progress := stream.read()):
-                show_progress(progress)
+                refused = show_progress(progress)
         else:
             require(info.st_size > stream.tell())
         if action == "status":
@@ -135,7 +185,7 @@ def load(path: Path, action: str) -> tuple[str, str, str] | None:
             print("Pinned main", tip)
             if candidate not in PINS_ONLY:
                 print("Saved candidate", candidate)
-            return base, tip, candidate
+            return base, tip, "refused" if refused else candidate
         if action == "abort":
             path.unlink()
             return
@@ -154,9 +204,11 @@ if __name__ == "__main__":
             save(state, *args)
         elif task == "status" and not os.path.lexists(state):
             print("No paused merge.")
+        elif task == "restart" and len(args) == 2:
+            load(state, task, *args)
         elif task in ("load", "abort", "status", "pins"):
             load(state, task)
         else:
             raise ValueError("Unknown checkpoint task")
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
         sys.exit("Checkpoint unavailable or invalid. Inspect the private merge state.")

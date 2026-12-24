@@ -148,6 +148,19 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     """Exercise real index preservation with simulated isolated Compose replies."""
     read, host, policy = GUARD["git"], GUARD["HOST"], GUARD["POLICY"]
     before = read("write-tree").decode().strip()
+    initial = GUARD["protected_paths"](base, before)
+    assert len(initial) == 68 and sum(map(host["fixed_control"], initial)) == 24
+    # Rehearse the original worker identity without executing the old revision.
+    # Committed descendants always exercise the actual checked-out worker.
+    if base == "7e0c65e9aa0a23b2ca9897afe26459b7adde6a00":
+        assert read("rev-parse", base + "^{tree}").strip() == b"bc4808f2749bd564ed167de6ee8b1e8aead3cd18"
+        root = Path("baseline-worker").resolve()
+        for name in host["CONTROLS"]:
+            copy = root / name
+            copy.parent.mkdir(exist_ok=True, parents=True)
+            copy.write_bytes(read("cat-file", "blob", base + ":" + name))
+            copy.chmod(0o755 if read("ls-tree", base, "--", name).startswith(b"100755 ") else 0o644)
+        host["trusted_custom"].__globals__["__file__"] = str(root / "scripts/merge_host.py")
     assert host["held_inputs"](read, base, tip, before, policy), "Unexpected pinned dependency"
     assert not host["pinned"](read, tip, tip)
     assert not host["pinned"](read, base, base)
@@ -222,6 +235,108 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     assert set(read("ls-tree", "-rz", base, "--", *policy["FILES"]).split(b"\0")) == set(
         read("ls-tree", "-rz", post.decode().strip(), "--", *policy["FILES"]).split(b"\0"))
     print("Verified three simulated diagnostic renders and exact subtraction with a different staged tree.")
+    preserve = host["preserve_controls"]
+
+    def apply() -> None:
+        preserve(read, base, tip, GUARD["protected_paths"], GUARD["record"])
+
+    for name in ("install.sh", "scripts/verify.sh", "deploy/helm/artex/values.yaml",
+                 ".github/workflows/ci.yml", "scripts/compose_policy.py"):
+        path = Path("candidate", name)
+        path.write_bytes(path.read_bytes() + b"\n# altered\n")
+        read("add", "--", name)
+        changed = read("write-tree")
+        apply()
+        assert read("write-tree") == changed
+        read("restore", "--source=" + post.decode().strip(), "--staged", "--worktree", "--", name)
+    assert read("write-tree") == post
+    # An executable-bit difference is outside the evidence.
+    read("update-index", "--chmod=+x", "--", ".github/workflows/ci.yml")
+    mode_drift = read("write-tree")
+    apply()
+    assert read("write-tree") == mode_drift
+    read("update-index", "--chmod=-x", "--", ".github/workflows/ci.yml")
+    with patch.dict(preserve.__globals__, MAIN_TREE="0" * 40):
+        apply()
+        assert read("write-tree") == post
+    with patch.dict(preserve.__globals__, REVIEWED_MERGES={}):
+        apply()
+        assert read("write-tree") == post
+    def interrupted(*args: str) -> bytes:
+        if "restore" in args:
+            raise KeyboardInterrupt
+        return read(*args)
+
+    try:
+        preserve(interrupted, base, tip, GUARD["protected_paths"], GUARD["record"])
+    except KeyboardInterrupt:
+        assert read("write-tree") == post
+    else:
+        raise AssertionError("Missing pre-restore interruption")
+    # Exercise an alternate workflow resolution and custom installer choice.
+    read("restore", "--source=" + tip, "--staged", "--worktree", "--", ".github/workflows/ci.yml")
+    read("restore", "--source=" + base, "--staged", "--worktree", "--", "install.sh")
+    apply()
+    final = read("write-tree").decode().strip()
+    pending = GUARD["protected_paths"](base, final)
+    assert len(pending) == 45
+    assert set(filter(host["fixed_control"], pending)) == {b"install.sh", b"update.sh"}
+    restored = set(filter(host["fixed_control"], initial)) - {b"install.sh", b"update.sh"}
+    assert set(initial) - set(pending) == restored | {host["SOCKET_TEST"].encode()}
+    held = ["deploy/helm", ".github/workflows", host["SOCKET_TEST"], *host["CHART_TESTS"]]
+    assert read("ls-tree", "-rz", final, "--", *held) == read("ls-tree", "-rz", base, "--", *held)
+    for name in host["INSTALLERS"]:
+        assert read("cat-file", "blob", final + ":" + name) == host["token_port"](read, name)[1]
+    assert read("ls-tree", final, "--", other.name) == read("ls-tree", post.decode().strip(), "--", other.name)
+    apply()
+    assert read("write-tree").decode().strip() == final
+    print("Exact staged preservation: 24 fixed and 44 manual -> 2 fixed and 43 manual.")
+    # Model a separate reviewed custom correction using only disposable Git
+    # objects. No script, workflow, test or proposed binary is executed.
+    with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("reviewed.index").resolve())):
+        read("read-tree", base)
+        for name in host["INSTALLERS"]:
+            read("update-index", "--cacheinfo", "100755", read("rev-parse", final + ":" + name).decode().strip(), name)
+        reviewed = read("commit-tree", read("write-tree").decode().strip(), "-p", base, "-m", "fixture").decode().strip()
+        assert host["pinned"](read, reviewed, tip)
+        assert not any(map(host["fixed_control"], GUARD["protected_paths"](reviewed, final)))
+        read("update-index", "--add", "--cacheinfo", "100644", read("rev-parse", final + ":" + other.name).decode().strip(),
+             "docs/offline-note.md")
+        notes = read("commit-tree", read("write-tree").decode().strip(), "-p", reviewed, "-m", "notes").decode().strip()
+        assert host["pinned"](read, notes, tip)
+        for name in ("install.sh", "scripts/compose_policy.py", ".github/workflows/ci.yml"):
+            read("read-tree", notes)
+            read("update-index", "--cacheinfo", "100644", read("rev-parse", final + ":" + other.name).decode().strip(), name)
+            drift = read("commit-tree", read("write-tree").decode().strip(), "-p", notes, "-m", "drift").decode().strip()
+            assert not host["pinned"](read, drift, tip)
+    read("restore", "--source=" + post.decode().strip(), "--staged", "--worktree", "--", ".github/workflows",
+         "deploy/helm", host["SOCKET_TEST"], *host["CHART_TESTS"], *host["INSTALLERS"])
+    read("restore", "--source=" + reviewed, "--staged", "--worktree", "--", "install.sh")
+    assert read("write-tree").decode().strip() != final
+    test_input = host["RUNNER_TEST"]
+    with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("runner.index").resolve())):
+        read("read-tree", reviewed)
+        read("update-index", "--cacheinfo", "100644", read("rev-parse", final + ":" + other.name).decode().strip(),
+             test_input)
+        corrected = read("commit-tree", read("write-tree").decode().strip(), "-p", reviewed,
+                         "-m", "different test fixture").decode().strip()
+    # An allowed parent test change is insufficient when its correction
+    # is missing from the proposed tree.
+    assert host["pinned"](read, corrected, tip)
+    unresolved = read("write-tree")
+    preserve(read, corrected, tip, GUARD["protected_paths"], GUARD["record"])
+    assert read("write-tree") == unresolved
+    preserve(read, reviewed, tip, GUARD["protected_paths"], GUARD["record"])
+    assert read("write-tree").decode().strip() == final
+    head = read("commit-tree", final, "-p", reviewed, "-p", tip, "-m", "review fixture").decode().strip()
+    assert read("rev-parse", "HEAD").decode().strip() == base
+    read("update-ref", "--no-deref", "HEAD", head, base)
+    receipt = GUARD["host_binding"](reviewed, tip, head, final)
+    with patch.dict(GUARD["scan"].__globals__, scan_files=lambda *_: 0), redirect_stdout(StringIO()):
+        GUARD["scan"](reviewed, "review", tip, receipt)
+        GUARD["scan"](reviewed, "final", tip, receipt)
+    read("update-ref", "--no-deref", "HEAD", base, head)
+    print("Reviewed helper fixture: zero fixed diffs and 43 manual decisions with simulated host confirmation.")
 
 
 def downstream(base: str, tip: str) -> None:
@@ -244,7 +359,13 @@ def downstream(base: str, tip: str) -> None:
     else:
         raise AssertionError("Missing protected-path stop")
     events = [json.loads(line) for line in Path(os.environ["MERGE_LOG"]).read_text().splitlines()]
-    assert any(e["event"] == "host-review-required" for e in events)
+    required = next(e for e in reversed(events) if e["event"] == "host-review-required")
+    assert len(required["details"]) == 45
+    assert all(item["decision"] == "REQUIRE_REVIEW" for item in required["details"])
+    applied = next(e for e in events if e["event"] == "controls-preserved")
+    assert sum(applied["counts"].values()) == len(applied["decisions"])
+    assert all(item["reason"] != "unverified-host-input" for item in required["details"])
+    print("Pinned control evidence", applied["counts"])
     assert set(calls) == {"gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose"}
     assert calls.count("docker-compose") == len(GUARD["POLICY"]["FILES"])
     queue = GUARD["review_queue"](events + [dict(event="complete", result="stopped")])
