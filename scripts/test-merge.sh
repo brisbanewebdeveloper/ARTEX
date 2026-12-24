@@ -50,6 +50,7 @@ printf '%s\n' 'BLOCK incomplete 1' > "$2"
 MOCK
   chmod 700 mock/codex
   export PATH="$scratch/mock:$PATH"
+  trap - ERR
   set +e
   (set -e; cd candidate; resolve_conflicts '')
   code=$?
