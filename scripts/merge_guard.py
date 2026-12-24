@@ -1055,9 +1055,14 @@ def scan(base, phase):
     print(scan_files(paths, phase))
 
 
+def compose_names(paths) -> set[str]:
+    """Use the same inventory in conflict diagnostics and release checks."""
+    return {p.relative_to("candidate").as_posix() for p in paths
+            if re.fullmatch(r"(?:docker-)?compose(?:[.-].*)?\.ya?ml", p.name, re.I)}
+
+
 def compose_findings(paths):
-    files = {p.relative_to("candidate").as_posix() for p in paths
-             if re.fullmatch(r"(?:docker-)?compose(?:[.-].*)?\.ya?ml", p.name, re.I)}
+    files = compose_names(paths)
     if not set(POLICY["FILES"]) <= files:
         raise ValueError("Missing reviewed Compose input")
     if files - set(POLICY["FILES"]):
@@ -1227,6 +1232,10 @@ def inventory_conflicts() -> None:
         stages.setdefault(name, {})[stage] = mode
     if not stages:
         raise ReviewStop("Git merge failed without unmerged entries. Check Git history and inputs.")
+    tracked = (Path("candidate") / os.fsdecode(p) for p in git("ls-files", "-z").split(b"\0")[:-1])
+    unknown = compose_names(tracked) - set(POLICY["FILES"])
+    if unknown:
+        record("compose-review-preview", rule="CP-009", paths=sorted(map(fingerprint, unknown)))
     manual = False
     for raw, modes in stages.items():
         regular = set(modes.values()) <= {b"100644", b"100755"}
@@ -1406,17 +1415,33 @@ def conflict_refusal(reply: bytes) -> tuple[str, str | None]:
     return unknown
 
 
+def conflict_target() -> bytes:
+    """Bind each reply to exactly one worker-selected path."""
+    raw = Path("conflicts").read_bytes()
+    if raw.count(b"\n") != 1 or not raw.endswith(b"\n") or len(raw) < 2 or b"\0" in raw:
+        raise ReviewStop("Invalid single-file conflict scope.")
+    return raw[:-1]
+
+
 def check_conflict_reply(proposal: Path) -> None:
-    """Accept only patch-shaped input for Git. Never export resolver text."""
+    """Return only controlled actions. A scoped refusal still blocks the whole merge."""
+    target = conflict_target()
     with proposal.open("rb") as stream:
         # Every valid refusal fits in fewer than 64 bytes, including CRLF.
         first = stream.read(64)
+        if first in (b"KEEP_CUSTOM", b"KEEP_CUSTOM\n", b"KEEP_CUSTOM\r\n"):
+            if os.fsdecode(target) in POLICY["FILES"]:
+                print("keep-custom")
+                return
+            record("conflict-decision", value="invalid-reply")
+            sys.exit("Invalid conflicts proposal.")
         if first.startswith((b"diff --git ", b"--- ")):
             stream.seek(0)
             for line in stream:
                 if line.startswith(b"BLOCK") or b"\0" in line:
                     break
             else:
+                print("patch")
                 return
         if not first.startswith(b"BLOCK"):
             record("conflict-decision", value="invalid-reply" if first else "missing-reply")
@@ -1424,6 +1449,10 @@ def check_conflict_reply(proposal: Path) -> None:
 
     reason, location = conflict_refusal(first)
     record("conflict-decision", value="declined", reason=reason, location=location)
+    if location is not None:
+        print(f"Codex declined conflicts. Reason {reason} at {location}.", file=sys.stderr)
+        print("hold")
+        return
     sys.exit(f"Codex declined conflicts. Reason {reason}. See the review summary.")
 
 
@@ -1440,6 +1469,8 @@ def review_queue(events: list[dict]) -> dict:
             result["incoming_paths"] = event["paths"]
             result["incoming_review"] = event.get("details", [])
             result["incoming_refs"] = {key: event[key] for key in ("base", "ancestor", "commit") if key in event}
+        elif kind == "compose-review-preview":
+            result["unreviewed_compose"] = event["paths"]
         elif kind == "host-review-required":
             result.update(protected_paths=event["paths"], protected_review=event.get("details", []),
                           reason="host-review")
@@ -1459,8 +1490,10 @@ def review_queue(events: list[dict]) -> dict:
             result["validation"].append(event)
             if event["value"] not in ("json-normalized", "crlf-verified"):
                 result["reason"] = event["value"]
-        elif kind == "conflict-decision" and event["value"] != "patch-validated":
-            result["reason"] = event.get("reason", event["value"])
+        elif kind == "conflict-decision":
+            result.setdefault("conflict_decisions", []).append(event)
+            if event["value"] not in ("patch-validated", "custom-preserved"):
+                result["reason"] = event.get("reason", event["value"])
         elif kind == "failure":
             result["reason"] = event["value"]
         elif kind == "check-failed" and not result["reason"]:
@@ -1542,6 +1575,8 @@ def export_reports(path):
             lines.append(f"- Validation — {event['value']}{where}{count}")
         elif kind == "conflict-path":
             lines.append(f"  - {event['kind']} at `{event['location']}`")
+        elif kind == "compose-review-preview":
+            lines.append(f"- Preliminary CP-009 — {len(event['paths'])} unreviewed Compose files. See blockers.json.")
         elif kind == "conflict-decision":
             detail = event["value"]
             if detail == "declined":
@@ -1550,6 +1585,8 @@ def export_reports(path):
                 if event["location"]:
                     detail += f" at `{event['location']}`"
                 detail += ". " + REASONS.get(reason, "No validated reason. Review conflicts manually.")
+            elif event.get("location"):
+                detail += " at " + event["location"]
             lines.append(f"- Conflict resolver — {detail}")
         elif kind == "host-review-required":
             lines.append(f"- Manual review required for protected paths ({len(event['paths'])}) "
@@ -1617,6 +1654,9 @@ if __name__ == "__main__":
             prepare_candidate(*params)
         elif task == "conflict-reply":
             check_conflict_reply(Path(params[0]))
+        elif task == "conflict-result":
+            outcome = {"patch": "patch-validated", "keep-custom": "custom-preserved"}[params[0]]
+            record("conflict-decision", value=outcome, location=hashlib.sha256(conflict_target()).hexdigest()[:20])
         elif task == "secrets":
             secrets()
         elif task == "scan":

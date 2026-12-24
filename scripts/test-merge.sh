@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Local fixtures only. No network, real Codex calls or ARTEX commands.
 set -euo pipefail
+trap 'printf "Merge test failed at line %s\n" "$LINENO" >&2' ERR
 cd "$(dirname "$0")/.."
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
@@ -179,7 +180,24 @@ case "$prompt" in
     exit 0 ;;
   'Task: conflicts'*)
     [[ $prompt == *'BLOCK <reason> <scope>'* ]]
+    [[ $prompt == *'publication holds take priority'* && $(wc -l < conflicts) == 1 ]]
     case "$RESULT" in
+      badkeep) echo KEEP_CUSTOM; exit ;;
+      multi|multi_hold|multi_global|multi_cross)
+        # Every request must see the original conflicted state.
+        grep -q '^<<<<<<< ' candidate/docker-compose.yml
+        grep -q '^<<<<<<< ' candidate/file
+        if [[ $(cat conflicts) == docker-compose.yml ]]; then
+          case $RESULT in
+            multi_hold) echo 'BLOCK host_mount 1' ;;
+            multi_global) echo 'BLOCK incomplete all' ;;
+            multi_cross) printf 'local\nconflicting\n' >resolution
+              diff -u -L a/file -L b/file candidate/file resolution || test $? = 1 ;;
+            *) echo KEEP_CUSTOM ;;
+          esac
+          exit 0
+        fi
+        [[ $(cat conflicts) == file ]] ;;
       uncertain) echo 'BLOCK ambiguous PRIVATE_CANARY'; exit ;;
       scoped) echo 'BLOCK privilege_boundary 1'; exit ;;
       general) printf 'BLOCK incomplete all\r\n'; exit ;;
@@ -290,6 +308,7 @@ cp ../scripts/merge_review.sh scripts/
 cp ../merge.sh .
 echo custom > feature
 touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
+printf 'held\n' > docker-compose.yml
 git add merge.sh feature scripts/merge_guard.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
@@ -582,6 +601,47 @@ check_stop resolverfail 'Codex conflicts failed' resolver-failed
 check_stop mixed 'Invalid conflicts proposal' invalid-reply
 check_stop invalidpatch 'Invalid conflicts patch' invalid-patch
 check_stop unrelated 'Unrelated conflict edit' unrelated-edit
+check_stop badkeep 'Invalid conflicts proposal' invalid-reply
+# A scoped refusal permits independent analysis but never a candidate commit.
+echo incoming > ../upstream/docker-compose.yml
+git -C ../upstream add docker-compose.yml
+git -C ../upstream commit -qm 'conflicting Compose input'
+for result in multi_hold multi_global multi_cross multi; do
+  : > ../calls
+  code=0
+  RESULT=$result ./merge.sh --dry-run >../log 2>&1 || code=$?
+  summary=$(sed -n 's/^Review summary //p' ../log)
+  case $result in
+    multi_hold)
+      test "$code" != 0
+      grep -q 'declined (host_mount)' "$summary"
+      grep -q 'patch-validated at' "$summary"
+      grep -q '"reason": "host_mount"' "${summary%/*}/blockers.json"
+      test "$(grep -c '^Task: conflicts' ../calls)" = 2 ;;
+    multi_global)
+      test "$code" != 0
+      grep -q 'declined (incomplete)' "$summary"
+      test "$(grep -c '^Task: conflicts' ../calls)" = 1 ;;
+    multi_cross)
+      test "$code" != 0
+      grep -q 'unrelated-edit' "$summary" ;;
+    multi)
+      test "$code" = 0 || { cat ../log; exit 1; }
+      grep -q 'custom-preserved at' "$summary"
+      grep -q 'patch-validated at' "$summary"
+      grep -q 'Gitleaks (candidate) .*passed' "$summary"
+      test "$(grep -c '^Perform a fresh' ../calls)" = 2 ;;
+  esac
+  if [[ $result != multi ]] && grep -q '^Perform a fresh' ../calls; then exit 1; fi
+  test "$(git rev-parse HEAD)" = "$base"
+done
+echo '{}' > ../upstream/docker-compose.extra.yml
+git -C ../upstream add docker-compose.extra.yml
+git -C ../upstream commit -qm 'unreviewed overlay'
+if RESULT=multi_hold ./merge.sh --dry-run >../log 2>&1; then exit 1; fi
+grep -q 'Preliminary CP-009 — 1' "$(sed -n 's/^Review summary //p' ../log)"
+git -C ../upstream revert --no-edit HEAD >/dev/null
+git -C ../upstream revert --no-edit HEAD~2 >/dev/null
 test "$(cat file)" = local
 RESULT=block reject 'Review blocked'
 # Recreate only the unresolved merge. Then reuse the checked candidate across

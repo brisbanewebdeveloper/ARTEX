@@ -378,7 +378,13 @@ Check `remediation.json` for conflict classifications and path fingerprints, `re
 
 Look for **Conflict resolver** in `summary.md` or the `conflict-decision` event in `remediation.json`. A `declined` decision records the resolver’s stated category. Treat it as a lead for manual review. A file-specific refusal includes the same path fingerprint as the conflict inventory. A general refusal has no location.
 
-The resolver may decline with one line, such as `BLOCK privilege_boundary 1` or `BLOCK incomplete all`. The number selects a line in the temporary conflict list after automatic baseline selections. The guard accepts only known review categories and derives the fingerprint locally. Free-form refusals, unknown categories, extra lines and invalid references after `BLOCK` stop with `unspecified` and no location.
+After automatic baseline selections, the worker requests one decision per remaining text conflict. Each request sees the same candidate before any proposed edits. The resolver must preserve isolation, verification, deployment and publication holds. It may integrate compatible upstream behavior and must leave incompatible functionality disabled. Interdependent changes that cannot be decided safely require review.
+
+For a file in the trusted Compose inventory, the resolver may explicitly return `KEEP_CUSTOM` when the complete custom file meets those requirements. Git restores the exact file from the pinned custom commit in the disposable clone and verifies its staged identity. This discards upstream changes to that file for this candidate. Review the `custom-preserved` fingerprint in the report. Other paths cannot use this decision. Unreviewed Compose files appear as preliminary CP-009 findings in `blockers.json` and remain subject to the release gate.
+
+The resolver may decline with one line, such as `BLOCK host_mount 1` or `BLOCK incomplete all`. Only `1` identifies the current file. The guard derives the fingerprint locally. A file-specific refusal remains binding while the worker investigates other files. A general refusal stops immediately. Free-form refusals, unknown categories, extra lines and invalid references after `BLOCK` stop with `unspecified` and no location.
+
+The worker validates patches one at a time against their assigned paths. Any refusal prevents a candidate commit and integration. Only the redacted decisions survive a stopped run. Recovery recreates the conflict checkpoint and repeats checks without reusing partial edits or approvals. Multiple CLI calls share the existing overall timeout.
 
 Check `resolver-failed`, `missing-reply` or `invalid-reply` before retrying the resolver. A rejected patch requires manual inspection of scope, file types and remaining markers. `patch-validated` covers only the temporary patch and marker checks. Candidate scanning, protected-path review and independent approvals still apply.
 
