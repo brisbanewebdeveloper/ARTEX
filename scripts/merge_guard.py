@@ -1223,7 +1223,33 @@ def offline() -> int:
     return snapshot_scan(Path(__file__).resolve().parents[1], "HEAD", incoming=False)
 
 
-def inventory_conflicts() -> None:
+def preview_staged_checks(base: str, unmerged: set[bytes]) -> None:
+    """Report downstream checks on cleanly staged paths while conflicts remain."""
+    protected = set(protected_paths(base, "", staged=True)) - unmerged
+    if protected:
+        record("candidate-preview", value="protected-paths", locations=sorted(
+            hashlib.sha256(path).hexdigest()[:20] for path in protected))
+    # Git prints source excerpts in this diagnostic. Only the fingerprint and
+    # line number from verified staged paths may enter the report.
+    changed = set(git("diff", "--cached", "--no-renames", "--name-only", "-z", base).split(b"\0")[:-1]) - unmerged
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run(["git", "-C", "candidate", "diff", "--cached", "--check", "--no-color",
+                                 base], env=dict(os.environ, LC_ALL="C"), stdout=output, stderr=output)
+        output.seek(0)
+        lines = output.read(1024 * 1024 + 1)
+    if result.returncode not in (0, 2) or len(lines) > 1024 * 1024:
+        record("candidate-preview", value="git-check-incomplete")
+        return
+    findings = []
+    for row in lines.split(b"\n"):
+        match = re.fullmatch(rb"(.+):([1-9][0-9]{0,8}): (trailing whitespace\.|new blank line at EOF\.|leftover conflict marker)", row)
+        if match and match[1] in changed:
+            findings.append(dict(location=hashlib.sha256(match[1]).hexdigest()[:20], line=int(match[2])))
+    if findings:
+        record("candidate-preview", value="git-check", count=len(findings), findings=findings[:64])
+
+
+def inventory_conflicts(base: str) -> None:
     """Record all unmerged paths before the working-tree scan or any resolver."""
     stages = {}
     for entry in git("ls-files", "--unmerged", "-z").split(b"\0")[:-1]:
@@ -1232,6 +1258,7 @@ def inventory_conflicts() -> None:
         stages.setdefault(name, {})[stage] = mode
     if not stages:
         raise ReviewStop("Git merge failed without unmerged entries. Check Git history and inputs.")
+    preview_staged_checks(base, set(stages))
     tracked = (Path("candidate") / os.fsdecode(p) for p in git("ls-files", "-z").split(b"\0")[:-1])
     unknown = compose_names(tracked) - set(POLICY["FILES"])
     if unknown:
@@ -1396,66 +1423,6 @@ def preflight(online=False):
     Path("review-schema.json").write_text(json.dumps(schema()))
 
 
-def conflict_refusal(reply: bytes) -> tuple[str, str | None]:
-    """Resolve a refusal against the post-baseline list, never a model-supplied path."""
-    unknown = ("unspecified", None)
-    match = re.fullmatch(rb"BLOCK ([a-z_]{1,32}) (all|[1-9][0-9]{0,8})\r?\n?", reply)
-    if not match:
-        return unknown
-    code = match[1].decode("ascii")
-    if code not in REASONS:
-        return unknown
-    if match[2] == b"all":
-        return code, None
-    index = int(match[2])
-    with Path("conflicts").open("rb") as paths:
-        for number, raw in enumerate(paths, 1):
-            if number == index and raw.endswith(b"\n"):
-                return code, hashlib.sha256(raw[:-1]).hexdigest()[:20]
-    return unknown
-
-
-def conflict_target() -> bytes:
-    """Bind each reply to exactly one worker-selected path."""
-    raw = Path("conflicts").read_bytes()
-    if raw.count(b"\n") != 1 or not raw.endswith(b"\n") or len(raw) < 2 or b"\0" in raw:
-        raise ReviewStop("Invalid single-file conflict scope.")
-    return raw[:-1]
-
-
-def check_conflict_reply(proposal: Path) -> None:
-    """Return only controlled actions. A scoped refusal still blocks the whole merge."""
-    target = conflict_target()
-    with proposal.open("rb") as stream:
-        # Every valid refusal fits in fewer than 64 bytes, including CRLF.
-        first = stream.read(64)
-        if first in (b"KEEP_CUSTOM", b"KEEP_CUSTOM\n", b"KEEP_CUSTOM\r\n"):
-            if os.fsdecode(target) in POLICY["FILES"]:
-                print("keep-custom")
-                return
-            record("conflict-decision", value="invalid-reply")
-            sys.exit("Invalid conflicts proposal.")
-        if first.startswith((b"diff --git ", b"--- ")):
-            stream.seek(0)
-            for line in stream:
-                if line.startswith(b"BLOCK") or b"\0" in line:
-                    break
-            else:
-                print("patch")
-                return
-        if not first.startswith(b"BLOCK"):
-            record("conflict-decision", value="invalid-reply" if first else "missing-reply")
-            sys.exit("Invalid conflicts proposal." if first else "Missing conflicts proposal.")
-
-    reason, location = conflict_refusal(first)
-    record("conflict-decision", value="declined", reason=reason, location=location)
-    if location is not None:
-        print(f"Codex declined conflicts. Reason {reason} at {location}.", file=sys.stderr)
-        print("hold")
-        return
-    sys.exit(f"Codex declined conflicts. Reason {reason}. See the review summary.")
-
-
 def review_queue(events: list[dict]) -> dict:
     """Summarize the last stop and separate predicted paths from actual gates."""
     result = {"stage": None, "reason": None, "incoming_paths": [], "protected_paths": [],
@@ -1471,6 +1438,10 @@ def review_queue(events: list[dict]) -> dict:
             result["incoming_refs"] = {key: event[key] for key in ("base", "ancestor", "commit") if key in event}
         elif kind == "compose-review-preview":
             result["unreviewed_compose"] = event["paths"]
+        elif kind == "candidate-preview":
+            result.setdefault("candidate_previews", []).append(event)
+        elif kind == "conflict-group":
+            result.setdefault("conflict_groups", []).append(event)
         elif kind == "host-review-required":
             result.update(protected_paths=event["paths"], protected_review=event.get("details", []),
                           reason="host-review")
@@ -1514,7 +1485,7 @@ def export_reports(path):
     queue = review_queue(events)
     (directory / "blockers.json").write_text(json.dumps(queue, indent=2) + "\n")
     groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review", "fixture-investigation"],
-              "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "checkpoint",
+              "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "conflict-group", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot", "host-review-required"],
               "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
@@ -1577,6 +1548,11 @@ def export_reports(path):
             lines.append(f"  - {event['kind']} at `{event['location']}`")
         elif kind == "compose-review-preview":
             lines.append(f"- Preliminary CP-009 — {len(event['paths'])} unreviewed Compose files. See blockers.json.")
+        elif kind == "candidate-preview":
+            count = event.get("count", len(event.get("locations", ())))
+            lines.append(f"- Preliminary candidate {event['value']} — {count}. See blockers.json.")
+        elif kind == "conflict-group" and event["value"] != "planned":
+            lines.append(f"- Conflict group {event['group']} — {event['value']}")
         elif kind == "conflict-decision":
             detail = event["value"]
             if detail == "declined":
@@ -1646,17 +1622,20 @@ if __name__ == "__main__":
                           review_base=params[1] if task != "incoming" else "",
                           investigate=task in ("incoming-investigate", "incoming-sources"))
         elif task == "conflicts":
-            inventory_conflicts()
+            inventory_conflicts(params[0])
             secrets("conflicted")
         elif task == "check-crlf":
             check_crlf(*params)
         elif task == "prepare-candidate":
             prepare_candidate(*params)
-        elif task == "conflict-reply":
-            check_conflict_reply(Path(params[0]))
-        elif task == "conflict-result":
-            outcome = {"patch": "patch-validated", "keep-custom": "custom-preserved"}[params[0]]
-            record("conflict-decision", value=outcome, location=hashlib.sha256(conflict_target()).hexdigest()[:20])
+        elif task == "resolve-groups":
+            resolver = runpy.run_path(str(Path(__file__).resolve().with_name("merge_conflicts.py")))
+            base, tip, mode, restored = params
+            try:
+                resolver["resolve"](base, tip, mode, restored == "conflicts", record, secrets,
+                                    set(POLICY["FILES"]), set(REASONS))
+            except resolver["ConflictStop"] as error:
+                raise ReviewStop(str(error)) from None
         elif task == "secrets":
             secrets()
         elif task == "scan":

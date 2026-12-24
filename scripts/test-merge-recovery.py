@@ -15,6 +15,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parent
 GUARD = runpy.run_path(str(HERE / "merge_guard.py"))
 CHECKPOINT = runpy.run_path(str(HERE / "merge_checkpoint.py"))
+RESOLVER = runpy.run_path(str(HERE / "merge_conflicts.py"))
 
 
 def git(*args: str) -> str:
@@ -134,6 +135,91 @@ class HostReview(unittest.TestCase):
         self.assertIn("Automatic recovery unavailable", output.getvalue())
         self.assertNotIn("Preliminary protected paths", output.getvalue())
         self.assertFalse(self.log.exists())
+
+
+class ConflictRecovery(unittest.TestCase):
+    def test_only_three_corrections_follow_a_mechanical_failure(self) -> None:
+        choose = RESOLVER["choose_resolution"]
+        retries = []
+        events = []
+
+        def request(_base, _tip, _scope, _group, retry):
+            retries.append(retry)
+            return str(len(retries)).encode()
+
+        def record(_event, **fields):
+            events.append(fields)
+
+        with patch.dict(choose.__globals__, request=request, apply_patch=lambda *_: "patch-context"):
+            with self.assertRaisesRegex(RESOLVER["ConflictStop"], "retry-limit"):
+                choose("base", "tip", "helm", ["Chart.yaml"], None, record, set(), set())
+        self.assertEqual(retries, ["", "patch-context", "patch-context", "patch-context"])
+        self.assertEqual([event["attempt"] for event in events], [1, 2, 3])
+
+    def test_checkpoint_rejects_malformed_or_changed_group_state(self) -> None:
+        baseline = dict(version=1, baseline="tree", groups={"helm": ["deploy/helm/Chart.yaml"]}, results={})
+        invalid = [None, {"kind": "patch", "data": 17}, {"kind": "keep-custom", "data": []},
+                   {"kind": "declined", "data": ["incomplete", True]},
+                   {"kind": "declined", "data": ["incomplete", 2]}]
+        for result in invalid:
+            with self.subTest(result=result), self.assertRaises(RESOLVER["ConflictStop"]):
+                if result is not None:
+                    result["requires"] = "0" * 64
+                changed = dict(baseline, results={"helm": result})
+                RESOLVER["load_results"](json.dumps(changed).encode(), baseline, {"incomplete"})
+        changed = dict(baseline, baseline="different tree")
+        with self.assertRaisesRegex(RESOLVER["ConflictStop"], "stale conflict progress"):
+            RESOLVER["load_results"](json.dumps(changed).encode(), baseline, {"incomplete"})
+
+    def test_scoped_hold_blocks_dependencies_and_retains_independent_resolution(self) -> None:
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        self.enterContext(patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "",
+            "GIT_AUTHOR_NAME": "Test", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "MERGE_CHECKPOINT": str(Path.cwd() / "checkpoint"),
+        }))
+        Path("candidate").mkdir()
+        git("init", "-qb", "custom")
+        paths = ["sandbox/runner.go", "sandbox/types.go", "deploy/helm/Chart.yaml", "docker-compose.yml", "z.txt"]
+        marker = b"header\n<<<<<<< HEAD\ncustom\n=======\nincoming\n>>>>>>> main\nfooter\n"
+        for name in paths:
+            target = Path("candidate") / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(marker)
+        base = snapshot()
+        Path("resolver-paths").write_bytes(b"".join(name.encode() + b"\0" for name in paths))
+        requests = []
+        events = []
+        scans = []
+
+        def reply(_base, _tip, scope, group, _retry):
+            requests.append(scope)
+            if group == "runner-sandbox":
+                return b"BLOCK incomplete 2"
+            return b'{"replacements":[{"file":1,"region":1,"text":"resolved\\n"}]}'
+
+        def record(event, **fields):
+            events.append(dict(event=event, **fields))
+
+        resolve = RESOLVER["resolve"]
+        with patch.dict(resolve.__globals__, request=reply):
+            with self.assertRaisesRegex(RESOLVER["ConflictStop"], "manual review"):
+                resolve(base, base, "merge", False, record, scans.append, {"docker-compose.yml"}, {"incomplete"})
+            self.assertEqual(requests, [paths[:2], ["z.txt"]])
+            self.assertEqual({e["group"] for e in events if e["value"] == "dependency-blocked"},
+                             {"helm", "compose-" + sha256(b"docker-compose.yml").hexdigest()[:20]})
+            self.assertEqual(Path("candidate/z.txt").read_text(), "header\nresolved\nfooter\n")
+            self.assertEqual(scans, ["candidate"])
+            git("restore", "--source=HEAD", "--staged", "--worktree", "--", "z.txt")
+            with redirect_stdout(StringIO()):
+                CHECKPOINT["load"](Path("checkpoint"), "load")
+            requests.clear()
+            with self.assertRaisesRegex(RESOLVER["ConflictStop"], "manual review"):
+                resolve(base, base, "merge", True, record, scans.append, {"docker-compose.yml"}, {"incomplete"})
+            self.assertEqual(requests, [])
+            self.assertEqual(scans, ["candidate", "candidate"])
+            self.assertEqual(Path("candidate/z.txt").read_text(), "header\nresolved\nfooter\n")
 
 
 if __name__ == "__main__":

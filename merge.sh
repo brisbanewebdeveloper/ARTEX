@@ -234,9 +234,9 @@ main(){
       if ! git -c rerere.enabled=false merge --no-ff --no-commit "$tip"; then
         event stage conflicts
         event conflict "$tip"
-        (cd "$scratch" && python3 -I "$guard" conflicts)
-        save_progress conflicts
-        resolve_conflicts
+        (cd "$scratch" && python3 -I "$guard" conflicts "$base")
+        if [[ $restored != conflicts ]]; then save_progress conflicts; fi
+        resolve_conflicts "$restored"
       fi
       event stage validation
       git diff --quiet || die "Unstaged candidate changes."

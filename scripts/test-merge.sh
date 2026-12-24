@@ -1,8 +1,67 @@
 #!/usr/bin/env bash
-# Local fixtures only. No network, real Codex calls or ARTEX commands.
+# Local fixtures by default. --pinned simulates conflict replies only.
 set -euo pipefail
 trap 'printf "Merge test failed at line %s\n" "$LINENO" >&2' ERR
 cd "$(dirname "$0")/.."
+if [[ ${1:-} == --pinned ]]; then
+  [[ $# == 3 && $2 =~ ^[0-9a-f]{40}$ && $3 =~ ^[0-9a-f]{40}$ ]] ||
+    { echo 'Usage: bash scripts/test-merge.sh --pinned CUSTOM_COMMIT MAIN_COMMIT' >&2; exit 2; }
+  unset OPENAI_API_KEY OPENAI_SECRET CODEX_API_KEY
+  if ! codex login status 2>&1 | grep -Fxq 'Logged in using ChatGPT'; then
+    echo 'The pinned fixture review requires a ChatGPT-authenticated Codex CLI.' >&2
+    exit 1
+  fi
+  umask 077
+  root=$PWD base=$2 tip=$3 mode=dry
+  guard=$root/scripts/merge_guard.py
+  # shellcheck source=scripts/merge_review.sh
+  source "$root/scripts/merge_review.sh"
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  MERGE_LOG=$(mktemp /tmp/artex-pinned-review.XXXXXXXX)
+  export MERGE_LOG
+  export MERGE_SCRATCH=$scratch MERGE_OFFLINE_CACHE=1 GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1
+  name=Rehearsal email=rehearsal@example.invalid
+  isolate_candidate_git
+  printf 'Pinned rehearsal %s %s\n' "$base" "$tip"
+  echo 'Real isolated Gitleaks and Codex fixture review. Simulated conflict refusals.'
+  printf 'Redacted evidence %s\n' "$MERGE_LOG"
+  cd "$scratch"
+  git clone --quiet --no-local --no-checkout --template= -- "$root" candidate
+  git -C candidate update-ref refs/heads/custom "$base"
+  git -C candidate update-ref refs/heads/main "$tip"
+  [[ $(git -C candidate rev-parse --verify 'refs/heads/custom^{commit}') == "$base" &&
+     $(git -C candidate rev-parse --verify 'refs/heads/main^{commit}') == "$tip" ]]
+  python3 -I "$guard" incoming-sources "$tip" "$base" > fixture-receipt
+  git -C candidate switch --quiet --detach "$base"
+  if git -C candidate -c rerere.enabled=false merge --no-ff --no-commit "$tip" >git-merge.log 2>&1; then
+    python3 -I "$guard" secrets
+    echo 'No conflicts in the pinned rehearsal.'
+    exit 0
+  fi
+  python3 -I "$guard" conflicts "$base"
+  mkdir mock
+  cat > mock/codex <<'MOCK'
+#!/usr/bin/env bash
+set -eu
+while [[ $1 != --output-last-message ]]; do shift; done
+cat >/dev/null
+printf '%s\n' 'BLOCK incomplete 1' > "$2"
+MOCK
+  chmod 700 mock/codex
+  export PATH="$scratch/mock:$PATH"
+  set +e
+  (set -e; cd candidate; resolve_conflicts '')
+  code=$?
+  set -e
+  if [[ $code == 1 ]] && grep -q '"event": "conflict-decision", "value": "declined"' "$MERGE_LOG" &&
+     grep -q '"event": "check-failed", "stage": "resolve-groups", "error": "Conflict groups require manual review' "$MERGE_LOG"; then
+    printf 'Pinned resolver stopped for simulated refusals (resolver exit %s).\n' "$code"
+    exit 0
+  fi
+  echo 'Pinned rehearsal did not reach the expected resolver refusal.' >&2
+  exit 1
+fi
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
@@ -11,7 +70,8 @@ export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
 python3 -IB scripts/test-merge-crlf.py
 python3 -IB scripts/test-merge-recovery.py
-cp merge.sh scripts/merge_guard.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
+cp merge.sh scripts/merge_guard.py scripts/merge_conflicts.py scripts/merge_fixtures.py \
+  scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
 mkdir "$temp/scripts"
 cp scripts/merge_review.sh "$temp/scripts/"
 # These shell fixtures simulate scanner exits and reports. Only replace the
@@ -55,7 +115,7 @@ cd "$temp"
       -e "s/^  local old_main=.*/  local old_main=$snapshot/" ../scripts/merge_review.sh > ../policy
   # shellcheck disable=SC1091
   source ../policy
-  resolve_conflicts
+  resolve_conflicts ''
   test "$(git rev-parse :file)" = "$(git rev-parse "$tip:file")"
   grep -q "$tip" "$MERGE_LOG"
 )
@@ -183,10 +243,23 @@ case "$prompt" in
     [[ $prompt == *'publication holds take priority'* && $(wc -l < conflicts) == 1 ]]
     case "$RESULT" in
       badkeep) echo KEEP_CUSTOM; exit ;;
-      multi|multi_hold|multi_global|multi_cross)
-        # Every request must see the original conflicted state.
-        grep -q '^<<<<<<< ' candidate/docker-compose.yml
-        grep -q '^<<<<<<< ' candidate/file
+      structured) printf '%s\n' '{"replacements":[{"file":1,"region":1,"text":"local\nconflicting\n"}]}'; exit ;;
+      extra_region) printf '%s\n' '{"replacements":[{"file":1,"region":1,"text":"local\n"},null]}'; exit ;;
+      stale_patch|repeat_patch|corrupt_patch|retry_refusal)
+        if [[ $prompt == *'previous patch failed'* && $RESULT == retry_refusal ]]; then
+          echo 'BLOCK privilege_boundary 1'; exit
+        fi
+        if [[ $prompt != *'previous patch failed'* || $RESULT == repeat_patch ]]; then
+          if [[ $RESULT == corrupt_patch ]]; then
+            printf '%s\n' '--- a/file' '+++ b/file' '@@ malformed' '-stale' '+resolved'
+          else
+            printf '%s\n' '--- a/file' '+++ b/file' '@@ -1 +1 @@' '-stale' '+resolved'
+          fi
+          exit
+        fi ;;
+      multi|multi_hold|multi_global|multi_cross|multi_staged)
+        # Later requests may see completed groups, but their scope is still conflicted.
+        grep -q '^<<<<<<< ' "candidate/$(cat conflicts)"
         if [[ $(cat conflicts) == docker-compose.yml ]]; then
           case $RESULT in
             multi_hold) echo 'BLOCK host_mount 1' ;;
@@ -197,7 +270,8 @@ case "$prompt" in
           esac
           exit 0
         fi
-        [[ $(cat conflicts) == file ]] ;;
+        [[ $(cat conflicts) == file ]]
+        if [[ $RESULT == multi_staged ]]; then echo 'BLOCK incomplete 1'; exit; fi ;;
       uncertain) echo 'BLOCK ambiguous PRIVATE_CANARY'; exit ;;
       scoped) echo 'BLOCK privilege_boundary 1'; exit ;;
       general) printf 'BLOCK incomplete all\r\n'; exit ;;
@@ -303,13 +377,13 @@ git remote set-url origin "$url"
 git remote add upstream "$temp/upstream"
 git switch -qc custom
 mkdir -p scripts
-cp ../merge_guard.py ../merge_fixtures.py ../merge_checkpoint.py ../scanner_support.py ../compose_policy.py scripts/
+cp ../merge_guard.py ../merge_conflicts.py ../merge_fixtures.py ../merge_checkpoint.py ../scanner_support.py ../compose_policy.py scripts/
 cp ../scripts/merge_review.sh scripts/
 cp ../merge.sh .
 echo custom > feature
 touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
 printf 'held\n' > docker-compose.yml
-git add merge.sh feature scripts/merge_guard.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
+git add merge.sh feature scripts/merge_guard.py scripts/merge_conflicts.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
 base=$(git rev-parse HEAD)
@@ -593,7 +667,7 @@ done
 check_stop scoped 'Codex declined conflicts' 'declined (privilege_boundary)'
 fingerprint=$(printf file | sha256sum | cut -c1-20)
 grep -Fq "declined (privilege_boundary) at \`$fingerprint\`" "$summary"
-test "$(grep -c "$fingerprint" "$details")" = 2
+test "$(grep -c "\"location\": \"$fingerprint\"" "$details")" = 2
 check_stop general 'Codex declined conflicts' 'declined (incomplete)'
 grep -q '"location": null' "$details"
 check_stop missing 'Missing conflicts proposal' missing-reply
@@ -602,6 +676,23 @@ check_stop mixed 'Invalid conflicts proposal' invalid-reply
 check_stop invalidpatch 'Invalid conflicts patch' invalid-patch
 check_stop unrelated 'Unrelated conflict edit' unrelated-edit
 check_stop badkeep 'Invalid conflicts proposal' invalid-reply
+check_stop extra_region 'Invalid conflicts proposal' invalid-reply
+check_stop repeat_patch 'No progress correcting patch' no-progress
+test "$(grep -c '^Task: conflicts' ../calls)" = 2
+check_stop retry_refusal 'Codex declined conflicts' 'declined (privilege_boundary)'
+test "$(grep -c '^Task: conflicts' ../calls)" = 2
+for result in structured stale_patch corrupt_patch; do
+  : > ../calls
+  RESULT=$result ./merge.sh --dry-run >../log 2>&1 || { cat ../log; exit 1; }
+  summary=$(sed -n 's/^Review summary //p' ../log)
+  grep -q 'patch-validated at' "$summary"
+  if [[ $result == structured ]]; then
+    test "$(grep -c '^Task: conflicts' ../calls)" = 1
+  else
+    test "$(grep -c '^Task: conflicts' ../calls)" = 2
+    grep -q 'mechanical-retry' "$summary"
+  fi
+done
 # A scoped refusal permits independent analysis but never a candidate commit.
 echo incoming > ../upstream/docker-compose.yml
 git -C ../upstream add docker-compose.yml
@@ -635,6 +726,17 @@ for result in multi_hold multi_global multi_cross multi; do
   if [[ $result != multi ]] && grep -q '^Perform a fresh' ../calls; then exit 1; fi
   test "$(git rev-parse HEAD)" = "$base"
 done
+state=.git/artex-merge.pause
+if RESULT=multi_staged ./merge.sh >../log 2>&1; then exit 1; fi
+cp "$state" ../group-progress
+: > ../calls
+if SYNC_FAIL=yes RESULT=resolverfail ./merge.sh >../log 2>&1; then exit 1; fi
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q 'Conflict group compose-.* — restored' "$summary"
+grep -q 'declined (incomplete)' "$summary"
+if grep -Eq '^Task: conflicts|^Perform a fresh' ../calls; then exit 1; fi
+cmp "$state" ../group-progress
+./merge.sh --abort >../log 2>&1
 echo '{}' > ../upstream/docker-compose.extra.yml
 git -C ../upstream add docker-compose.extra.yml
 git -C ../upstream commit -qm 'unreviewed overlay'
@@ -647,13 +749,15 @@ RESULT=block reject 'Review blocked'
 # Recreate only the unresolved merge. Then reuse the checked candidate across
 # a failed review, without syncing the fork or retaining an approval.
 state=.git/artex-merge.pause
+if RESULT=resolverfail ./merge.sh >../log 2>&1; then exit 1; fi
+cp "$state" ../conflict-pins-only
 if RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
 test -f "$state"
 cp "$state" ../conflict-pins
 : > ../calls
 if SYNC_FAIL=yes RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Codex declined conflicts' ../log
-test "$(grep -c '^Task: conflicts' ../calls)" = 1
+if grep -q '^Task: conflicts' ../calls; then exit 1; fi
 cmp "$state" ../conflict-pins
 # Conflict pins can be rebuilt on a descendant, but saved candidates stay protected.
 advanced=$(git commit-tree -m advanced 'HEAD^{tree}' -p "$base")
@@ -673,7 +777,7 @@ test "$(git rev-parse HEAD)" = "$advanced"
 grep -q 'Paused stage conflicts' ../status
 grep -q "Pinned custom $advanced" ../status
 grep -q "Pinned main $(git rev-parse main)" ../status
-cp ../conflict-pins "$state"
+cp ../conflict-pins-only "$state"
 git update-ref refs/heads/custom "$base" "$advanced"
 if SYNC_FAIL=yes RESULT=block ./merge.sh --resolve >../log 2>&1; then exit 1; fi
 grep -q 'Review blocked' ../log || { cat ../log; exit 1; }

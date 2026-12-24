@@ -19,16 +19,20 @@ def digest(stream) -> bytes:
 
 
 PINS_ONLY = ("incoming", "conflicts")
+GROUP_PROGRESS = Path("conflict-progress.json")
+MAX_GROUP_PROGRESS = 16 * 1024 * 1024
 
 
-def save(path: Path, base: str, tip: str, candidate: str) -> None:
+def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"") -> None:
     """Atomically replace the last checkpoint. Exclude both parents from the bundle."""
+    require(not progress or (candidate == "conflicts" and len(progress) <= MAX_GROUP_PROGRESS))
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         pending = Path(tmp) / "pending"
         with pending.open("w+b", buffering=0) as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(b"ARTEX1 " + b"0" * 64 + b"\n")
             stream.write(f"{base} {tip} {candidate}\n".encode("ascii"))
+            stream.write(progress)
             if candidate not in PINS_ONLY:
                 subprocess.run(["git", "-C", "candidate", "bundle", "create", "-", "HEAD",
                                 "^" + base, "^" + tip], stdout=stream, check=True)
@@ -38,6 +42,11 @@ def save(path: Path, base: str, tip: str, candidate: str) -> None:
             stream.write(checksum)
             os.fsync(stream.fileno())
         pending.replace(path)
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
 
 
 def load(path: Path, action: str) -> tuple[str, str, str] | None:
@@ -52,8 +61,13 @@ def load(path: Path, action: str) -> tuple[str, str, str] | None:
         fields = stream.readline(128)
         require(bool(re.fullmatch(rb"[0-9a-f]{40} [0-9a-f]{40} (incoming|conflicts|[0-9a-f]{40})\n", fields)))
         base, tip, candidate = fields.decode("ascii").split()
-        if candidate in PINS_ONLY:
+        if candidate == "incoming":
             require(not stream.read(1))
+        elif candidate == "conflicts":
+            require(info.st_size - stream.tell() <= MAX_GROUP_PROGRESS)
+            if action == "load" and (progress := stream.read()):
+                with GROUP_PROGRESS.open("xb") as pending:
+                    pending.write(progress)
         else:
             require(info.st_size > stream.tell())
         if action == "status":
