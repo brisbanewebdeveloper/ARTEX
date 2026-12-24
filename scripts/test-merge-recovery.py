@@ -140,6 +140,39 @@ class HostReview(unittest.TestCase):
 
 
 class ConflictRecovery(unittest.TestCase):
+    def test_dependency_cli_is_read_only_bounded_and_structural(self) -> None:
+        expected = {key: choices[0] for key, choices in RESOLVER["OPTIONS"].items()}
+        payload = json.dumps(expected).encode("ascii")
+        cases = [
+            payload, b'{"contract":"PRIVATE_CANARY"}', b"BLOCK dependency 5",
+            b'{"contract":"unknown",' + payload[1:], payload + b"\nBLOCK", b"X" * 2049,
+            json.dumps(dict(expected, contract="refuse")).encode(),
+            json.dumps(dict(expected, contract="unknown")).encode(),
+            json.dumps(dict(expected, extra="PRIVATE_CANARY")).encode(),
+            json.dumps(dict(expected, network=["PRIVATE_CANARY"])).encode(),
+        ]
+        for raw in cases:
+            def simulate(argv: list[str], **kwargs) -> subprocess.CompletedProcess:
+                self.assertEqual(argv[:2], ["codex", "exec"])
+                self.assertEqual(argv[argv.index("--sandbox") + 1], "read-only")
+                self.assertIn("--ephemeral", argv)
+                self.assertIn("--ignore-user-config", argv)
+                self.assertLessEqual(kwargs["timeout"], 90)
+                self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+                self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
+                self.assertEqual(set(os.listdir(kwargs["cwd"])), {"schema.json"})
+                self.assertNotIn(b"PRIVATE_CANARY", kwargs["input"])
+                self.assertIn(b'"bridge_mocks": 3', kwargs["input"])
+                self.assertNotIn("OPENAI_API_KEY", kwargs["env"])
+                Path(argv[argv.index("--output-last-message") + 1]).write_bytes(raw)
+                return subprocess.CompletedProcess(argv, 0)
+
+            with self.subTest(size=len(raw)), patch("subprocess.run", simulate):
+                result = RESOLVER["dependency_vote"]({"bridge_mocks": 3})
+                self.assertEqual(result, expected if raw == payload else None)
+        with patch("subprocess.run", side_effect=subprocess.TimeoutExpired("codex", 90)):
+            self.assertIsNone(RESOLVER["dependency_vote"]({}))
+
     def test_prompt_echo_does_not_mask_outages_or_override_real_denials(self) -> None:
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
         request = RESOLVER["request"]

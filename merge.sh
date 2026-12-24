@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Recovery commands: ./merge.sh --status | --continue | --resolve | --restart | --abort
+# Recovery commands: ./merge.sh --status | --diagnose-dependency | --continue | --resolve | --restart | --abort
 # ./merge.sh [--check-scanners | --check-codex | --push | --dry-run | --audit-only] [--max-iterations N]
 # Plain runs recover valid checkpoints first. Only fresh runs sync fork main.
 # --push controls only publication of custom. Requires authenticated gh and Codex.

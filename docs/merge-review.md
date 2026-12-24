@@ -396,6 +396,44 @@ Use `resolver-failed`, `missing-reply`, `invalid-reply` and the group result to 
 
 ### Runner and sandbox dependency review
 
+Run `./merge.sh --diagnose-dependency` from the checkout that owns the checkpoint.
+If that checkout still has the old worker, run the new trusted supervisor **from the paused custom checkout**
+with `python3 -I -B /absolute/path/to/reviewed-worker/scripts/merge_guard.py run --diagnose-dependency`.
+Replace the path with the reviewed local worker path. The current directory selects the private
+Git state. The command validates the private header, both pins, group and file number before
+reading local objects. It runs offline without resuming, writing progress or calling Codex.
+For another scoped dependency it reports a redacted target and ancestor/parent object identities
+for manual comparison. Missing objects, bad scope or ambiguous ancestry stop diagnosis.
+
+For the legacy eight-complete, six-waiting refusal, compare the incoming cancellation method
+at lines 99–106 with the insertion before the custom fake's Kill method at line 96. Verify the
+printed **custom-only** digest independently. Git already merges that method cleanly. The
+remaining marker covers Compose behavior. The saved refusal supplies only its category and
+scope. A human must review the scoped change and commit it on custom before explicit
+`./merge.sh --restart`. Never apply the eventual merged-test digest as a custom-only edit.
+Check both main refs and review the fresh merge separately. The diagnosis grants no approval.
+
+On a fresh, unrefused group with the reviewed ancestry, interface and policy, the worker
+checks the common ancestor, both parent trees, cancellation consumers, bridge fixtures,
+module imports, held manifests and exact staged marker blob. A reviewed custom-only cancellation
+seed is also recognized. A separate ephemeral read-only CLI request receives only fixed-schema
+flags and counts in an empty directory. The reply selects among alternative explanations.
+Only a full match to independently recomputed obligations permits local assembly. The CLI
+cannot supply code or paths. The worker saves a pending record before the single bounded
+request and saves validated local evidence, hashes and state. A refusal, malformed reply,
+timeout or interruption holds that scope. Inspect `--status`, review a correction to the
+runner test and use explicit `--restart`. A scope change, policy drift or stale evidence stops
+replay. Existing saved refusals always take precedence.
+
+The correction is confined to the scratch test. The four other runner files still require
+group review. The complete delta goes through scope, whitespace, scan and replay checks.
+The proposal keeps the incoming cancellation and bridge regressions, raw YAML checks and
+config-only renderer. It checks the held manifests for denied sockets, disconnected networks,
+zero scale and mandatory sandboxing. Missing Landlock and budget forwarding is accepted only
+on a disconnected service explicitly held at zero. Present keys must forward exactly. Review
+that deployment gap independently before any activation. Downstream policy, scanner findings,
+human review and both final checks still apply. The investigation runs no candidate code.
+
 At the offline pins, inspect incoming `sandbox/runner.go:24` and `sandbox/sandbox_test.go:99` together with the custom fake backend. The new backend contract needs cancellation of a single execution. Preserve worker lifetime, locking, missing-task and invalid-ID behavior and check the expectations in `sandbox/cancel_exec_test.go`. A fixture-only method that always returns success would lose evidence.
 
 Review the separate Compose assertions in incoming `sandbox/sandbox_test.go:441–467` and `:527–530`. They expect a runner network and a configurable engine socket. The held policy rejects engine access under CP-002 and requires disconnected services. Retain denial regressions, read-only roots, the VM restriction and zero scale. Inspect the exact conflict regions and non-conflicting surrounding edits. These are compatibility findings. The saved refusal alone cannot identify its cause.

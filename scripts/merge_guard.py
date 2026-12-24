@@ -45,6 +45,15 @@ def supervise(args):
             sys.exit("Another merge review is active in this checkout.")
         if args == ["--status"]:
             return paused_preview(Path(git_dir) / "artex-merge.pause", report=False)
+        if args[:1] == ["--diagnose-dependency"]:
+            if len(args) != 1:
+                sys.exit("Use --diagnose-dependency alone.")
+            helper = runpy.run_path(str(Path(__file__).with_name("merge_checkpoint.py")))
+            try:
+                helper["load"](Path(git_dir) / "artex-merge.pause", "diagnose", *REASONS)
+            except (ValueError, TypeError, KeyError, RecursionError, OSError, subprocess.SubprocessError):
+                sys.exit("No verified scoped dependency refusal. Check ./merge.sh --status and pinned Git objects.")
+            return 0
         return run_worker(args, git_dir)
     finally:
         os.close(lock)
@@ -881,7 +890,10 @@ def paused_preview(path: Path, *, report: bool) -> int:
             print("Main refs differ from the checkpoint. Automatic recovery unavailable.")
             return 0
         if saved == base:
-            print("Eligible to resume the pinned stage after checkout checks.")
+            if stage == "refused":
+                print("Saved hold retained. Resume cannot repeat or clear a refused decision.")
+            else:
+                print("Eligible to resume the pinned stage after checkout checks.")
         else:
             print("Current custom", base)
             if stage == "refused":

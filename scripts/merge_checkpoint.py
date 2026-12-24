@@ -45,6 +45,13 @@ def check_restart(progress: bytes, base: str, tip: str, current: str, mode: str)
         require(saved.get("pins") == [base, tip])
     groups, results = saved.get("groups"), saved.get("results")
     require(isinstance(groups, dict) and isinstance(results, dict) and set(results) <= set(groups))
+    if "dependency" in saved:
+        review = saved["dependency"]
+        require(isinstance(review, dict) and review.get("pins") == [base, tip]
+                and groups.get("runner-sandbox") == resolver["RUNNER_SCOPE"])
+        if review.get("state") != "verified":
+            if mode != "--restart" or not changed_blob(base, current, resolver["TEST"]):
+                raise SystemExit("Dependency hold retained. Review and correct the runner test before explicit --restart.")
     for group, result in results.items():
         require(isinstance(result, dict) and result.get("kind") in (
             "patch", "keep-custom", "recovery", "declined", "stopped"))
@@ -92,11 +99,21 @@ def show_progress(progress: bytes) -> bool:
     print("Groups to revalidate", completed)
     groups = document.get("groups")
     require(isinstance(groups, dict) and set(results) <= set(groups))
+    if "dependency" in document:
+        review = document["dependency"]
+        require(isinstance(review, dict) and review.get("state") in ("pending", "blocked", "verified"))
+        print("Runner dependency investigation", review["state"], "— subject to pinned revalidation.")
+        if review["state"] != "verified":
+            print("Automatic investigation stopped. Review sandbox/sandbox_test.go before explicit --restart.")
     for group, result in results.items():
         require(isinstance(result, dict))
         label = group if group in ("runner-sandbox", "helm") else "compose" if group.startswith("compose-") else "file"
         if result.get("kind") in ("declined", "stopped"):
             print(label, "requires manual review. Correct the refused input on custom before explicit --restart.")
+            data = result.get("data")
+            if (result["kind"] == "declined" and isinstance(data, list) and len(data) == 2
+                    and data[0] == "dependency" and type(data[1]) is int and 0 < data[1] <= 128):
+                print("Scoped dependency refusal, file", data[1], "— ./merge.sh --diagnose-dependency")
             if label == "runner-sandbox":
                 waiting = sum(name == "helm" or name.startswith("compose-") for name in groups)
                 print("Dependent groups waiting for runner review", waiting)
@@ -124,7 +141,8 @@ def show_progress(progress: bytes) -> bool:
         else:
             print("Git diagnostics", counts["diagnostics"], "including possible CRLF lines", counts["crlf"],
                   "— verify staged identity and both parents during validation.")
-    return any(result.get("kind") in ("declined", "stopped") for result in results.values())
+    return (document.get("dependency", {}).get("state") in ("blocked", "pending")
+            or any(result.get("kind") in ("declined", "stopped") for result in results.values()))
 
 
 def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"") -> None:
@@ -153,6 +171,74 @@ def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"")
             os.close(parent)
 
 
+def diagnose(progress: bytes, base: str, tip: str, *reasons: str) -> None:
+    """Recompute the advisory from local objects only. No replay or state extraction."""
+    resolver = runpy.run_path(str(Path(__file__).with_name("merge_conflicts.py")))
+    saved = json.loads(progress, object_pairs_hook=resolver["fields"])
+    require(isinstance(saved, dict) and type(saved.get("version")) is int and saved["version"] in (1, 2))
+    if saved["version"] == 2:
+        require(saved.get("pins") == [base, tip])
+    groups = saved.get("groups")
+    require(isinstance(groups, dict) and 1 <= len(groups) <= 128)
+    require(all(isinstance(scope, list) and scope and all(isinstance(p, str) for p in scope)
+                and resolver["group_paths"](scope) == {group: scope} for group, scope in groups.items()))
+    require(isinstance(saved.get("baseline"), str) and re.fullmatch("[a-f0-9]{40}", saved["baseline"]))
+    expected = dict(version=2, baseline=saved["baseline"], pins=[base, tip], groups=groups, results={}, preview={})
+    results = resolver["load_results"](progress, expected, {"dependency", *reasons})["results"]
+    declined = [(group, item["data"][1]) for group, item in results.items()
+                if item["kind"] == "declined" and item["data"][0] == "dependency"]
+    require(declined and all(number for _, number in declined))
+    group, number = next(((key, num) for key, num in declined if key == resolver["RUNNER"]), declined[0])
+    target = groups[group][number - 1]
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*", target)
+            and not {".", "..", "secrets", ".git"} & set(target.split("/"))
+            and not target.endswith((".env", ".pem", ".key")))
+
+    def read(*args: str) -> bytes:
+        return subprocess.check_output(
+            ["/usr/bin/git", "--no-replace-objects", "--no-optional-locks", "--literal-pathspecs", *args],
+            env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1",
+                 "GIT_ALLOW_PROTOCOL": "", "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"},
+            stderr=subprocess.DEVNULL)
+
+    if (group != resolver["RUNNER"] or groups[group] != resolver["RUNNER_SCOPE"]
+            or target != resolver["TEST"] or tip != resolver["REVIEWED_MAIN"]
+            or base != resolver["REVIEWED_CUSTOM"]):
+        ancestors = read("merge-base", "--all", base, tip).split()
+        require(len(ancestors) == 1 and re.fullmatch(rb"[0-9a-f]{40}", ancestors[0]))
+        objects = []
+        for ref in (ancestors[0].decode(), base, tip):
+            entry = read("ls-tree", "-z", ref, "--", target)
+            require(entry.startswith((b"100644 blob ", b"100755 blob "))
+                    and entry.partition(b"\t")[2] == target.encode() + b"\0")
+            objects.append(entry.split()[2])
+        print("Scoped dependency refusal retained. Review file number", number, "in", resolver["group_label"](group))
+        print("Target fingerprint", resolver["path_id"](target))
+        print("Ancestor, custom and main blob identities", *(oid.decode() for oid in objects))
+        print("Both sides changed from the ancestor", objects[0] not in objects[1:])
+        print("Compare the changed interface, implementations, consumers and regression tests with deployment holds.")
+        print("No proven automatic correction. Independently review and commit the scoped correction before explicit --restart.")
+        return
+    proof, _ = resolver["runner_proof"](read, base, tip)
+    show_progress(progress)
+    print("Saved BLOCK dependency 5 retained. These are compatibility findings, not a model explanation.")
+    print("Verified common ancestor", proof["ancestor"])
+    print("Pinned custom", base, "and main", tip)
+    print("Review sandbox/sandbox_test.go. Port only the incoming fakeBackend.CancelExec method before Kill.")
+    print("The method already merges cleanly. This seed addresses the interface delta on custom.")
+    print("A separate conflict spans Compose assertions. Preserve non-conflicting edits on both sides.")
+    print("Compare incoming lines 99–106 with the insertion immediately before custom line 96.")
+    print("Expected custom-only test SHA-256", proof["seed"])
+    print("Check the reviewed snapshot with sha256sum sandbox/sandbox_test.go before committing.")
+    print("Check locking, ErrNotFound, invalid IDs and worker survival against runner.go and cancel_exec_test.go.")
+    print("For the eventual merge retain all three isolated bridge fixtures and docker_bridge_isolation_test.go.")
+    print("Replace socket grants and runner network expectations with denial checks, zero scale and network_mode none.")
+    print("Keep yaml.v3 for raw Landlock and budget tests and os/exec for config-only rendering.")
+    print("Held files lack forwarding. Review base, GHCR and sandbox inputs separately before release.")
+    print("Proposed merged test SHA-256", proof["proposal"])
+    print("Review the custom-only correction independently, commit on custom, verify both main refs, then ./merge.sh --restart.")
+
+
 def load(path: Path, action: str, *args: str) -> tuple[str, str, str] | None:
     """Check private ownership and integrity before extracting into new scratch space."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -165,6 +251,10 @@ def load(path: Path, action: str, *args: str) -> tuple[str, str, str] | None:
         fields = stream.readline(128)
         require(bool(re.fullmatch(rb"[0-9a-f]{40} [0-9a-f]{40} (incoming|conflicts|[0-9a-f]{40})\n", fields)))
         base, tip, candidate = fields.decode("ascii").split()
+        if action == "diagnose":
+            require(candidate == "conflicts" and info.st_size - stream.tell() <= MAX_GROUP_PROGRESS)
+            diagnose(stream.read(), base, tip, *args)
+            return
         refused = False
         if candidate == "incoming":
             require(not stream.read(1))

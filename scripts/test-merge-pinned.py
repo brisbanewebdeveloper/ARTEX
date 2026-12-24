@@ -1,10 +1,11 @@
 """Offline rehearsal driver for the disposable checkout in test-merge.sh."""
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from io import StringIO
 import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -13,6 +14,74 @@ HERE = Path(__file__).resolve().parent
 GUARD = runpy.run_path(str(HERE / "merge_guard.py"))
 WORKER = runpy.run_path(str(HERE / "merge_conflicts.py"))
 CHECKPOINT = runpy.run_path(str(HERE / "merge_checkpoint.py"))
+
+
+def legacy_refusal(groups: dict, tree: bytes, tip: str, proof: dict) -> None:
+    """Exercise the installed supervisor against a private, pre-investigation checkpoint."""
+    base = WORKER["REVIEWED_CUSTOM"]
+    runner = WORKER["RUNNER"]
+    independent = [name for name in groups if name != runner and name != "helm" and not name.startswith("compose-")]
+    assert len(independent) == 8 and len(groups) - len(independent) - 1 == 6
+    empty = WORKER["sha256"](b"").hexdigest()
+    results = {key: dict(kind="patch", data="ZmFrZQ==", requires=empty) for key in independent}
+    results[runner] = dict(kind="declined", data=["dependency", 5], requires=empty)
+    document = dict(version=2, pins=[base, tip], groups=groups, results=results,
+                    baseline=tree.decode().strip(), preview={})
+    state = Path("candidate/.git/artex-merge.pause")
+    CHECKPOINT["save"](state, base, tip, "conflicts", json.dumps(document).encode())
+    original = state.read_bytes()
+    index = Path("candidate/.git/index").read_bytes()
+    head = WORKER["git"]("rev-parse", "HEAD")
+
+    def inspect() -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-I", str(HERE / "merge_guard.py"), "run", "--diagnose-dependency"],
+                              cwd="candidate", capture_output=True, check=False, timeout=15)
+
+    report = inspect()
+    assert report.returncode == 0, report.stderr
+    assert b"Groups to revalidate 8" in report.stdout and b"waiting for runner review 6" in report.stdout
+    assert proof["seed"].encode() in report.stdout and proof["proposal"].encode() in report.stdout
+    assert b"BLOCK dependency 5 retained" in report.stdout and b"ZmFrZQ" not in report.stdout
+    assert original == state.read_bytes() and index == Path("candidate/.git/index").read_bytes()
+    assert head == WORKER["git"]("rev-parse", "HEAD")
+    assert not Path("candidate/conflict-progress.json").exists()
+    assert not Path("candidate/.git/merge-reports").exists()
+    results[runner]["data"][1] = 0
+    CHECKPOINT["save"](state, base, tip, "conflicts", json.dumps(document).encode())
+    assert inspect().returncode != 0
+    state.unlink()
+    print("Read-only legacy dependency diagnosis verified: eight saved, six waiting, refusal preserved.")
+
+
+def reviewed_descendant(base: str, tip: str, proposal: bytes) -> None:
+    """Reproduce the approved one-method edit in an independent, disposable index."""
+    read, target = WORKER["git"], WORKER["TEST"]
+    local = read("cat-file", "blob", base + ":" + target)
+    incoming = read("cat-file", "blob", tip + ":" + target)
+    seed, _ = WORKER["cancellation_seed"](local, incoming)
+    with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("seed.index").resolve())):
+        read("read-tree", base)
+        blob = subprocess.check_output(["git", "-C", "candidate", "hash-object", "-w", "--stdin"], input=seed)
+        read("update-index", "--cacheinfo", "100644", blob.decode().strip(), target)
+        reviewed = read("commit-tree", read("write-tree").decode().strip(), "-p", base, "-m", "seed").decode().strip()
+    verified, output = WORKER["runner_proof"](read, reviewed, tip)
+    assert verified["corrected"] and output == proposal
+    # Same checkout labels and merge command as the real worker. The second
+    # disposable repository borrows only local, already-fetched fixture inputs.
+    alternate = Path("candidate/.git/objects").resolve()
+    Path("descendant").mkdir()
+    with chdir("descendant"), patch.dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=str(alternate)):
+        subprocess.run(["git", "init", "-q", "--template=", "candidate"], check=True)
+        read("switch", "--detach", "--quiet", reviewed)
+        result = subprocess.run(["git", "-C", "candidate", "-c", "rerere.enabled=false", "merge",
+                                 "--no-ff", "--no-commit", tip], capture_output=True)
+        assert result.returncode == 1
+        read("add", "-u")
+        stage = read("write-tree").decode().strip()
+        assert read("rev-parse", stage + ":" + target).decode().strip() == WORKER["CONFLICT_BLOB"]
+        payload = dict(pins=[reviewed, tip], baseline=stage)
+        with patch.dict(WORKER["prepare_runner"].__globals__, dependency_vote=lambda _: verified["facts"]):
+            assert WORKER["prepare_runner"](payload, stage, lambda: None, lambda *_a, **_kw: None) == proposal
 
 
 def simulate(base: str, tip: str, mode: str, restored: str) -> None:
@@ -26,6 +95,63 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
     checkpoint = Path(os.environ["MERGE_CHECKPOINT"])
     scans = []
     attempts = []
+    investigations = []
+
+    def vote(observations: dict) -> dict:
+        assert observations == proof["observations"]
+        investigations.append(True)
+        assert len(investigations) == 1
+        return proof["facts"]
+
+    # Never let an offline rehearsal reach the installed CLI, including
+    # the independent legacy and malformed-header scenarios below.
+    resolve.__globals__["dependency_vote"] = vote
+    proof, proposal = WORKER["runner_proof"](WORKER["git"], base, tip)
+    assert set(proof["facts"]) == set(WORKER["OPTIONS"])
+    assert proposal.count(b"fakeIsolatedBridgeOptions()") == 3
+    assert b"CancelExec(" in proposal and b"ErrNotFound" in proposal
+    assert b"os/exec" in proposal and b"exec.LookPath" in proposal and b"yaml.v3" in proposal
+    assert b"assertRunnerSocket" not in proposal and b"TestHeldComposeRendering" in proposal
+    assert b"Landlock" in proposal and b"BUDGET_USD" in proposal and b"network_mode" in proposal
+    legacy_refusal(groups, tree, tip, proof)
+    reviewed_descendant(base, tip, proposal)
+
+    def no_call(*_args, **_kwargs):
+        raise AssertionError("Unexpected repeat investigation, replay or approval")
+
+    # A denial, wrong but well-formed vote or interruption is binding. Stale
+    # evidence must not select the deterministic transformation on recovery.
+    for decision in (None, dict(proof["facts"], network="accept-any-bridge"), KeyboardInterrupt):
+        records = []
+        payload = dict(pins=[base, tip], baseline=tree.decode().strip())
+
+        def save_attempt() -> None:
+            records.append(json.loads(json.dumps(payload)))
+
+        def negative(_inputs):
+            if decision is KeyboardInterrupt:
+                raise KeyboardInterrupt
+            return decision
+
+        with patch.dict(resolve.__globals__, dependency_vote=negative):
+            try:
+                WORKER["prepare_runner"](payload, payload["baseline"], save_attempt, no_call)
+            except (WORKER["ConflictStop"], KeyboardInterrupt):
+                pass
+            else:
+                raise AssertionError("Non-affirmative dependency analysis accepted")
+        assert records[0]["dependency"]["state"] == "pending"
+        assert records[-1]["dependency"]["state"] == ("pending" if decision is KeyboardInterrupt else "blocked")
+        stale = dict(records[0], dependency=dict(records[0]["dependency"], state="verified", proposal="0" * 64))
+        with patch.dict(resolve.__globals__, dependency_vote=no_call):
+            for document in [*records, stale]:
+                try:
+                    WORKER["prepare_runner"](document, payload["baseline"], no_call, no_call)
+                except WORKER["ConflictStop"]:
+                    pass
+                else:
+                    raise AssertionError("Interrupted, stale or declined dependency was retried")
+        assert WORKER["git"]("write-tree") == tree
 
     def record(event: str, **fields) -> None:
         if fields.get("value") == "mechanical-retry":
@@ -40,7 +166,7 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
             if len(scope) > 1:
                 assert len(attempts) <= 2
                 if len(attempts) == 1:
-                    assert len(scope) == 5
+                    assert scope == groups[group][:-1]
                     return malformed(scope)
                 assert retry in ("invalid-patch", "patch-format", "patch-check")
                 return b"x" * (WORKER["REPLY_LIMIT"] + 1)
@@ -77,7 +203,7 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
 
     # A malformed sixth header is binding even if Git rejects the first hunk.
     Path("resolver-paths").write_bytes(b"".join(os.fsencode(path) + b"\0" for path in groups["runner-sandbox"]))
-    with patch.dict(resolve.__globals__, request=escaped):
+    with patch.dict(resolve.__globals__, request=escaped, dependency_vote=lambda _: proof["facts"]):
         try:
             resolve(base, tip, "dry", False, record, scans.append, set(), set())
         except WORKER["ConflictStop"] as error:
@@ -93,7 +219,7 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
         return b'{"replacements":[\nBLOCK incomplete all'
 
     # A refusal after a broken prefix stops every group and binds the next run.
-    with patch.dict(resolve.__globals__, request=mixed):
+    with patch.dict(resolve.__globals__, request=mixed, dependency_vote=lambda _: proof["facts"]):
         for resume in (False, True):
             if resume:
                 with redirect_stdout(StringIO()):
@@ -124,6 +250,7 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
         Path("resolver-paths").write_bytes(paths)
         run(True)
         assert len(scans) == len(groups)
+        assert investigations == [True] and (Path("candidate") / WORKER["TEST"]).read_bytes() == proposal
         assert attempts[4] == attempts[3] and attempts[4][1] == 1
         assert sum(size > 1 for group, size, _ in attempts if group == "runner-sandbox") == 2
         final = WORKER["git"]("write-tree")
@@ -134,6 +261,33 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
         count = len(attempts)
         run(True)
         assert len(attempts) == count and len(scans) == 2 * len(groups)
+        assert WORKER["git"]("write-tree") == final
+        assert investigations == [True]
+        # Recreate a pre-upgrade scoped refusal using eight real validated files.
+        # A new worker must not narrow it, vote on it, or request a new resolution.
+        with redirect_stdout(StringIO()):
+            CHECKPOINT["load"](checkpoint, "load")
+        state = CHECKPOINT["GROUP_PROGRESS"]
+        legacy = json.loads(state.read_bytes())
+        legacy.pop("dependency")
+        legacy["results"] = {name: item for name, item in legacy["results"].items()
+                             if name != "helm" and not name.startswith("compose-")}
+        legacy["results"][WORKER["RUNNER"]].update(kind="declined", data=["dependency", 5])
+        assert len(legacy["results"]) == 9
+        state.write_bytes(json.dumps(legacy).encode())
+        WORKER["git"]("restore", "--source=" + tree.decode().strip(), "--staged", "--worktree",
+                      "--", *[p for scope in groups.values() for p in scope])
+        with patch.dict(resolve.__globals__, request=no_call, dependency_vote=no_call):
+            try:
+                run(True)
+            except WORKER["ConflictStop"] as error:
+                assert "manual review" in str(error)
+            else:
+                raise AssertionError("Saved scoped dependency refusal was bypassed")
+        assert len(scans) == 2 * len(groups) + 8
+        assert (Path("candidate") / WORKER["TEST"]).read_bytes() == WORKER["git"]("cat-file", "blob", WORKER["CONFLICT_BLOB"])
+        WORKER["git"]("restore", "--source=" + final.decode().strip(), "--staged", "--worktree",
+                      "--", *[p for scope in groups.values() for p in scope])
         assert WORKER["git"]("write-tree") == final
     counts = CHECKPOINT["read_preview"]()
     assert counts["compose"] == 2 and counts["protected"] > 0 and counts["diagnostics"] >= 200
@@ -152,8 +306,12 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     assert len(initial) == 68 and sum(map(host["fixed_control"], initial)) == 24
     # Rehearse the original worker identity without executing the old revision.
     # Committed descendants always exercise the actual checked-out worker.
-    if base == "7e0c65e9aa0a23b2ca9897afe26459b7adde6a00":
-        assert read("rev-parse", base + "^{tree}").strip() == b"bc4808f2749bd564ed167de6ee8b1e8aead3cd18"
+    baselines = {
+        WORKER["REVIEWED_CUSTOM"]: "bc4808f2749bd564ed167de6ee8b1e8aead3cd18",
+        "c77c56acff20ac1e9aa4d6c9d8dc849d7355dea2": "cd2d6e4ce7407fbb53f011b5feb766bf1e1c1fb4",
+    }
+    if base in baselines:
+        assert read("rev-parse", base + "^{tree}").decode().strip() == baselines[base]
         root = Path("baseline-worker").resolve()
         for name in host["CONTROLS"]:
             copy = root / name

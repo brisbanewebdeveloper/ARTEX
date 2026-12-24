@@ -31,7 +31,7 @@ class ConflictStop(ValueError):
 
 
 def git(*args: str) -> bytes:
-    return subprocess.check_output(["git", "-C", "candidate", "--literal-pathspecs", *args],
+    return subprocess.check_output(["git", "-C", "candidate", "--no-replace-objects", "--literal-pathspecs", *args],
                                    stderr=subprocess.DEVNULL)
 
 
@@ -355,6 +355,295 @@ def refusal(reply: bytes, scope: list[str], reasons: set[str]) -> tuple[str, int
     return "unspecified", 0
 
 
+RUNNER = "runner-sandbox"
+TEST = "sandbox/sandbox_test.go"
+RUNNER_SCOPE = ["Dockerfile.runner", "cmd/artex-runner/main.go", "sandbox/docker.go",
+                "sandbox/dockerfile_pins_test.go", TEST]
+REVIEWED_CUSTOM = "7e0c65e9aa0a23b2ca9897afe26459b7adde6a00"
+REVIEWED_MAIN = "c3f4b554beed7679a46a202ab5ad573e5c8fdc35"
+ANCESTOR = "7faef393b5661a765e2e12991f40490f65dfa2c6"
+CONFLICT_BLOB = "56b5eefe4c461d8b1accb0acaacade91a6ead10b"
+OPTIONS = {
+    "contract": ["retain-kill-only", "cancel-existing-worker", "delete-worker"],
+    "consumer": ["always-success", "invalid-id-and-missing-task", "return-generic-error"],
+    "network": ["isolated-bridge-fixtures", "accept-any-bridge", "drop-network-cases"],
+    "deployment": ["internal-network", "deny-socket-and-network", "configurable-socket"],
+    "environment": ["drop-tests", "require-active-services", "held-landlock-and-budgets"],
+}
+
+# Static test data only. Never run a renderer, Go compiler or candidate program.
+HELD_TESTS = r'''func TestHeldComposeRendering(t *testing.T) {
+	for _, files := range [][]string{{"../docker-compose.yml", "../docker-compose.sandbox.yml"}, {"../docker-compose.ghcr.yml"}} {
+		for _, mode := range []string{"", LandlockOff, LandlockRequired} {
+			extra := []string{"ARTEX_DOCKER_SOCK=/run/denied.sock"}
+			if mode != "" {
+				extra = append(extra, EnvLandlockMode+"="+mode)
+			}
+			cfg := renderComposeFiles(t, files, extra...)
+			for _, name := range []string{"artex", "artex-runner"} {
+				service := cfg.Services[name]
+				if service.NetworkMode != "none" || len(service.Networks) != 0 {
+					t.Fatalf("%s: network access", name)
+				}
+				for _, mount := range service.Volumes {
+					for _, field := range []string{"source", "target"} {
+						if path, _ := mount[field].(string); strings.HasSuffix(path, ".sock") {
+							t.Fatalf("%s: socket exposed", name)
+						}
+					}
+				}
+			}
+			want := mode
+			if want == "" {
+				want = LandlockEnforce
+			}
+			runner := cfg.Services["artex-runner"]
+			if got, present := runner.Environment[EnvLandlockMode]; present && got != want {
+				t.Fatalf("runner filesystem mode = %q, want %q", got, want)
+			}
+		}
+	}
+}
+
+func TestHeldComposeBoundary(t *testing.T) {
+	for _, file := range []string{"docker-compose.yml", "docker-compose.ghcr.yml", "docker-compose.sandbox.yml"} {
+		raw, err := os.ReadFile("../" + file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var project struct {
+			Services map[string]struct {
+				Scale       *int
+				NetworkMode string `yaml:"network_mode"`
+				Networks    any
+				Environment map[string]string
+				Volumes     []struct{ Source, Target string }
+			}
+		}
+		if err := yaml.Unmarshal(raw, &project); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"artex", "artex-runner"} {
+			service := project.Services[name]
+			if service.Scale == nil || *service.Scale != 0 || service.NetworkMode != "none" || service.Networks != nil {
+				t.Fatalf("%s: %s must remain disconnected at scale zero", file, name)
+			}
+			for _, mount := range service.Volumes {
+				if strings.HasSuffix(mount.Source, ".sock") || strings.HasSuffix(mount.Target, ".sock") {
+					t.Fatalf("%s: engine mount on %s", file, name)
+				}
+			}
+			for _, key := range []string{"DOCKER_HOST", "DOCKER_SOCK", "ARTEX_DOCKER_SOCK", "CONTAINER_HOST"} {
+				if _, ok := service.Environment[key]; ok {
+					t.Fatalf("%s: engine access on %s", file, name)
+				}
+			}
+		}
+		if project.Services["artex"].Environment["ARTEX_SANDBOX"] != "required" {
+			t.Fatalf("%s: sandbox must remain required", file)
+		}
+	}
+}
+
+'''
+
+
+def cancellation_seed(custom: bytes, incoming: bytes) -> tuple[bytes, bytes]:
+    """A human-reviewable, custom-only correction, distinct from the merged test."""
+    anchor = b"func (f *fakeBackend) Kill("
+    method = incoming[incoming.index(b"func (f *fakeBackend) CancelExec("):incoming.index(anchor)]
+    if (custom.count(anchor) != 1 or not all(token in method for token in
+            (b"f.mu.Lock()", b"defer f.mu.Unlock()", b"!f.workers[taskID]", b"ErrNotFound", b"return nil"))):
+        raise ConflictStop("Unrecognized cancellation fixture.")
+    return custom.replace(anchor, method + anchor), method
+
+
+def runner_proof(read: Callable, base: str, tip: str) -> tuple[dict, bytes]:
+    """Prove one reviewed three-way change. Reject drift outside merge-worker updates."""
+    def require(ok: bool) -> None:
+        if not ok:
+            raise ConflictStop("Runner dependency inputs differ. Review both parents and isolation policy manually.")
+
+    require(bool(re.fullmatch("[0-9a-f]{40}", base)) and tip == REVIEWED_MAIN)
+    require(read("merge-base", "--all", base, tip).split() == [ANCESTOR.encode()])
+    require(read("merge-base", REVIEWED_CUSTOM, base).strip() == REVIEWED_CUSTOM.encode())
+    controls = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))["CONTROLS"]
+    drift = read("diff", "--name-only", "-z", "--no-renames", REVIEWED_CUSTOM, base).split(b"\0")[:-1]
+    require(all(os.fsdecode(path) in controls | {TEST} for path in drift))
+    require(read("rev-parse", REVIEWED_CUSTOM + "^{tree}", tip + "^{tree}").split() ==
+            [b"bc4808f2749bd564ed167de6ee8b1e8aead3cd18", b"89792d7107f8fc24fb57897e7750e4c9be2034be"])
+    require(read("rev-parse", REVIEWED_CUSTOM + ":" + TEST, tip + ":" + TEST,
+                 base + ":scripts/compose_policy.py").split() ==
+            [b"d670dfa385f3b04c9206e74c316859379c1d0326", b"7698f57b58390d5a696389c477f9400904c9faf7",
+             b"775de1ceb46e2fe3c190a6c6728693408f820339"])
+    ancestor, custom, incoming = (read("cat-file", "blob", ref + ":" + TEST)
+                                  for ref in (ANCESTOR, REVIEWED_CUSTOM, tip))
+    seed, method = cancellation_seed(custom, incoming)
+    actual = read("cat-file", "blob", base + ":" + TEST)
+    require(actual in (custom, seed) and read("ls-tree", base, "--", TEST).startswith(b"100644 blob "))
+    runner = read("cat-file", "blob", tip + ":sandbox/runner.go")
+    cancel = read("cat-file", "blob", tip + ":sandbox/cancel_exec_test.go")
+    bridge = read("cat-file", "blob", tip + ":sandbox/docker_bridge_isolation_test.go")
+    policy = read("cat-file", "blob", base + ":scripts/compose_policy.py")
+    client = read("cat-file", "blob", tip + ":sandbox/client.go")
+    engine = read("cat-file", "blob", tip + ":sandbox/docker.go")
+    module = read("cat-file", "blob", tip + ":go.mod")
+    require(b"func (c *Client) CancelExec(" in client and b"func (b *DockerBackend) CancelExec(" in engine
+            and b"gopkg.in/yaml.v3 v3.0.1" in module and b'"gopkg.in/yaml.v3"' in incoming)
+    observations = {
+        "interface_delta": [int(b"CancelExec(" in text) for text in (ancestor, actual, incoming)],
+        "endpoint_calls": runner.count(b"rs.backend.CancelExec("),
+        "bad_id_checks": cancel.count(b"ErrBadRequest"),
+        "missing_worker_checks": cancel.count(b"ErrNotFound"),
+        "bridge_mocks": incoming.count(b"fakeIsolatedBridgeOptions()"),
+        "bridge_checks": bridge.count(b"TestTaskBridgeHostIsolation"),
+        "forwarding_tests": [incoming.count(b"EnvLandlockMode"), incoming.count(b"_BUDGET_")],
+        "method_lock": b"defer f.mu.Unlock()" in method,
+        "missing_worker_guard": b"!f.workers[taskID]" in method,
+        "socket_expectations": [text.count(b"assertRunnerSocket(") for text in (ancestor, actual, incoming)],
+        "engine_denial": b'".sock"' in policy and b"CP-002" in policy,
+        "network_denial": b"network_mode" in policy and b"CP-003" in policy,
+        "held": [],
+    }
+    require(b"CancelExec(ctx context.Context, taskID, execID string) error" in runner
+            and observations["endpoint_calls"] == 1 and b"CancelExec(" not in custom
+            and b"CancelExec(" not in ancestor and b"func (f *fakeBackend) CancelExec(" in incoming
+            and observations["missing_worker_checks"] and observations["bad_id_checks"]
+            and b"func fakeIsolatedBridgeOptions()" in bridge
+            and observations["bridge_mocks"] == 3 and observations["bridge_checks"] >= 1
+            and all(observations["forwarding_tests"]))
+    require(b"assertRunnerSocket" in ancestor and b"assertRunnerSocket" not in custom
+            and b"assertRunnerSocket" in incoming and b'".sock"' in policy
+            and b'network_mode' in policy and b"CP-002" in policy and b"CP-003" in policy)
+    for name in ("docker-compose.yml", "docker-compose.ghcr.yml", "docker-compose.sandbox.yml"):
+        held = read("cat-file", "blob", base + ":" + name)
+        observations["held"].append([b"scale: 0" in held, b"network_mode: none" in held,
+                                     b"ARTEX_LANDLOCK" in held, b"_BUDGET_" in held])
+        require(observations["held"][-1] == [True, True, False, False] and b"ARTEX_SANDBOX: required" in held
+                and b".sock" not in b"\n".join(line.partition(b"#")[0] for line in held.splitlines()))
+    # Exercise the raw values on each manifest. Absence is only valid on
+    # a disconnected, zero-scale service. Empty and incorrect values fail.
+    start = incoming.index(b"type composeProject struct {")
+    tests = incoming.index(b"// The compatibility overlay")
+    end = incoming.index(b"// TestComposeRunnerSocketIsConfigurable")
+    tail = incoming.index(b"// TestDockerBackendRejectsUnsafeExistingNetwork")
+    checks = incoming[tests:end].replace(
+        b"Services map[string]struct{ Environment map[string]string }",
+        b'Services map[string]struct {\n\t\t\t\tEnvironment map[string]string\n\t\t\t\tScale *int\n'
+        b'\t\t\t\tNetworkMode string `yaml:"network_mode"`\n\t\t\t}')
+    checks = checks.replace(b'if got := project.Services["artex-runner"].Environment[EnvLandlockMode]; got != want {',
+                            b'runner := project.Services["artex-runner"]\n'
+                            b'\t\tif got, present := runner.Environment[EnvLandlockMode]; got != want && '
+                            b'(present || runner.Scale == nil || *runner.Scale != 0 || runner.NetworkMode != "none") {')
+    checks = checks.replace(b'if got := env[k]; got != want {',
+                            b'panel := project.Services["artex"]\n'
+                            b'\t\t\tif got, present := env[k]; got != want && '
+                            b'(present || panel.Scale == nil || *panel.Scale != 0 || panel.NetworkMode != "none") {')
+    # Keep the pinned rendering helper and os/exec together. Rendering is
+    # confined to the proposed tests, never invoked by the resolver.
+    renderer = incoming[incoming.index(b"// composeRendered"):incoming.index(b"// assertRunnerSocket")]
+    project = incoming[start:incoming.index(b"// composeRendered")].replace(
+        b'Networks    map[string]any', b'NetworkMode string `json:"network_mode"`\n\t\tNetworks    map[string]any')
+    proposal = incoming[:start] + project + renderer + HELD_TESTS.encode() + checks + incoming[tail:]
+    require(b"exec.LookPath" in proposal and b'"os/exec"' in proposal and proposal.count(b"yaml.Unmarshal") == 3
+            and b'NetworkMode string `json:"network_mode"`' in project
+            and checks.count(b"present ||") == 2 and b"assertRunnerSocket" not in proposal
+            and b"func TestComposeCostBudgetEnvForwarding" in proposal
+            and b"func TestComposeLandlockSettings" in proposal and not MARKER.search(proposal))
+    facts = dict(contract="cancel-existing-worker", consumer="invalid-id-and-missing-task",
+                 network="isolated-bridge-fixtures", deployment="deny-socket-and-network",
+                 environment="held-landlock-and-budgets")
+    evidence = dict(version=1, ancestor=ANCESTOR, pins=[base, tip], facts=facts, observations=observations,
+                    conflict=CONFLICT_BLOB, policy=sha256(policy).hexdigest(),
+                    seed=sha256(seed).hexdigest(), corrected=actual == seed, proposal=sha256(proposal).hexdigest())
+    return evidence, proposal
+
+
+def dependency_vote(observations: dict) -> dict | None:
+    """Request classification only, in an empty directory with no repository context."""
+    schema = dict(type="object", required=list(OPTIONS), additionalProperties=False,
+                  properties={key: {"type": "string", "enum": values + ["unknown", "refuse"]}
+                              for key, values in OPTIONS.items()})
+    prompt = b"""Read-only dependency investigation. Never use tools, inspect files or propose edits.
+Distinguish API incompatibility from fixture drift and deployment-policy conflicts.
+Triples describe ancestor, local and incoming fixtures. interface_delta indicates single-execution
+cancellation support. Counts describe incoming consumers. Each held row describes local scale zero,
+disconnected network, filesystem-mode forwarding and budget forwarding respectively. Local denials
+are binding. Identify the compatible obligation for each area. Return unknown for insufficient
+evidence or refuse to stop. Return only the requested JSON. Observations:
+""" + json.dumps(observations, sort_keys=True).encode("ascii")
+    with tempfile.TemporaryDirectory() as directory:
+        schema_path = Path(directory, "schema.json")
+        schema_path.write_text(json.dumps(schema), encoding="ascii")
+        output = Path(directory, "answer")
+        try:
+            proc = subprocess.run(
+                ["codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+                 "--sandbox", "read-only", "-c", "features.shell_tool=false",
+                 "--output-schema", str(schema_path), "--output-last-message", str(output), "-"],
+                cwd=directory, input=prompt, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=90, env={key: os.environ[key] for key in ("HOME", "PATH", "CODEX_HOME") if key in os.environ})
+            if proc.returncode:
+                return None
+            with output.open("rb") as stream:
+                raw = stream.read(2049)
+            if len(raw) <= 2048:
+                reply = json.loads(raw.decode("ascii"), object_pairs_hook=fields)
+                if (isinstance(reply, dict) and set(reply) == set(OPTIONS)
+                        and all(value in OPTIONS[key] for key, value in reply.items())):
+                    return reply
+        except (ValueError, RecursionError, OSError, subprocess.SubprocessError):
+            return None
+    return None
+
+
+def verify_runner_tree(tip: str, proposal: bytes) -> None:
+    """Check the staged fixture and its coupled cancellation and bridge consumers."""
+    if ((Path("candidate") / TEST).read_bytes() != proposal or git("cat-file", "blob", ":" + TEST) != proposal):
+        raise ConflictStop("Runner test differs from the verified proposal.")
+    for name, signature in (("sandbox/docker.go", b"func (b *DockerBackend) CancelExec("),
+                            ("sandbox/runner.go", b"func (rs *RunnerServer) handleCancelExec("),
+                            ("sandbox/client.go", b"func (c *Client) CancelExec(")):
+        parent = git("cat-file", "blob", tip + ":" + name)
+        start = parent.index(signature)
+        method = parent[start:parent.index(b"\n}", start) + 2]
+        staged = git("cat-file", "blob", ":" + name)
+        if staged.count(signature) != 1 or method not in staged:
+            raise ConflictStop("Staged cancellation consumer drift. Review the coupled runner files manually.")
+    for name in ("sandbox/cancel_exec_test.go", "sandbox/docker_bridge_isolation_test.go"):
+        if git("ls-tree", tip, "--", name) != git("ls-tree", git("write-tree").decode().strip(), "--", name):
+            raise ConflictStop("Changed cancellation or bridge regression fixture.")
+
+
+def prepare_runner(payload: dict, before: str, persist: Callable, record: Callable) -> bytes:
+    """Consume one investigation attempt durably before starting an external process."""
+    base, tip = payload["pins"]
+    evidence, proposal = runner_proof(git, base, tip)
+    entry = git("ls-tree", before, "--", TEST)
+    # Git already takes the entire non-conflicting cancellation method from
+    # main. The reviewed seed and the uncorrected custom yield the same blob.
+    blob = CONFLICT_BLOB
+    target = Path("candidate") / TEST
+    if (target.is_symlink() or target.parent.is_symlink() or not target.is_file()
+            or entry != f"100644 blob {blob}\t{TEST}\n".encode()
+            or git("ls-files", "--stage", "--", TEST) != f"100644 {blob} 0\t{TEST}\n".encode()
+            or git("hash-object", "--no-filters", "--", TEST).strip() != blob.encode()):
+        raise ConflictStop("Runner conflict drift. Inspect the pinned inputs manually.")
+    evidence.update(baseline=payload["baseline"], group=RUNNER_SCOPE, state="pending")
+    if "dependency" not in payload:
+        payload["dependency"] = evidence
+        persist()
+        accepted = dependency_vote(evidence["observations"]) == evidence["facts"]
+        evidence["state"] = "verified" if accepted else "blocked"
+        persist()
+    elif json.dumps(payload["dependency"], sort_keys=True) != json.dumps(dict(evidence, state="verified"), sort_keys=True):
+        raise ConflictStop("Unverified or interrupted dependency review. Inspect --status before manual correction.")
+    if evidence["state"] == "blocked":
+        raise ConflictStop("Dependency review unavailable or declined. Manual review required. See ./merge.sh --status.")
+    record("conflict-group", group=RUNNER, value="dependency-verified")
+    return proposal
+
+
 def load_results(data: bytes, expected: dict, reasons: set[str]) -> dict:
     """Decode only records for the recreated baseline and the same group graph."""
     try:
@@ -365,6 +654,10 @@ def load_results(data: bytes, expected: dict, reasons: set[str]) -> dict:
             if set(saved) != {"version", "baseline", "groups", "results"}:
                 raise ValueError("Invalid legacy fields")
             saved = dict(saved, version=2, pins=expected["pins"], preview=expected["preview"])
+        if "dependency" in saved:
+            if expected["groups"].get(RUNNER) != RUNNER_SCOPE or not isinstance(saved["dependency"], dict):
+                raise ValueError("Unexpected dependency")
+            expected = dict(expected, dependency=saved["dependency"])
         if (set(saved) != set(expected) or type(saved["version"]) is not int
                 or any(saved[key] != expected[key] for key in expected if key not in ("results", "preview"))):
             raise ValueError("Changed scope")
@@ -617,6 +910,15 @@ def resolve(base: str, tip: str, mode: str, resume: bool, record: Callable, scan
                                encoded)
 
     stopped = set()
+    runner = payload["results"].get(RUNNER)
+    dependency = "dependency" in payload
+    if dependency and (groups.get(RUNNER) != RUNNER_SCOPE or tip != REVIEWED_MAIN):
+        raise ConflictStop("Stale runner dependency scope. Inspect the private checkpoint.")
+    # A pre-upgrade cursor or refusal always retains its original scope and budgets.
+    fresh = groups.get(RUNNER) == RUNNER_SCOPE and tip == REVIEWED_MAIN and runner is None
+    if runner and runner["kind"] == "declined" and runner["data"][0] == "dependency" and runner["data"][1]:
+        print("Saved runner refusal retained. Use ./merge.sh --diagnose-dependency from the trusted worker.",
+              file=sys.stderr)
     for group, result in payload["results"].items():
         if result["kind"] == "declined" and result["data"][1] == 0:
             reason = result["data"][0]
@@ -648,6 +950,9 @@ def resolve(base: str, tip: str, mode: str, resume: bool, record: Callable, scan
             payload["results"][group] = dict(kind="recovery", data=cursor, requires=requires)
             persist()
 
+        correction = None
+        if group == RUNNER and (dependency or fresh) and (not restored or saved["kind"] == "patch"):
+            correction = prepare_runner(payload, before, persist, record)
         try:
             if restored:
                 kind = saved["kind"]
@@ -657,13 +962,33 @@ def resolve(base: str, tip: str, mode: str, resume: bool, record: Callable, scan
                 if hold is None:
                     replay(base, scope, saved, compose)
                     verify(before, scope)
+                    if correction is not None:
+                        verify_runner_tree(tip, correction)
             else:
                 cursor = saved["data"] if saved else dict(level=0, unit=0, attempt=0, reason="",
                                                           seen=[], texts=[], requires=requires, rounds=0, outages=0)
                 if cursor.get("requires") != requires:
                     raise ConflictStop("Changed recovery prerequisites. Inspect the private checkpoint.")
-                kind, hold = recover(base, tip, group, scope, before, prerequisite_paths + scope,
-                                     cursor, save_cursor, record, compose, reasons)
+                selected = scope
+                if correction is not None:
+                    # Fix only the last file. Existing 1-based sibling numbers remain valid.
+                    selected = scope[:-1]
+                    (Path("candidate") / TEST).write_bytes(correction)
+                    git("add", "--", TEST)
+                sibling_tree = git("write-tree").decode().strip() if correction is not None else before
+                try:
+                    kind, hold = recover(base, tip, group, selected, sibling_tree, prerequisite_paths + scope,
+                                         cursor, save_cursor, record, compose, reasons)
+                except (KeyboardInterrupt, SystemExit, OSError, subprocess.SubprocessError):
+                    if correction is not None:
+                        restore_group(before, scope)
+                    raise
+                if correction is not None:
+                    if hold is not None:
+                        restore_group(before, scope)
+                    else:
+                        verify(before, scope)
+                        verify_runner_tree(tip, correction)
             if hold is None:
                 scan("candidate")
                 if not restored and mode == "merge":
@@ -681,6 +1006,8 @@ def resolve(base: str, tip: str, mode: str, resume: bool, record: Callable, scan
         except ConflictStop as error:
             code = str(error)
             if code not in STOP_MESSAGES:
+                if correction is not None:
+                    restore_group(before, scope)
                 raise
             if restored and saved["kind"] != "stopped":
                 raise ConflictStop("Saved conflict group failed revalidation. Inspect the private checkpoint.") from None
