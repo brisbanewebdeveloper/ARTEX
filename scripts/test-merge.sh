@@ -3,6 +3,34 @@
 set -euo pipefail
 trap 'printf "Merge test failed at line %s\n" "$LINENO" >&2' ERR
 cd "$(dirname "$0")/.."
+if [[ ${1:-} == --offline-pinned ]]; then
+  [[ $# == 3 && $2 =~ ^[0-9a-f]{40}$ && $3 =~ ^[0-9a-f]{40}$ ]] ||
+    { echo 'Usage: bash scripts/test-merge.sh --offline-pinned CUSTOM_COMMIT MAIN_COMMIT' >&2; exit 2; }
+  umask 077
+  root=$PWD base=$2 tip=$3 mode=merge
+  guard=$root/scripts/test-merge-pinned.py
+  source "$root/scripts/merge_review.sh"
+  scratch=$(mktemp -d)
+  trap 'rm -rf -- "$scratch"' EXIT
+  export MERGE_LOG="$scratch/events" MERGE_CHECKPOINT="$scratch/private.pause"
+  export MERGE_SCRATCH="$scratch" GIT_ALLOW_PROTOCOL=file GIT_NO_LAZY_FETCH=1
+  name=Fixture email=fixture@example.invalid
+  isolate_candidate_git
+  cd "$scratch"
+  git init -q --template= candidate
+  git -C candidate fetch --quiet --no-tags --no-recurse-submodules "$root" "$base" "$tip"
+  git -C candidate switch --quiet --detach "$base"
+  if git -C candidate -c rerere.enabled=false merge --no-ff --no-commit "$tip" >merge.log 2>&1; then
+    echo 'Pinned fixture requires genuine conflicts.' >&2
+    exit 1
+  fi
+  python3 -IB "$guard" inventory "$base"
+  (cd candidate && resolve_conflicts '')
+  (cd candidate && check_candidate)
+  git -C candidate commit -qm fixture
+  python3 -IB "$guard" downstream "$base"
+  exit 0
+fi
 if [[ ${1:-} == --pinned ]]; then
   [[ $# == 3 && $2 =~ ^[0-9a-f]{40}$ && $3 =~ ^[0-9a-f]{40}$ ]] ||
     { echo 'Usage: bash scripts/test-merge.sh --pinned CUSTOM_COMMIT MAIN_COMMIT' >&2; exit 2; }
@@ -284,8 +312,16 @@ case "$prompt" in
       resolverfail) echo PRIVATE_CANARY >&2; exit 1 ;;
       invalidpatch) echo 'diff --git a/PRIVATE_CANARY b/PRIVATE_CANARY'; exit ;;
     esac
+    if [[ $RESULT != combined && $RESULT != mixed && $RESULT != unrelated ]]; then
+      printf '%s\n' '{"replacements":[{"file":1,"region":1,"text":"local\nconflicting\n"}]}'
+      exit
+    fi
     printf 'local\nconflicting\n' > resolution
     if [[ $RESULT == combined ]]; then
+      if [[ $prompt == *'previous patch failed'* ]]; then
+        printf '%s\n' '{"replacements":[{"file":1,"region":1,"text":"local\nconflicting\n"}]}'
+        exit
+      fi
       echo 'diff --git "a/file" "b/file"'
       diff -u -L '"a/file"' -L '"b/file"' candidate/file resolution || test $? = 1
     else
@@ -652,12 +688,13 @@ grep -q '^Task: conflicts' ../calls
 if grep -q 'Perform a fresh' ../calls; then exit 1; fi
 if grep -rEq 'PRIVATE_CANARY|SENSITIVE_CANARY' ../log .git/merge-reports; then exit 1; fi
 check_stop(){
+  echo "Checking resolver stop $1"
   : > ../calls
   RESULT=$1 reject "$2"
   summary=$(sed -n 's/^Review summary //p' ../log)
   details=${summary%/*}/remediation.json
-  grep -Fq "Conflict resolver — $3" "$summary"
-  grep -Fq '"event": "conflict-decision"' "$details"
+  grep -Fq "Conflict resolver — $3" "$summary" || { echo "Missing decision $3" >&2; exit 1; }
+  grep -Fq '"event": "conflict-decision"' "$details" || { echo "Missing event for $1" >&2; exit 1; }
   if grep -Eiq 'private_canary|sensitive_canary' ../log || grep -riEq 'private_canary|sensitive_canary' .git/merge-reports; then exit 1; fi
   if grep -Eq 'Perform a fresh|Task: remediation' ../calls; then exit 1; fi
 }
@@ -671,9 +708,11 @@ grep -Fq "declined (privilege_boundary) at \`$fingerprint\`" "$summary"
 test "$(grep -c "\"location\": \"$fingerprint\"" "$details")" = 2
 check_stop general 'Codex declined conflicts' 'declined (incomplete)'
 grep -q '"location": null' "$details"
-check_stop missing 'Missing conflicts proposal' missing-reply
+check_stop missing 'Recovery budget exhausted' retry-limit
+test "$(grep -c '^Task: conflicts' ../calls)" = 4
 check_stop resolverfail 'Codex conflicts failed' resolver-failed
-check_stop mixed 'Invalid conflicts proposal' invalid-reply
+check_stop mixed 'Codex declined conflicts' 'declined (unspecified)'
+test "$(grep -c '^Task: conflicts' ../calls)" = 1
 check_stop invalidpatch 'Invalid conflicts patch' invalid-patch
 check_stop unrelated 'Unrelated conflict edit' unrelated-edit
 check_stop badkeep 'Invalid conflicts proposal' invalid-reply
@@ -683,6 +722,7 @@ test "$(grep -c '^Task: conflicts' ../calls)" = 2
 check_stop retry_refusal 'Codex declined conflicts' 'declined (privilege_boundary)'
 test "$(grep -c '^Task: conflicts' ../calls)" = 2
 for result in structured stale_patch corrupt_patch; do
+  echo "Checking structured recovery $result"
   : > ../calls
   RESULT=$result ./merge.sh --dry-run >../log 2>&1 || { cat ../log; exit 1; }
   summary=$(sed -n 's/^Review summary //p' ../log)
@@ -699,6 +739,7 @@ echo incoming > ../upstream/docker-compose.yml
 git -C ../upstream add docker-compose.yml
 git -C ../upstream commit -qm 'conflicting Compose input'
 for result in multi_hold multi_global multi_cross multi; do
+  echo "Checking dependency outcome $result"
   : > ../calls
   code=0
   RESULT=$result ./merge.sh --dry-run >../log 2>&1 || code=$?
@@ -820,7 +861,7 @@ if ./merge.sh --continue >../log 2>&1; then exit 1; fi
 RESULT=combined ./merge.sh --dry-run </dev/null >../log 2>&1 || { cat ../log; exit 1; }
 grep -q 'Conflict resolver — patch-validated' "$(sed -n 's/^Review summary //p' ../log)"
 test "$(grep -c '^Perform a fresh' ../calls)" = 3
-test "$(grep -c '^Task: conflicts' ../calls)" = 1
+test "$(grep -c '^Task: conflicts' ../calls)" = 2
 test "$(grep -c '^Task: remediation' ../calls)" = 1
 test ! -e "$state"
 : > ../calls

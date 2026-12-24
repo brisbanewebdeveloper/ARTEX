@@ -1,5 +1,6 @@
 """Private recovery data for merge.sh. Never restore a checkout or an approval."""
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -21,6 +22,62 @@ def digest(stream) -> bytes:
 PINS_ONLY = ("incoming", "conflicts")
 GROUP_PROGRESS = Path("conflict-progress.json")
 MAX_GROUP_PROGRESS = 16 * 1024 * 1024
+
+
+def read_preview() -> dict:
+    """Keep only counts computed by the trusted conflict inventory."""
+    source = Path("conflict-preview.json")
+    if not source.exists():
+        return {}
+    counts = json.loads(source.read_bytes())
+    require(isinstance(counts, dict) and set(counts) == {"compose", "protected", "diagnostics", "crlf", "incomplete"})
+    require(all(type(n) is int and 0 <= n <= 10**9 for n in counts.values()))
+    return counts
+
+
+def show_progress(progress: bytes) -> None:
+    """Display only bounded counts and allowlisted labels, even for edited state."""
+    try:
+        document = json.loads(progress)
+    except RecursionError:
+        raise ValueError("Invalid progress depth") from None
+    require(isinstance(document, dict) and type(document.get("version")) is int and document["version"] in (1, 2))
+    results = document.get("results")
+    require(isinstance(results, dict))
+    completed = sum(r.get("kind") in ("patch", "keep-custom") for r in results.values() if isinstance(r, dict))
+    print("Groups to revalidate", completed)
+    groups = document.get("groups")
+    require(isinstance(groups, dict) and set(results) <= set(groups))
+    for group, result in results.items():
+        require(isinstance(result, dict))
+        label = group if group in ("runner-sandbox", "helm") else "compose" if group.startswith("compose-") else "file"
+        if result.get("kind") in ("declined", "stopped"):
+            print(label, "requires manual review. Review a new custom descendant before restarting.")
+            if label == "runner-sandbox":
+                waiting = sum(name == "helm" or name.startswith("compose-") for name in groups)
+                print("Dependent groups waiting for runner review", waiting)
+        elif result.get("kind") == "recovery":
+            cursor = result.get("data")
+            require(isinstance(cursor, dict))
+            level, unit, attempt = (cursor.get(k) for k in ("level", "unit", "attempt"))
+            require(all(type(n) is int and 0 <= n <= 128 for n in (level, unit, attempt)) and level <= 2)
+            print(label, "recovery level", level, "unit", unit + 1, "attempts spent", attempt)
+            if level:
+                print("Continue with ./merge.sh to resume the saved split decision.")
+            if cursor.get("reason") in ("resolver-transient", "resolver-timeout"):
+                print("Check connectivity and ./merge.sh --check-codex before resuming.")
+    counts = document.get("preview", {})
+    require(isinstance(counts, dict) and all(type(n) is int and 0 <= n <= 10**9 for n in counts.values()))
+    if counts:
+        require(set(counts) == {"compose", "protected", "diagnostics", "crlf", "incomplete"})
+        print("Preliminary staged checks from the saved conflict inventory")
+        print("CP-009 unreviewed Compose files", counts["compose"], "— review overlay policy separately.")
+        print("Protected paths", counts["protected"], "— review the exact candidate commit and tree.")
+        if counts["incomplete"]:
+            print("Staged diagnostics incomplete. Review the full candidate during validation.")
+        else:
+            print("Git diagnostics", counts["diagnostics"], "including possible CRLF lines", counts["crlf"],
+                  "— verify staged identity and both parents during validation.")
 
 
 def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"") -> None:
@@ -68,6 +125,8 @@ def load(path: Path, action: str) -> tuple[str, str, str] | None:
             if action == "load" and (progress := stream.read()):
                 with GROUP_PROGRESS.open("xb") as pending:
                     pending.write(progress)
+            if action == "status" and (progress := stream.read()):
+                show_progress(progress)
         else:
             require(info.st_size > stream.tell())
         if action == "status":

@@ -1223,9 +1223,10 @@ def offline() -> int:
     return snapshot_scan(Path(__file__).resolve().parents[1], "HEAD", incoming=False)
 
 
-def preview_staged_checks(base: str, unmerged: set[bytes]) -> None:
+def preview_staged_checks(base: str, unmerged: set[bytes]) -> dict[str, int]:
     """Report downstream checks on cleanly staged paths while conflicts remain."""
     protected = set(protected_paths(base, "", staged=True)) - unmerged
+    counts = dict(protected=len(protected), diagnostics=0, crlf=0, incomplete=0)
     if protected:
         record("candidate-preview", value="protected-paths", locations=sorted(
             hashlib.sha256(path).hexdigest()[:20] for path in protected))
@@ -1239,14 +1240,22 @@ def preview_staged_checks(base: str, unmerged: set[bytes]) -> None:
         lines = output.read(1024 * 1024 + 1)
     if result.returncode not in (0, 2) or len(lines) > 1024 * 1024:
         record("candidate-preview", value="git-check-incomplete")
-        return
+        counts["incomplete"] = 1
+        return counts
     findings = []
-    for row in lines.split(b"\n"):
+    rows = lines.split(b"\n")
+    for index, row in enumerate(rows):
         match = re.fullmatch(rb"(.+):([1-9][0-9]{0,8}): (trailing whitespace\.|new blank line at EOF\.|leftover conflict marker)", row)
         if match and match[1] in changed:
             findings.append(dict(location=hashlib.sha256(match[1]).hexdigest()[:20], line=int(match[2])))
+            if (match[3] == b"trailing whitespace." and index + 1 < len(rows)
+                    and rows[index + 1].startswith(b"+") and rows[index + 1].endswith(b"\r")):
+                counts["crlf"] += 1
+    counts["diagnostics"] = len(findings)
     if findings:
-        record("candidate-preview", value="git-check", count=len(findings), findings=findings[:64])
+        record("candidate-preview", value="git-check", count=len(findings), findings=findings[:64],
+               possible_crlf=counts["crlf"])
+    return counts
 
 
 def inventory_conflicts(base: str) -> None:
@@ -1258,9 +1267,11 @@ def inventory_conflicts(base: str) -> None:
         stages.setdefault(name, {})[stage] = mode
     if not stages:
         raise ReviewStop("Git merge failed without unmerged entries. Check Git history and inputs.")
-    preview_staged_checks(base, set(stages))
+    counts = preview_staged_checks(base, set(stages))
     tracked = (Path("candidate") / os.fsdecode(p) for p in git("ls-files", "-z").split(b"\0")[:-1])
     unknown = compose_names(tracked) - set(POLICY["FILES"])
+    counts["compose"] = len(unknown)
+    Path("conflict-preview.json").write_text(json.dumps(counts), encoding="ascii")
     if unknown:
         record("compose-review-preview", rule="CP-009", paths=sorted(map(fingerprint, unknown)))
     manual = False
@@ -1548,11 +1559,27 @@ def export_reports(path):
             lines.append(f"  - {event['kind']} at `{event['location']}`")
         elif kind == "compose-review-preview":
             lines.append(f"- Preliminary CP-009 — {len(event['paths'])} unreviewed Compose files. See blockers.json.")
+            lines.append("  - Review overlay coverage and deployment holds before the Compose policy gate.")
         elif kind == "candidate-preview":
             count = event.get("count", len(event.get("locations", ())))
             lines.append(f"- Preliminary candidate {event['value']} — {count}. See blockers.json.")
+            if event["value"] == "git-check":
+                lines.append(f"  - Possible CRLF lines {event['possible_crlf']}. Verify both parents and staged identity.")
+            elif event["value"] == "protected-paths":
+                lines.append("  - Review protected changes against the exact candidate commit and tree.")
         elif kind == "conflict-group" and event["value"] != "planned":
-            lines.append(f"- Conflict group {event['group']} — {event['value']}")
+            detail = event["value"]
+            if "strategy" in event:
+                detail += f" {event['strategy']} {event['unit']}/{event['total']} at `{event['target']}`"
+                if event["region"]:
+                    detail += f" region {event['region']}"
+                if "attempt" in event:
+                    detail += f" attempt {event['attempt']}"
+                if "reason" in event:
+                    detail += " " + event["reason"]
+            if event["value"] == "dependency-blocked":
+                detail += " — review " + ", ".join(event["dependencies"]) + " first"
+            lines.append(f"- Conflict group {event['group']} — {detail}")
         elif kind == "conflict-decision":
             detail = event["value"]
             if detail == "declined":

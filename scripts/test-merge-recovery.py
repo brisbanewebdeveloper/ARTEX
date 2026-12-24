@@ -1,4 +1,5 @@
 """Check pinned host-review evidence in disposable Git repositories."""
+from collections.abc import Callable
 from contextlib import chdir, redirect_stdout
 from hashlib import sha256
 from io import StringIO
@@ -138,23 +139,209 @@ class HostReview(unittest.TestCase):
 
 
 class ConflictRecovery(unittest.TestCase):
+    def test_prompt_echo_does_not_mask_outages_or_override_real_denials(self) -> None:
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        request = RESOLVER["request"]
+        for message, expected in ((b"connection reset", "resolver-transient"),
+                                  (b"403 forbidden, connection reset", "resolver-failed"),
+                                  (b"BLOCK incomplete all\nconnection reset", "resolver-failed"),
+                                  (b"invalid config", "resolver-failed")):
+            def fake(command, *, input, stdout, **_kwargs):
+                stdout.write(input + b"\n" + message + b" PRIVATE_CANARY")
+                stdout.flush()
+                return subprocess.CompletedProcess(command, 1)
+
+            with self.subTest(error=expected), patch("subprocess.run", fake):
+                with self.assertRaisesRegex(RESOLVER["ConflictStop"], "^" + expected + "$"):
+                    request("base", "tip", ["a"], "helm", "")
+
+    def fixture(self, names: list[str], count: int = 1) -> str:
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        self.enterContext(patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "",
+            "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "MERGE_CHECKPOINT": str(Path.cwd() / "checkpoint"),
+        }))
+        Path("candidate").mkdir()
+        git("init", "-qb", "custom")
+        for name in names:
+            target = Path("candidate") / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"prefix\n" + b"<<<<<<< HEAD\na\n=======\nb\n>>>>>>> main\n" * count + b"suffix\n")
+        Path("resolver-paths").write_bytes(b"".join(name.encode() + b"\0" for name in names))
+        return snapshot()
+
+    def drive(self, base: str, reply: Callable, *, resume: bool = False, scan: Callable = lambda _: None) -> None:
+        if resume:
+            with redirect_stdout(StringIO()):
+                CHECKPOINT["load"](Path("checkpoint"), "load")
+        resolve = RESOLVER["resolve"]
+        with patch.dict(resolve.__globals__, request=reply):
+            resolve(base, base, "merge", resume, lambda *_a, **_kw: None, scan, set(), {"incomplete"})
+
+    def test_transient_pause_resumes_same_scope_without_fanning_out(self) -> None:
+        base = self.fixture(["a", "b"])
+        calls = []
+
+        def outage(*args, **_kwargs):
+            calls.append(args[2])
+            raise RESOLVER["ConflictStop"]("resolver-timeout" if len(calls) == 1 else "resolver-transient")
+
+        with patch("time.sleep") as sleep, self.assertRaisesRegex(RESOLVER["ConflictStop"], "unavailable"):
+            self.drive(base, outage)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
+        self.assertEqual(calls, [["a"]] * 3)
+        self.assertEqual(git("write-tree"), git("rev-parse", "HEAD^{tree}"))
+        self.drive(base, lambda *_a, **_kw: b'{"replacements":[{"file":1,"region":1,"text":"ok\\n"}]}',
+                   resume=True)
+        self.assertEqual(Path("candidate/b").read_text(), "prefix\nok\nsuffix\n")
+
+    def test_split_rebuilds_earlier_invalid_unit_before_one_atomic_scan(self) -> None:
+        base = self.fixture(["z.txt"], 2)
+        calls = []
+        scans = []
+
+        def reply(*_args, region, **_kwargs):
+            calls.append(region)
+            self.assertIn(b"<<<<<<<", Path("candidate/z.txt").read_bytes())
+            if not region:
+                return b'{"replacements":['
+            text = "bad \n" if len(calls) == 3 else "good\n"
+            return json.dumps(dict(replacements=[dict(file=1, region=region, text=text)])).encode()
+
+        self.drive(base, reply, scan=scans.append)
+        self.assertEqual(calls, [0, 0, 1, 2, 1, 2])
+        self.assertEqual(scans, ["candidate"])
+        self.assertEqual(Path("candidate/z.txt").read_text(), "prefix\ngood\ngood\nsuffix\n")
+
+    def test_status_and_resume_reject_changed_pins_without_disclosing_partial_source(self) -> None:
+        base = self.fixture(["PRIVATE_CANARY"], 2)
+        Path("conflict-preview.json").write_text(json.dumps(dict(
+            compose=2, protected=7, diagnostics=200, crlf=198, incomplete=0)))
+        calls = []
+
+        def reply(*_args, region, **_kwargs):
+            calls.append(region)
+            if not region:
+                return b'{"replacements":['
+            if region == 2:
+                raise KeyboardInterrupt
+            return b'{"replacements":[{"file":1,"region":1,"text":"PRIVATE_CANARY\\n"}]}'
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.drive(base, reply)
+        state = Path("checkpoint")
+        saved = state.read_bytes()
+        output = StringIO()
+        with redirect_stdout(output):
+            CHECKPOINT["load"](state, "status")
+        self.assertIn("unit 2", output.getvalue())
+        self.assertIn("CRLF", output.getvalue())
+        self.assertIn("200", output.getvalue())
+        self.assertNotIn("PRIVATE_CANARY", output.getvalue())
+        self.assertEqual(saved, state.read_bytes())
+        with self.assertRaisesRegex(RESOLVER["ConflictStop"], "stale conflict progress"):
+            self.drive("0" * 40, reply, resume=True)
+        self.assertEqual(calls, [0, 0, 1, 2])
+
+    def test_scan_hold_never_requests_a_correction_or_records_success(self) -> None:
+        base = self.fixture(["a"])
+        replies = []
+
+        def reply(*_args, **_kwargs):
+            replies.append(True)
+            return b'{"replacements":[{"file":1,"region":1,"text":"ok\\n"}]}'
+
+        def reject(_phase):
+            raise GUARD["ReviewStop"]("scan hold")
+
+        with self.assertRaisesRegex(GUARD["ReviewStop"], "scan hold"):
+            self.drive(base, reply, scan=reject)
+        self.assertEqual(replies, [True])
+        self.assertNotIn(b'"kind":"patch"', Path("checkpoint").read_bytes())
+
+    def test_json_shape_duplicates_and_boolean_indices_are_terminal(self) -> None:
+        for proposal in (b'{"replacements":[],"replacements":[]}',
+                         b'{"replacements":[{"file":true,"region":1,"text":"ok"}]}',
+                         b'{"replacements":[{"file":1,"region":1,"text":"ok","path":"b"}]}'):
+            with self.subTest(proposal=proposal), self.assertRaisesRegex(RESOLVER["ConflictStop"], "invalid-reply"):
+                RESOLVER["replacements"](proposal, [(1, 1)])
+
+    def test_mixed_refusal_is_binding_across_restart(self) -> None:
+        base = self.fixture(["z.txt"])
+        calls = []
+
+        def reply(*_args, **_kwargs):
+            calls.append(True)
+            return b'{"replacements":[BLOCK incomplete 1'
+
+        for resume in (False, True):
+            with self.assertRaisesRegex(RESOLVER["ConflictStop"], "declined"):
+                self.drive(base, reply, resume=resume)
+        self.assertEqual(calls, [True])
+        self.assertNotIn(b"BLOCK", Path("checkpoint").read_bytes())
+
+    def test_wrong_file_number_is_terminal_even_after_resume(self) -> None:
+        base = self.fixture(["a"])
+        calls = []
+
+        def reply(*_args, **_kwargs):
+            calls.append(True)
+            return b'{"replacements":[{"file":2,"region":1,"text":"PRIVATE_CANARY"}]}'
+
+        for resume in (False, True):
+            with self.assertRaisesRegex(RESOLVER["ConflictStop"], "manual review"):
+                self.drive(base, reply, resume=resume)
+        self.assertEqual(calls, [True])
+        self.assertNotIn(b"PRIVATE_CANARY", Path("checkpoint").read_bytes())
+
+    def test_even_a_valid_diff_cannot_change_bytes_around_regions(self) -> None:
+        base = self.fixture(["a"])
+        file = Path("candidate/a")
+        original = file.read_bytes()
+        file.write_bytes(b"changed outside the conflict\n")
+        proposal = RESOLVER["git"]("diff", "--", "a")
+        file.write_bytes(original)
+        calls = []
+
+        def reply(*_args, **_kwargs):
+            calls.append(True)
+            self.assertEqual(file.read_bytes(), original)
+            return proposal if len(calls) == 1 else b"BLOCK incomplete all"
+
+        with self.assertRaisesRegex(RESOLVER["ConflictStop"], "declined"):
+            self.drive(base, reply)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(file.read_bytes(), original)
+        self.assertEqual(git("write-tree"), git("rev-parse", "HEAD^{tree}"))
+
     def test_only_three_corrections_follow_a_mechanical_failure(self) -> None:
-        choose = RESOLVER["choose_resolution"]
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        Path("candidate").mkdir()
+        git("init", "-qb", "custom")
+        Path("candidate/Chart.yaml").write_text("<<<<<<< HEAD\na\n=======\nb\n>>>>>>> tip\n")
+        git("add", "Chart.yaml")
         retries = []
         events = []
 
-        def request(_base, _tip, _scope, _group, retry):
+        def request(_base, _tip, _scope, _group, retry, **_context):
             retries.append(retry)
-            return str(len(retries)).encode()
+            return b"{" + str(len(retries)).encode()
 
         def record(_event, **fields):
-            events.append(fields)
+            if fields["value"] == "mechanical-retry":
+                events.append(fields["attempt"])
 
-        with patch.dict(choose.__globals__, request=request, apply_patch=lambda *_: "patch-context"):
+        recover = RESOLVER["recover"]
+        state = dict(level=0, unit=0, attempt=0, reason="", seen=[], texts=[], requires="0" * 64,
+                     rounds=0, outages=0)
+        with patch.dict(recover.__globals__, request=request):
             with self.assertRaisesRegex(RESOLVER["ConflictStop"], "retry-limit"):
-                choose("base", "tip", "helm", ["Chart.yaml"], None, record, set(), set())
-        self.assertEqual(retries, ["", "patch-context", "patch-context", "patch-context"])
-        self.assertEqual([event["attempt"] for event in events], [1, 2, 3])
+                recover("base", "tip", "helm", ["Chart.yaml"], git("write-tree"), ["Chart.yaml"],
+                        state, lambda: None, record, set(), set())
+        self.assertEqual(retries, ["", "malformed-json", "malformed-json", "malformed-json"])
+        self.assertEqual(events, [1, 2, 3, 4])
 
     def test_checkpoint_rejects_malformed_or_changed_group_state(self) -> None:
         baseline = dict(version=1, baseline="tree", groups={"helm": ["deploy/helm/Chart.yaml"]}, results={})
@@ -193,7 +380,7 @@ class ConflictRecovery(unittest.TestCase):
         events = []
         scans = []
 
-        def reply(_base, _tip, scope, group, _retry):
+        def reply(_base, _tip, scope, group, _retry, **_context):
             requests.append(scope)
             if group == "runner-sandbox":
                 return b"BLOCK incomplete 2"
