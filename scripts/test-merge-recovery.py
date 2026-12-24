@@ -85,7 +85,8 @@ class HostReview(unittest.TestCase):
     def test_preview_cannot_approve_actual_candidate(self) -> None:
         GUARD["incoming_review"](self.base, self.tip)
         git("switch", "-q", "main")
-        with self.assertRaisesRegex(GUARD["ReviewStop"], "Manual review required"):
+        with patch.dict(GUARD["scan"].__globals__, scan_files=lambda *_: 0), self.assertRaisesRegex(
+                GUARD["ReviewStop"], "Manual review required"):
             GUARD["scan"](self.base, "review")
         events = [json.loads(line) for line in self.log.read_text().splitlines()]
         queue = GUARD["review_queue"](events + [{"event": "complete", "result": "stopped"}])

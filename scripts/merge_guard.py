@@ -7,11 +7,13 @@ import errno
 import fcntl
 import zipfile
 import hashlib
+from io import StringIO
 import json
 import os
 import re
 from pathlib import Path
 import runpy
+import shlex
 import signal
 import stat
 import subprocess
@@ -23,6 +25,8 @@ import time
 SUPPORT = runpy.run_path(str(Path(__file__).resolve().with_name("scanner_support.py")))
 SetupError = SUPPORT["SetupError"]
 POLICY = runpy.run_path(str(Path(__file__).resolve().with_name("compose_policy.py")))
+MOUNTS = runpy.run_path(str(Path(__file__).resolve().with_name("check-host-mounts.py")))
+HOST = runpy.run_path(str(Path(__file__).resolve().with_name("merge_host.py")))
 
 
 def record(event, **fields):
@@ -91,7 +95,7 @@ def fingerprint(value):
 
 
 def git(*args):
-    return subprocess.check_output(["git", "-C", "candidate", *args])
+    return subprocess.check_output(["git", "-C", "candidate", *args], stderr=subprocess.DEVNULL)
 
 
 def array(value):
@@ -148,6 +152,7 @@ def _launch_isolated(command: list[str], binary: Path) -> subprocess.CompletedPr
     if tool == "docker-compose":
         # Synthetic values only. Never load a developer's .env or Docker config.
         argv += ["--setenv", "POSTGRES_PASSWORD", "fixture",
+                 "--setenv", "ARTEX_JEPA_TOKEN", "fixture",
                  "--setenv", "ARTEX_RUNNER_TOKEN", "fixture",
                  "--setenv", "ARTEX_DOCKER_SOCK", "/run/fixture.sock",
                  "--ro-bind", "empty.ignore", "/tmp/bench/.env"]
@@ -1019,7 +1024,44 @@ def prepare_candidate(base: str) -> None:
             record("validation", value="json-normalized", location=fingerprint(name))
 
 
-def scan(base, phase):
+def host_binding(base: str, tip: str, head: str, tree: str) -> str:
+    """A review is specific to the exact inputs, worker, parents and result."""
+    digest = hashlib.sha256()
+    for name in ("merge_host.py", "merge_guard.py", "compose_policy.py", "scanner_support.py",
+                 "merge_review.sh", "merge_checkpoint.py", "merge_conflicts.py", "merge_fixtures.py",
+                 "check-host-mounts.py", "../merge.sh"):
+        digest.update(hashlib.sha256((Path(__file__).resolve().parent / name).read_bytes()).digest())
+    digest.update(json.dumps([base, tip, head, tree]).encode())
+    return digest.hexdigest()
+
+
+def inspect_host() -> None:
+    """Expose the verified bundle to a local reviewer without a checkout."""
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        raise ReviewStop("Inspection needs an interactive terminal.")
+    checkpoint = runpy.run_path(str(Path(__file__).resolve().with_name("merge_checkpoint.py")))
+    opened = StringIO()
+    with contextlib.redirect_stdout(opened):
+        checkpoint["load"](Path(os.environ["MERGE_CHECKPOINT"]), "load")
+    base, tip, head = opened.getvalue().split()
+    if head in checkpoint["PINS_ONLY"]:
+        raise ReviewStop("No saved candidate to inspect. Check ./merge.sh --status.")
+    root = Path(__file__).resolve().parents[1]
+    subprocess.run(["git", "clone", "--no-local", "--no-checkout", "--template=", "--no-tags",
+                    "--quiet", "--", str(root), "candidate"], check=True, stderr=subprocess.DEVNULL)
+    git("bundle", "unbundle", "../resume.bundle")
+    if git("show", "-s", "--format=%P", head).split() != [base.encode(), tip.encode()]:
+        raise ReviewStop("Unexpected checkpoint ancestry.")
+    tree = git("rev-parse", head + "^{tree}").decode().strip()
+    print("Review ID", host_binding(base, tip, head, tree), file=sys.stderr)
+    print("Inspect locally in another terminal. The private clone expires when this prompt closes.", file=sys.stderr)
+    print("git --no-pager -C", shlex.quote(str(Path("candidate").resolve())),
+          "diff --no-ext-diff --no-textconv --no-renames", base, head, file=sys.stderr)
+    print("Press Enter to close inspection.", file=sys.stderr)
+    sys.stdin.readline()
+
+
+def scan(base: str, phase: str, tip: str = "", approval: str = "") -> None:
     head = git("rev-parse", "HEAD").decode().strip()
     tree = git("rev-parse", "HEAD^{tree}").decode().strip()
     delta = git("diff", "--no-renames", "--name-only", "-z", base, head).split(b"\0")[:-1]
@@ -1046,19 +1088,80 @@ def scan(base, phase):
     # Compare both ends of moves. A rename out of a trusted directory
     # removes a control even when its new name is outside these pathspecs.
     changed = protected_paths(base, head)
+    if changed and tip and HOST["reviewed_note"](git, base, tip, head, changed):
+        record("reviewed-note", base=base, tip=tip, commit=head, tree=tree,
+               location=fingerprint(HOST["TEMPLATE"]))
+        changed = []
     if changed:
+        details = review_details(base, head, changed)
+        fixed = [name for name in changed if HOST["fixed_control"](name)]
+        for name, item in zip(changed, details, strict=True):
+            item["action"] = "preserve-control" if name in fixed else "manual-diff"
+        binding = host_binding(base, tip, head, tree)
         record("host-review-required", phase=phase, commit=head, tree=tree,
                paths=[fingerprint(os.fsdecode(p)) for p in changed],
-               details=review_details(base, head, changed))
-        raise ReviewStop("Host-sensitive files changed. Manual review required.")
+               details=details, binding=binding, base=base, tip=tip)
+        print("Protected changes —", review_counts(details, "area"), file=sys.stderr)
+        manual = [item for item in details if item["action"] == "manual-diff"]
+        if manual:
+            print("Operator diff review", len(manual), "—", review_counts(manual, "area"), file=sys.stderr)
+        if fixed:
+            print("Nonwaivable controls", len(fixed), "—", review_counts(
+                [item for item in details if item["action"] == "preserve-control"], "area"), file=sys.stderr)
+            print("Keep publication disabled. Preserve blocked startup, zero replicas and host enforcement.",
+                  file=sys.stderr)
+        if tip and phase in ("review", "final") and os.environ.get("MERGE_CHECKPOINT"):
+            print("Use ./merge.sh --inspect-host for a saved merge candidate.", file=sys.stderr)
+        if fixed:
+            print("Keep the checkpoint. Review a separate custom correction and use ./merge.sh --restart on that descendant.",
+                  file=sys.stderr)
     record("static-regression", result="passed")
-    print(scan_files(paths, phase))
+    count = scan_files(paths, phase)
+    if changed:
+        print("Outstanding scanner findings", count, file=sys.stderr)
+        if count:
+            print("Resolve scanner findings before requesting host approval.", file=sys.stderr)
+        elif (approval and approval == binding and tip and phase in ("review", "final") and
+              git("show", "-s", "--format=%P", head).split() == [base.encode(), tip.encode()]
+              and not fixed):
+            record("host-confirmed", phase=phase, binding=binding)
+            print(0)
+            return
+        elif (not fixed and tip and phase in ("review", "final")
+              and os.environ.get("MERGE_CHECKPOINT") and Path(os.environ["MERGE_CHECKPOINT"]).is_file()):
+            print("Review ID", binding, file=sys.stderr)
+            print("After independent human review only, run ./merge.sh --continue --review-host", binding,
+                  file=sys.stderr)
+        raise ReviewStop("Host-sensitive files changed. Manual review required.")
+    print(count)
 
 
 def compose_names(paths) -> set[str]:
     """Use the same inventory in conflict diagnostics and release checks."""
     return {p.relative_to("candidate").as_posix() for p in paths
             if re.fullmatch(r"(?:docker-)?compose(?:[.-].*)?\.ya?ml", p.name, re.I)}
+
+
+def render_compose(files: tuple[str, ...], *, diagnostic: bool = False) -> dict:
+    """Render static inputs only. Denied models cannot pass the release gate."""
+    args = ["docker-compose", "--project-name", "review", "--env-file", "/dev/null", "--profile", "*"]
+    if files == ("docker-compose.bench.yml",):
+        args += ["--project-directory", "/tmp"]
+    for name in files:
+        args += ["-f", "candidate/" + name]
+    args += ["config", "--format", "json", "--no-env-resolution"]
+    if diagnostic:
+        # The held base has network_mode: none. JEPA also sets networks.
+        # Only inspect these incompatible layers, never certify them.
+        args.append("--no-consistency")
+    return run(args)[1]
+
+
+def diagnostic_support() -> None:
+    """Require diagnostic support in the same isolated binary used for rendering."""
+    probe = isolated_scanner(["docker-compose", "config", "--help"])
+    if probe.returncode or b"--no-consistency" not in probe.stdout.split():
+        raise SetupError("Cannot assess held layers. Check isolated Compose config --help and scanner permissions.")
 
 
 def compose_findings(paths):
@@ -1071,14 +1174,16 @@ def compose_findings(paths):
     # resolved independently so that it cannot mask a problem in another.
     seen = set()
     for file in POLICY["FILES"]:
-        args = ["docker-compose", "--project-name", "review", "--env-file", "/dev/null",
-                "--profile", "*"]
-        if file in POLICY["OVERLAYS"]:
-            args += ["-f", "candidate/" + POLICY["BASE"]]
+        layers = (POLICY["BASE"], file) if file in POLICY["OVERLAYS"] else (file,)
+        model = render_compose(layers)
+        # Read only the trusted checker's validator, never its deployment CLI.
+        root = Path("/work/candidate") if sys.platform == "linux" else Path("candidate").resolve()
         if file == "docker-compose.bench.yml":
-            args += ["--project-directory", "/tmp"]
-        args += ["-f", "candidate/" + file, "config", "--format", "json", "--no-env-resolution"]
-        _, model = run(args)
+            root = Path("/tmp")
+        try:
+            MOUNTS["check"](model, root)
+        except SystemExit:
+            yield "CP-010", file + "#held-inventory"
         for rule, service in POLICY["violations"](model):
             key = (rule, service, file if file in POLICY["STANDALONE"] else POLICY["BASE"])
             if key not in seen:
@@ -1149,6 +1254,12 @@ def scan_files(paths, phase: str = "offline"):
     record("scanners", shellcheck=bool(scripts), trivy=True, osv=True,
            outstanding=sorted(ids), resolved=sorted(old - ids),
            findings=summary)
+    if ids:
+        print("Scanner groups —", review_counts(summary, "tool"), file=sys.stderr)
+        rules = sorted({item["rule"] for item in summary if item["tool"] == "compose"})
+        if rules:
+            print("Compose rules", ", ".join(rules),
+                  "— restore the held inventory and inspect identity, storage and isolation.", file=sys.stderr)
     return len(ids)
 
 
@@ -1457,6 +1568,13 @@ def review_queue(events: list[dict]) -> dict:
             result.update(protected_paths=event["paths"], protected_review=event.get("details", []),
                           reason="host-review")
             result["candidate_refs"] = {key: event[key] for key in ("commit", "tree") if key in event}
+            result["host_binding"] = event.get("binding")
+        elif kind == "host-confirmed":
+            result.update(protected_paths=[], protected_review=[], reason=None)
+        elif kind == "scanners":
+            result["scanner_findings"] = event["findings"]
+        elif kind in ("held-overlay", "held-preserved", "reviewed-note", "release-preserved"):
+            result.setdefault("host_decisions", []).append(event)
         elif kind == "gitleaks":
             if event["result"] == "blocked":
                 result.update(blocked_matches=event["locations"], reason="credential-review")
@@ -1498,7 +1616,8 @@ def export_reports(path):
     groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review", "fixture-investigation"],
               "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "conflict-group", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
-              "regression": ["static-regression", "check-failed", "snapshot", "host-review-required"],
+              "regression": ["static-regression", "check-failed", "snapshot", "host-review-required",
+                             "host-confirmed", "held-overlay", "held-preserved", "reviewed-note", "release-preserved"],
               "verification": ["preflight", "cache", "checking-cache", "approved", "blocked",
                                "phase", "complete", "running", "scanner-retry", "check-failed", "failure", "incoming-scan"]}
     for name, types in groups.items():
@@ -1591,12 +1710,28 @@ def export_reports(path):
             elif event.get("location"):
                 detail += " at " + event["location"]
             lines.append(f"- Conflict resolver — {detail}")
+        elif kind == "release-preserved":
+            lines.append("- Custom publication hold restored after verifying the incoming workflow.")
+        elif kind == "reviewed-note":
+            lines.append("- Exact editorial change verified in an otherwise identical tree.")
+        elif kind == "held-overlay":
+            lines.append("- Denied combination " + " + ".join(event["inputs"]) + " — " + ", ".join(event["rules"]))
+        elif kind == "held-preserved":
+            lines.append("- Held configuration preserved. Excluded only " + ", ".join(event["excluded"]))
+        elif kind == "host-confirmed":
+            lines.append("- Operator confirmed the exact protected diff for this pass.")
         elif kind == "host-review-required":
             lines.append(f"- Manual review required for protected paths ({len(event['paths'])}) "
                          f"at commit `{event['commit']}`, tree `{event['tree']}`.")
             if event.get("details"):
                 lines.append("- Candidate areas — " + review_counts(event["details"], "area"))
                 lines.append("- Candidate changes — " + review_counts(event["details"], "change"))
+                controls = [item for item in event["details"] if item.get("action") == "preserve-control"]
+                if controls:
+                    lines.append("- Fixed holds — " + review_counts(controls, "area")
+                                 + ". Restore held behavior in a reviewed custom correction before restarting.")
+                lines.append("- Manual changes — " + review_counts(
+                    [item for item in event["details"] if item.get("action") == "manual-diff"], "area"))
         elif kind == "check-failed":
             lines.append(f"- {event['stage']} stopped — {event['error']}")
         elif kind in ("static-regression", "cache", "checking-cache", "running"):
@@ -1633,6 +1768,8 @@ if __name__ == "__main__":
                 Path("rules.toml").write_text("[extend]\nuseDefault = true\n")
                 SUPPORT["check_startup"](isolated_scanner, record)
                 print("Scanner caches and isolated tool startup checks passed. No repository scan or merge performed.")
+        elif task == "inspect-host":
+            inspect_host()
         elif task == "paused-preview":
             sys.exit(paused_preview(Path(os.environ["MERGE_CHECKPOINT"]), report=True))
         elif task == "verdict":
@@ -1654,7 +1791,10 @@ if __name__ == "__main__":
         elif task == "check-crlf":
             check_crlf(*params)
         elif task == "prepare-candidate":
-            prepare_candidate(*params)
+            base, tip = params
+            prepare_candidate(base)
+            HOST["preserve_release"](git, base, tip, record)
+            HOST["assess_denied"](git, render_compose, POLICY, record, base, tip, diagnostic_support)
         elif task == "resolve-groups":
             resolver = runpy.run_path(str(Path(__file__).resolve().with_name("merge_conflicts.py")))
             base, tip, mode, restored = params

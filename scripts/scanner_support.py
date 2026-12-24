@@ -251,7 +251,7 @@ def mac_scanner(command, binary):
         profile = MAC_PROFILE + '(allow file-read* (subpath (param "HOME")))\n'
         inputs = []
         if tool == "docker-compose":
-            env.update(POSTGRES_PASSWORD="fixture", ARTEX_RUNNER_TOKEN="fixture",
+            env.update(POSTGRES_PASSWORD="fixture", ARTEX_RUNNER_TOKEN="fixture", ARTEX_JEPA_TOKEN="fixture",
                        ARTEX_DOCKER_SOCK="/run/fixture.sock")
             if "--project-directory" in args:
                 args[args.index("--project-directory") + 1] = str(temp)
@@ -280,8 +280,17 @@ def mac_scanner(command, binary):
         argv = ["/usr/bin/sandbox-exec"]
         for key, value in params.items():
             argv.extend(["-D", key + "=" + value])
-        return subprocess.run([*argv, "-p", profile, str(binary), *args], env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+        result = subprocess.run([*argv, "-p", profile, str(binary), *args], env=env,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=600)
+        if tool == "docker-compose" and "--project-directory" in args and not result.returncode:
+            model = json.loads(result.stdout)
+            build = model["services"]["artex-bench"]["build"]
+            if build["context"] != str(temp):
+                raise SetupError("Unexpected benchmark build context.")
+            # Use the same virtual project root as the Linux sandbox.
+            build["context"] = "/tmp"
+            result.stdout = json.dumps(model).encode()
+        return result
 
 
 def scanner_error(tool, result):

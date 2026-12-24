@@ -17,6 +17,8 @@ workflow, script and dependency manifest changes. See the
 | `./merge.sh --dry-run` | Fetch and review the proposed merge, including repairs, inside the disposable clone. Fail if the fork and upstream have diverged. |
 | `./merge.sh` | Recover eligible pinned work first. If no checkpoint exists, sync the fork and fast-forward local main. Apply only an approved result to local custom. |
 | `./merge.sh --status` | Inspect the private checkpoint, pinned commits and preliminary host-sensitive changes without a sync, new report, scanner run or checkout. |
+| `./merge.sh --inspect-host` | Open the saved candidate in a temporary private Git repository without checking it out. Inspect the exact diff in another terminal before pressing Enter. |
+| `./merge.sh --continue --review-host REVIEW_ID` | Confirm an independently reviewed, eligible saved candidate at the terminal. Requires both pinned parents, an unchanged worker and an exact result. |
 | `./merge.sh --resolve` | Retry an unresolved text merge from the saved parent commits. |
 | `./merge.sh --continue` | Resume the last checkpoint, including fresh scans and reviews, without syncing the fork again. |
 | `./merge.sh --restart` | After a separate reviewed commit advances local custom, rebuild against the same pinned main. Discard previous candidate work when the new incoming checkpoint is saved. |
@@ -394,7 +396,21 @@ Use `resolver-failed`, `missing-reply`, `invalid-reply` and the group result to 
 
 The summary groups retries by strategy, unit, attempt and file fingerprint. `./merge.sh --status` displays saved progress and preliminary staged counts when available. Compare the protected changes against the eventual exact commit and tree. Check both parents and the staged blob before attributing whitespace diagnostics to CRLF. Review unlisted Compose overlays against CP-009 and the release holds. These previews grant no approval. The actual candidate still needs validation, scanning and both independent reviews.
 
+## Resolving protected changes
+
+Compare the candidate references with the checkpoint. The terminal groups changes by area. Each fingerprint in `blockers.json` has an action. The guard runs isolated scanners even while host review is pending. It keeps their findings alongside the host decisions. A failed scanner launch, malformed report or unresolved credential still blocks progress. Fix the installation or finding before retrying. Never copy candidate code into the trusted worker.
+
+1. Run `./merge.sh --inspect-host` on the trusted checkout for a saved candidate. In a separate private terminal, use the displayed Git command. Inspect the complete base-to-candidate diff including modes and removals. Compare both parents and the effective dependency locks. Treat all diff text as untrusted and keep it local. Press Enter to discard the inspection clone.
+2. For **preserve-control**, keep the deployment and publication holds. Check startup refusals, enforcement code, Helm replicas, admission rules, workflow permissions and the exact held inputs. These changes cannot use an interactive confirmation. Prepare a separately reviewed correction on a descendant of the pinned custom base and run `./merge.sh --restart` after checking both main refs. A restart rebuilds the candidate and discards saved candidate edits when it saves the new pins.
+3. For **manual-diff**, review host permissions and network access, dependency sources, CI permissions and credential flows. Only when the fixed controls and scanners are clear can a human confirm the displayed ID with `./merge.sh --continue --review-host REVIEW_ID` and type `REVIEWED`. This command resumes a local merge and can fast-forward custom after all checks pass. No approval is loaded from a report, model response, proposed file or checkpoint. The ID binds both parents, candidate commit and tree, and trusted worker and policy bytes. Edits and new pins invalidate it. A later run requires fresh confirmation. Both independent reviews and all release holds still apply.
+
+The sole automatic editorial decision restores the exact pinned pull request template from CRLF to LF. It requires an ordinary non-executable blob, an incoming child of custom containing only that cleanup, identical incoming and candidate trees, unchanged consumers and verified worker ancestry. The incoming replacement that removes the size checklist needs manual review. No executable change inherits the formatting decision.
+
 ## Docker review
+
+For the two pinned additions, the worker verifies the exact overlay blobs and modes, their absence on custom, the original review inputs, the publication hold and references from the staged tree. It examines JEPA with local and GHCR bases separately and OrbStack with the base and Desktop layers. It uses synthetic inputs and isolated static Compose rendering. Diagnostic `--no-consistency` output explains incompatible networking and unreviewed services. Only the two known additions can be removed from the disposable index and checkout. A complete tree comparison verifies the operation. Upstream retains both files. Their documentation and other source can still refer to the held features.
+
+The release checks use strict rendering for every retained combination and the trusted host-mount validator. CP-010 covers held inventory, zero scale, disconnected application networking, identities, build sources, startup and storage. Unknown layers and services retain CP-009. A changed dependency, unsupported diagnostic option or incomplete rendering cannot authorize exclusion. Automatic preservation also restores the publication hold when the staged release workflow matches the exact reviewed upstream replacement. A different resolution requires review.
 
 The final stages of the [panel](../Dockerfile), [runner](../Dockerfile.runner) and [egress guard](../egress-guard/Dockerfile) declare `USER 10002:10002`, `USER 10003:10003` and `USER 10005:10005` respectively. The [host mount tests](../scripts/test-host-mounts.py) compare these defaults with the held Compose services. Existing images, published digests and storage permissions are unchanged.
 
@@ -416,5 +432,7 @@ Run `bash scripts/test-start-sh.sh` to verify that the entrypoint refuses startu
 Run `bash scripts/test-merge.sh` for isolated workflow tests with simulated GitHub, Codex and scanner responses. Run `python3 -IB scripts/test-merge-recovery.py` for redaction, checkpoint inspection and protected-path comparisons.
 
 Run `bash scripts/test-merge.sh --offline-pinned CUSTOM_COMMIT MAIN_COMMIT` with the two full local fixture commit IDs to exercise the 21-input recovery scenario. The test imports local objects into a private temporary repository. It simulates resolver and scanner responses, interrupts and resumes a split group, replays results, checks the staged tree and verifies the protected-path stop. Fixture choices are test data. The rehearsal grants no approval.
+
+Use `bash scripts/test-merge.sh --compose-pinned CUSTOM_COMMIT MAIN_COMMIT` on a host with working scanner isolation for the three static diagnostic models and eight strict retained models. The local replay simulates conflict and secret replies. It checks the pinned Compose CLI and diagnostic flag in isolation. It performs no build, launch, network fetch, model request or source recovery. A missing or denied sandbox stops verification.
 
 Use `bash scripts/test-merge.sh --pinned CUSTOM_COMMIT MAIN_COMMIT` for the separate authenticated refusal rehearsal with isolated scanning. This requires the CLI and its normal fixture review access.

@@ -144,18 +144,115 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
     GUARD["prepare_candidate"](base)
 
 
-def downstream(base: str) -> None:
-    """Reach the real host review hold before any external scanner or review."""
+def preserve(base: str, tip: str, test_mode: str) -> None:
+    """Exercise real index preservation with simulated isolated Compose replies."""
+    read, host, policy = GUARD["git"], GUARD["HOST"], GUARD["POLICY"]
+    before = read("write-tree").decode().strip()
+    assert host["held_inputs"](read, base, tip, before, policy), "Unexpected pinned dependency"
+    assert not host["pinned"](read, tip, tip)
+    assert not host["pinned"](read, base, base)
+    assert read("ls-tree", before, "--", host["RELEASE"]) == read("ls-tree", base, "--", host["RELEASE"])
+    assert not host["held_inputs"](read, base, base, before, policy)
+    read("update-index", "--chmod=+x", "--", host["JEPA"])
+    assert not host["held_inputs"](read, base, tip, read("write-tree").decode().strip(), policy)
+    read("update-index", "--chmod=-x", "--", host["JEPA"])
+    for name in (host["ORB"], policy["BASE"], "scripts/compose_policy.py", "install.sh"):
+        path = Path("candidate", name)
+        original = path.read_bytes()
+        path.write_bytes(original + b"\n# " + host["JEPA"].encode() + b"\n")
+        read("add", "--", name)
+        assert not host["held_inputs"](read, base, tip, read("write-tree").decode().strip(), policy)
+        path.write_bytes(original)
+        read("add", "--", name)
+    assert read("write-tree").decode().strip() == before
+    # A different resolution outside the dependencies cannot grant host review,
+    # and must not prevent safe subtraction of the two additions.
+    other = Path("candidate/synthetic-note.txt")
+    other.write_text("Offline conflict-resolution variation\n")
+    read("add", "--", other.name)
+    if test_mode == "--offline-pinned":
+        with patch.dict(host["pinned"].__globals__, MAIN_TREE="0" * 40):
+            assert not host["held_inputs"](read, base, tip, before, policy)
+        assert host["held_inputs"](read, base, tip, read("write-tree").decode().strip(), policy)
+    if test_mode == "--compose-pinned":
+        Path("empty.ignore").touch()
+        host["assess_denied"](read, GUARD["render_compose"], policy, GUARD["record"], base, tip,
+                              GUARD["diagnostic_support"])
+        assert all(not Path("candidate", name).exists() for name in host["DENIED"])
+        assert not list(GUARD["compose_findings"](Path("candidate").glob("docker-compose*.yml")))
+        print("Three isolated denied renders completed. Eight strict retained models passed.")
+        return
+    assert test_mode == "--offline-pinned"
+    read("restore", "--source=" + tip, "--staged", "--worktree", "--", host["RELEASE"])
+    host["preserve_release"](read, base, tip, GUARD["record"])
+    assert read("ls-tree", read("write-tree").decode().strip(), "--", host["RELEASE"]) == read(
+        "ls-tree", base, "--", host["RELEASE"])
+    calls = []
+
+    def unsafe_render(*_args, **_kwargs) -> dict:
+        return {"services": {"unknown": {"privileged": True}}}
+
+    original = read("write-tree")
     try:
-        with patch.dict(GUARD["scan"].__globals__, scan_files=lambda *_: sys.exit("Unexpected scan")):
-            GUARD["scan"](base, "review")
+        host["assess_denied"](read, unsafe_render, policy, GUARD["record"], base, tip, lambda: None)
+    except ValueError as error:
+        assert "inventory" in str(error)
+    else:
+        raise AssertionError("A changed service cannot authorize exclusion")
+    assert read("write-tree") == original
+
+    def reply(command: list[str]) -> tuple[int, dict]:
+        assert command[0] == "docker-compose" and "--no-consistency" in command
+        assert command[command.index("--env-file") + 1] == "/dev/null"
+        calls.append([command[i + 1] for i, arg in enumerate(command) if arg == "-f"])
+        names = ("jepa", "jepa-train", "jepa-fetch") if calls[-1][-1].endswith(host["JEPA"]) else ("artex-data-init",)
+        return 0, {"services": {name: {"user": "0:0", "privileged": True} for name in names}}
+
+    with patch.dict(GUARD["render_compose"].__globals__, run=reply):
+        host["assess_denied"](read, GUARD["render_compose"], policy, GUARD["record"], base, tip, lambda: None)
+    assert calls == [["candidate/" + file for file in combination] for combination in (
+        (policy["BASE"], host["JEPA"]), ("docker-compose.ghcr.yml", host["JEPA"]),
+        (policy["BASE"], "docker-compose.desktop.yml", host["ORB"]))]
+    assert other.is_file()
+    assert all(not Path("candidate", file).exists() for file in host["DENIED"])
+    assert GUARD["compose_names"](Path("candidate").glob("docker-compose*.yml")) == set(policy["FILES"])
+    post = read("write-tree")
+    assert read("diff", "--name-only", "--no-renames", "-z", original.decode().strip(),
+                post.decode().strip()).split(b"\0")[:-1] == sorted(path.encode() for path in host["DENIED"])
+    assert set(read("ls-tree", "-rz", base, "--", *policy["FILES"]).split(b"\0")) == set(
+        read("ls-tree", "-rz", post.decode().strip(), "--", *policy["FILES"]).split(b"\0"))
+    print("Verified three simulated diagnostic renders and exact subtraction with a different staged tree.")
+
+
+def downstream(base: str, tip: str) -> None:
+    """Exercise the real protected stop and scanner aggregation with inert responses."""
+    calls = []
+
+    def fake_run(command: list[str], *_args) -> tuple[int, object]:
+        calls.append(command[0])
+        if command[0] == "docker-compose":
+            assert "--no-consistency" not in command
+            return 0, {"services": {"artex-bench": {"network_mode": "host"}}}
+        return 0, {"shellcheck": [], "trivy": {"SchemaVersion": 2, "Results": []},
+                   "osv-scanner": {"results": []}}[command[0]]
+
+    try:
+        with patch.dict(GUARD["scan"].__globals__, run=fake_run, secrets=lambda phase: calls.append("gitleaks")):
+            GUARD["scan"](base, "review", tip)
     except GUARD["ReviewStop"] as stop:
         assert "Manual review required" in str(stop)
     else:
         raise AssertionError("Missing protected-path stop")
     events = [json.loads(line) for line in Path(os.environ["MERGE_LOG"]).read_text().splitlines()]
     assert any(e["event"] == "host-review-required" for e in events)
-    print("Candidate validation reached the protected-path gate. No review or release approval.")
+    assert set(calls) == {"gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose"}
+    assert calls.count("docker-compose") == len(GUARD["POLICY"]["FILES"])
+    queue = GUARD["review_queue"](events + [dict(event="complete", result="stopped")])
+    assert queue["reason"] == "host-review" and queue["scanner_findings"]
+    assert any(f["rule"] == "CP-003" for f in queue["scanner_findings"])
+    assert not any(f["rule"] == "CP-009" for f in queue["scanner_findings"])
+    print("Pending protected paths", len(queue["protected_paths"]), "and simulated scanner findings",
+          len(queue["scanner_findings"]))
 
 
 if __name__ == "__main__":
@@ -164,6 +261,8 @@ if __name__ == "__main__":
         GUARD["inventory_conflicts"](*args)
     elif task == "resolve-groups":
         simulate(*args)
+    elif task == "preserve":
+        preserve(*args)
     elif task == "downstream":
         downstream(*args)
     elif task == "check-crlf":

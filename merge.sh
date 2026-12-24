@@ -45,8 +45,16 @@ source ./scripts/merge_review.sh
 main(){
   local push=no root base url tip candidate name email guard parents
   local mode=merge limit=5 scratch=$MERGE_SCRATCH
-  local resume=no saved_base restored='' saved
+  local resume=no saved_base restored='' saved host_review=''
   root=$(git rev-parse --show-toplevel)
+  if [[ ${1:-} == --inspect-host ]]; then
+    [[ $# == 1 ]] || die "Use --inspect-host alone."
+    event mode inspect-host
+    name=inspection email=inspection@localhost
+    isolate_candidate_git
+    (cd "$scratch" && python3 -I "$root/scripts/merge_guard.py" inspect-host)
+    return
+  fi
   # Only an unqualified invocation can select recovery automatically.
   if [[ $# == 0 && ( -e $MERGE_CHECKPOINT || -L $MERGE_CHECKPOINT ) ]]; then
     resume=auto
@@ -59,6 +67,14 @@ main(){
     return 0
   fi
   if [[ ${1:-} == --continue || ${1:-} == --resolve || ${1:-} == --restart ]]; then
+    if [[ $1 == --continue && ${2:-} == --review-host && $# == 3 ]]; then
+      [[ $3 =~ ^[a-f0-9]{64}$ && -t 0 && -t 2 ]] || die "Host review requires an interactive terminal and an exact review ID."
+      printf 'Confirm independent inspection of every protected change for %s. Type REVIEWED to continue: ' "$3" >&2
+      local confirmation
+      read -r confirmation && [[ $confirmation == REVIEWED ]] || die "Host review cancelled."
+      host_review=$3
+      set -- --continue
+    fi
     [[ $# == 1 ]] || die "Resume must be used alone."
     resume=$1
     shift
@@ -107,6 +123,7 @@ main(){
       saved=$(checkpoint load)
     fi
     read -r saved_base tip restored <<< "$saved"
+    [[ -z $host_review || $restored =~ ^[0-9a-f]{40}$ ]] || die "Host review needs a saved candidate."
     [[ $resume != --resolve || $restored == conflicts ]] || die "No pending conflicts. Use --continue."
     require_pinned_main "$tip" "Checkpoint branches changed."
     if [[ $resume == auto ]]; then
@@ -241,7 +258,7 @@ main(){
       event stage validation
       git diff --quiet || die "Unstaged candidate changes."
       (cd "$scratch" && python3 -I "$guard" secrets)
-      (cd "$scratch" && python3 -I "$guard" prepare-candidate "$base")
+      (cd "$scratch" && python3 -I "$guard" prepare-candidate "$base" "$tip")
       check_candidate
       (cd "$scratch" && python3 -I "$guard" secrets)
       git -c user.name="$name" -c user.email="$email" commit -qm "Merge reviewed main $tip into custom"

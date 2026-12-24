@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Local fixtures by default. --pinned simulates conflict replies only.
+# Local fixtures by default. --compose-pinned uses only isolated static rendering.
 set -euo pipefail
 trap 'printf "Merge test failed at line %s\n" "$LINENO" >&2' ERR
 cd "$(dirname "$0")/.."
-if [[ ${1:-} == --offline-pinned ]]; then
+if [[ ${1:-} == --offline-pinned || ${1:-} == --compose-pinned ]]; then
   [[ $# == 3 && $2 =~ ^[0-9a-f]{40}$ && $3 =~ ^[0-9a-f]{40}$ ]] ||
-    { echo 'Usage: bash scripts/test-merge.sh --offline-pinned CUSTOM_COMMIT MAIN_COMMIT' >&2; exit 2; }
+    { echo 'Usage: bash scripts/test-merge.sh --offline-pinned|--compose-pinned CUSTOM_COMMIT MAIN_COMMIT' >&2; exit 2; }
   umask 077
   root=$PWD base=$2 tip=$3 mode=merge
   guard=$root/scripts/test-merge-pinned.py
@@ -26,9 +26,12 @@ if [[ ${1:-} == --offline-pinned ]]; then
   fi
   python3 -IB "$guard" inventory "$base"
   (cd candidate && resolve_conflicts '')
+  python3 -IB "$guard" preserve "$base" "$tip" "$1"
   (cd candidate && check_candidate)
   git -C candidate commit -qm fixture
-  python3 -IB "$guard" downstream "$base"
+  if [[ $1 == --offline-pinned ]]; then
+    python3 -IB "$guard" downstream "$base" "$tip"
+  fi
   exit 0
 fi
 if [[ ${1:-} == --pinned ]]; then
@@ -99,8 +102,10 @@ export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=test@example.invalid
 python3 -I scripts/test-merge-secrets.py
 python3 -IB scripts/test-merge-crlf.py
 python3 -IB scripts/test-merge-recovery.py
+python3 -IB scripts/test-merge-host.py
 cp merge.sh scripts/merge_guard.py scripts/merge_conflicts.py scripts/merge_fixtures.py \
-  scripts/merge_checkpoint.py scripts/scanner_support.py scripts/compose_policy.py "$temp"
+  scripts/merge_checkpoint.py scripts/merge_host.py scripts/scanner_support.py scripts/compose_policy.py \
+  scripts/check-host-mounts.py "$temp"
 mkdir "$temp/scripts"
 cp scripts/merge_review.sh "$temp/scripts/"
 # These shell fixtures simulate scanner exits and reports. Only replace the
@@ -193,7 +198,10 @@ case "$(basename "$0")" in
     if [[ $RESULT == badcompose ]]; then exit 1; fi
     extra=''
     if [[ $RESULT == hostnet ]]; then extra=',"network_mode":"host"'; fi
-    printf '{"services":{"postgres":{"user":"999:999","read_only":true,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"cpus":1,"pids_limit":50,"mem_limit":"1024","volumes":[{"type":"bind","source":"/etc/artex/isolated-vm","target":"/run/artex-isolated-vm","read_only":true,"bind":{"create_host_path":false}}]%s}}}\n' "$extra" ;;
+    context=/work/candidate
+    if [[ $OSTYPE == darwin* ]]; then context=$PWD/candidate; fi
+    if [[ $* == *'--project-directory /tmp'* ]]; then context=/tmp; fi
+    printf '{"services":{"artex-bench":{"scale":0,"network_mode":"none","pull_policy":"never","restart":"no","image":"artex-bench:latest","build":{"context":"%s","dockerfile":"Dockerfile.bench"},"user":"10004:10004","read_only":true,"cap_drop":["ALL"],"security_opt":["no-new-privileges:true"],"cpus":1,"pids_limit":50,"mem_limit":"1024"%s}}}\n' "$context" "$extra" ;;
   shellcheck) echo '[]' ;;
   trivy)
     if [[ $RESULT == twice && $(tail -1 candidate/file) == conflicting ]]; then
@@ -414,13 +422,13 @@ git remote set-url origin "$url"
 git remote add upstream "$temp/upstream"
 git switch -qc custom
 mkdir -p scripts
-cp ../merge_guard.py ../merge_conflicts.py ../merge_fixtures.py ../merge_checkpoint.py ../scanner_support.py ../compose_policy.py scripts/
+cp ../merge_guard.py ../merge_conflicts.py ../merge_fixtures.py ../merge_checkpoint.py ../merge_host.py ../scanner_support.py ../compose_policy.py ../check-host-mounts.py scripts/
 cp ../scripts/merge_review.sh scripts/
 cp ../merge.sh .
 echo custom > feature
 touch docker-compose{,.ghcr,.bench,.egress,.sandbox,.selinux,.desktop,.ghidra}.yml
 printf 'held\n' > docker-compose.yml
-git add merge.sh feature scripts/merge_guard.py scripts/merge_conflicts.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py docker-compose*.yml
+git add merge.sh feature scripts/merge_guard.py scripts/merge_conflicts.py scripts/merge_fixtures.py scripts/merge_checkpoint.py scripts/merge_host.py scripts/merge_review.sh scripts/scanner_support.py scripts/compose_policy.py scripts/check-host-mounts.py docker-compose*.yml
 git commit -qm custom
 git push -qu origin custom
 base=$(git rev-parse HEAD)
@@ -470,7 +478,7 @@ reject 'Save staged'
 mv unsaved ../
 git switch -q main
 mkdir -p scripts
-cp ../merge_guard.py ../scanner_support.py ../compose_policy.py scripts/
+cp ../merge_guard.py ../merge_host.py ../scanner_support.py ../compose_policy.py ../check-host-mounts.py scripts/
 cp ../scripts/merge_review.sh scripts/
 cp ../merge.sh .
 if ./merge.sh >../log 2>&1; then exit 1; fi
@@ -853,6 +861,23 @@ grep -q 'No approved merge' ../log || { cat ../log; exit 1; }
 test "$(grep -c '^Perform a fresh' ../calls)" = 2
 if grep -q '^Task: conflicts' ../calls; then exit 1; fi
 cmp "$state" ../saved
+if ./merge.sh --inspect-host </dev/null >../log 2>&1; then exit 1; fi
+grep -q 'Inspection needs an interactive terminal' ../log
+if ./merge.sh --continue --review-host deadbeef </dev/null >../log 2>&1; then exit 1; fi
+grep -q 'Host review requires an interactive terminal' ../log
+python3 -IB - <<'INSPECT'
+import os
+import pty
+import subprocess
+import tty
+primary, terminal = pty.openpty()
+tty.setraw(terminal)
+os.write(primary, b"\n")
+result = subprocess.run(["bash", "./merge.sh", "--inspect-host"], stdin=terminal, stderr=terminal,
+                        stdout=subprocess.DEVNULL, timeout=30)
+assert result.returncode == 0 and b"Review ID" in os.read(primary, 8192)
+INSPECT
+cmp "$state" ../saved
 ./merge.sh --abort >../log 2>&1
 test ! -e "$state"
 if ./merge.sh --continue >../log 2>&1; then exit 1; fi
@@ -986,6 +1011,8 @@ for report in reports:
         approvals = [x["value"] for x in events if x["event"] == "approved"]
         if any(e["event"] == "checkpoint" and e["value"] == "discarded" for e in events):
             assert not approvals and not any(e["event"] == "applied" for e in events)
+        elif any(e["event"] == "mode" and e["value"] == "inspect-host" for e in events):
+            assert [e["event"] for e in events] == ["start", "mode", "complete"]
         elif any(e["event"] == "mode" and e["value"] == "check-codex" for e in events):
             assert not approvals
             assert [e["event"] for e in events] == ["start", "mode", "preflight", "preflight", "complete"]

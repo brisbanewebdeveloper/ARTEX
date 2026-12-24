@@ -1,7 +1,7 @@
 # shellcheck shell=bash
 # Sourced by the trusted merge worker before entering any temporary checkout.
 # main supplies these through Bash's dynamically scoped locals.
-declare scratch guard name email base tip root mode parents limit
+declare scratch guard name email base tip root mode parents limit host_review
 # Codex can inspect the temporary clone but never writes to it. Only Git
 # interprets the proposed patch. A fresh output file prevents stale replies.
 ask_codex(){
@@ -189,7 +189,7 @@ review(){
       event stage "$phase"
       printf 'Verification round %s, %s pass.\n' "$((attempt+1))" "$phase"
       event phase "$phase"
-      count=$(cd "$scratch" && python3 -I "$guard" scan "$base" "$phase")
+      count=$(cd "$scratch" && python3 -I "$guard" scan "$base" "$phase" "$tip" "$host_review")
       reply=$(mktemp "$scratch/review.XXXXXXXX")
       ask_codex "$reply" --output-schema "$scratch/review-schema.json" <<PROMPT || { event failure codex-call; die "Codex review failed. No custom merge applied."; }
 Perform a fresh static host-security and regression review of ./candidate.
