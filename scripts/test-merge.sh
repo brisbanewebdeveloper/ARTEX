@@ -655,12 +655,25 @@ if SYNC_FAIL=yes RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Codex declined conflicts' ../log
 test "$(grep -c '^Task: conflicts' ../calls)" = 1
 cmp "$state" ../conflict-pins
-# A new custom commit may not discard conflict or candidate work implicitly.
+# Conflict pins can be rebuilt on a descendant, but saved candidates stay protected.
 advanced=$(git commit-tree -m advanced 'HEAD^{tree}' -p "$base")
 git update-ref refs/heads/custom "$advanced" "$base"
-if ./merge.sh >../log 2>&1; then exit 1; fi
-grep -q 'Saved work retained' ../log
+if ./merge.sh --continue >../log 2>&1; then exit 1; fi
+grep -q 'Checkpoint branches changed' ../log
 cmp "$state" ../conflict-pins
+: > ../calls
+if SYNC_FAIL=yes RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
+summary=$(sed -n 's/^Review summary //p' ../log)
+grep -q 'checkpoint — auto-restart' "$summary"
+grep -q 'Gitleaks (incoming) .*passed' "$summary"
+grep -q 'Codex declined conflicts' ../log
+test "$(grep -c '^Task: conflicts' ../calls)" = 1
+test "$(git rev-parse HEAD)" = "$advanced"
+./merge.sh --status >../status
+grep -q 'Paused stage conflicts' ../status
+grep -q "Pinned custom $advanced" ../status
+grep -q "Pinned main $(git rev-parse main)" ../status
+cp ../conflict-pins "$state"
 git update-ref refs/heads/custom "$base" "$advanced"
 if SYNC_FAIL=yes RESULT=block ./merge.sh --resolve >../log 2>&1; then exit 1; fi
 grep -q 'Review blocked' ../log || { cat ../log; exit 1; }
@@ -743,7 +756,7 @@ test "$(git rev-parse HEAD^1)" = "$base"
 test "$(git rev-parse HEAD^2)" = "$(remote main)"
 test ! -e "$state"
 test "$(cat followup)" = followup
-# Only an incoming checkpoint can restart automatically on a strict descendant.
+# Incoming checkpoints also restart automatically on a strict descendant.
 printf '{"value": 1,}   \n' > ../upstream/sample.json
 printf 'new\r\n' > ../upstream/notes.md
 git -C ../upstream add sample.json notes.md
@@ -756,7 +769,7 @@ base=$(git rev-parse HEAD)
 if ./merge.sh --continue >../log 2>&1; then exit 1; fi
 grep -q 'Checkpoint branches changed' ../log
 ./merge.sh --status >../status
-grep -q 'Eligible for an incoming restart' ../status
+grep -q 'Eligible for an automatic restart' ../status
 cp "$state" ../old-pins
 for other in "$(git commit-tree -m divergent 'HEAD^{tree}')" \
              "$(git commit-tree -m integrated 'HEAD^{tree}' -p HEAD -p main)"; do

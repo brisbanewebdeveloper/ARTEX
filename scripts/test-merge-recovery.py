@@ -95,6 +95,19 @@ class HostReview(unittest.TestCase):
         self.assertTrue(all("comparison" not in row for row in queue["protected_review"]))
         self.assertNotIn("PRIVATE_CANARY", self.log.read_text())
 
+    def test_status_allows_restart_for_both_pins_only_stages(self) -> None:
+        git("commit", "-q", "--allow-empty", "-m", "advanced")
+        state = Path.cwd() / "candidate/.git/artex-merge.pause"
+        for stage in ("incoming", "conflicts"):
+            with self.subTest(stage=stage):
+                CHECKPOINT["save"](state, self.base, self.tip, stage)
+                prior = state.read_bytes()
+                output = StringIO()
+                with chdir("candidate"), redirect_stdout(output):
+                    self.assertEqual(GUARD["paused_preview"](state, report=False), 0)
+                self.assertIn("Eligible for an automatic restart", output.getvalue())
+                self.assertEqual(state.read_bytes(), prior)
+
     def test_status_keeps_saved_bundle_private(self) -> None:
         git("commit", "-q", "--allow-empty", "-m", "saved")
         saved = git("rev-parse", "HEAD")

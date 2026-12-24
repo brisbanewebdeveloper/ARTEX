@@ -879,12 +879,12 @@ def paused_preview(path: Path, *, report: bool) -> int:
             print("Eligible to resume the pinned stage after checkout checks.")
         else:
             print("Current custom", base)
-            if stage != "incoming" or read("merge-base", saved, base).strip() != saved.encode():
+            if stage not in helper["PINS_ONLY"] or read("merge-base", saved, base).strip() != saved.encode():
                 print("Changed base requires manual review. Saved work retained.")
             elif read("merge-base", tip, base).strip() == tip.encode():
                 print("Incoming commit already integrated. Automatic restart unavailable.")
             else:
-                print("Eligible for an incoming restart after checkout checks.")
+                print("Eligible for an automatic restart after checkout checks.")
         details = incoming_review(base, tip, read=read, report=report)
         print("Preliminary protected paths", len(details))
         if details:

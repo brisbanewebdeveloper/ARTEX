@@ -114,7 +114,7 @@ main(){
         resume=--continue
         event checkpoint auto-continue
         echo "Resuming the pinned review without a new fork sync."
-      elif [[ $restored == incoming ]]; then
+      elif [[ $restored == incoming || $restored == conflicts ]]; then
         resume=auto-restart
       else
         event failure saved-work
