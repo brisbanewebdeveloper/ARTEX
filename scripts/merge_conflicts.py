@@ -399,7 +399,7 @@ HELD_TESTS = r'''func TestHeldComposeRendering(t *testing.T) {
 			}
 			runner := cfg.Services["artex-runner"]
 			if got, present := runner.Environment[EnvLandlockMode]; present && got != want {
-				t.Fatalf("runner filesystem mode = %q, want %q", got, want)
+				t.Fatal("unexpected runner filesystem mode")
 			}
 		}
 	}
@@ -409,7 +409,7 @@ func TestHeldComposeBoundary(t *testing.T) {
 	for _, file := range []string{"docker-compose.yml", "docker-compose.ghcr.yml", "docker-compose.sandbox.yml"} {
 		raw, err := os.ReadFile("../" + file)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatal("cannot read held manifest")
 		}
 		var project struct {
 			Services map[string]struct {
@@ -417,20 +417,24 @@ func TestHeldComposeBoundary(t *testing.T) {
 				NetworkMode string `yaml:"network_mode"`
 				Networks    any
 				Environment map[string]string
-				Volumes     []struct{ Source, Target string }
+				Volumes     []yaml.Node
 			}
 		}
 		if err := yaml.Unmarshal(raw, &project); err != nil {
-			t.Fatal(err)
+			t.Fatal("invalid held manifest")
 		}
 		for _, name := range []string{"artex", "artex-runner"} {
 			service := project.Services[name]
 			if service.Scale == nil || *service.Scale != 0 || service.NetworkMode != "none" || service.Networks != nil {
 				t.Fatalf("%s: %s must remain disconnected at scale zero", file, name)
 			}
-			for _, mount := range service.Volumes {
-				if strings.HasSuffix(mount.Source, ".sock") || strings.HasSuffix(mount.Target, ".sock") {
-					t.Fatalf("%s: engine mount on %s", file, name)
+			for _, node := range service.Volumes {
+				// Short syntax is valid on the database. Held services require
+				// explicit long syntax so aliases cannot hide a socket bind.
+				var mount struct{ Source, Target string }
+				if node.Kind != yaml.MappingNode || node.Decode(&mount) != nil ||
+					mount.Source != "/etc/artex/isolated-vm" || mount.Target != "/run/artex-isolated-vm" {
+					t.Fatalf("%s: unexpected mount on %s", file, name)
 				}
 			}
 			for _, key := range []string{"DOCKER_HOST", "DOCKER_SOCK", "ARTEX_DOCKER_SOCK", "CONTAINER_HOST"} {
@@ -467,9 +471,14 @@ def runner_proof(read: Callable, base: str, tip: str) -> tuple[dict, bytes]:
     require(bool(re.fullmatch("[0-9a-f]{40}", base)) and tip == REVIEWED_MAIN)
     require(read("merge-base", "--all", base, tip).split() == [ANCESTOR.encode()])
     require(read("merge-base", REVIEWED_CUSTOM, base).strip() == REVIEWED_CUSTOM.encode())
-    controls = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))["CONTROLS"]
+    host = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))
     drift = read("diff", "--name-only", "-z", "--no-renames", REVIEWED_CUSTOM, base).split(b"\0")[:-1]
-    require(all(os.fsdecode(path) in controls | {TEST} for path in drift))
+    for raw in drift:
+        name = os.fsdecode(raw)
+        if name in host["INSTALLERS"]:
+            require(read("ls-tree", base, "--", name).split(b"\t")[0] == host["token_port"](read, name)[0])
+        else:
+            require(name in host["CONTROLS"] | {TEST})
     require(read("rev-parse", REVIEWED_CUSTOM + "^{tree}", tip + "^{tree}").split() ==
             [b"bc4808f2749bd564ed167de6ee8b1e8aead3cd18", b"89792d7107f8fc24fb57897e7750e4c9be2034be"])
     require(read("rev-parse", REVIEWED_CUSTOM + ":" + TEST, tip + ":" + TEST,
@@ -539,14 +548,26 @@ def runner_proof(read: Callable, base: str, tip: str) -> tuple[dict, bytes]:
                             b'panel := project.Services["artex"]\n'
                             b'\t\t\tif got, present := env[k]; got != want && '
                             b'(present || panel.Scale == nil || *panel.Scale != 0 || panel.NetworkMode != "none") {')
+    checks = re.sub(rb't\.(?:Fatalf|Errorf)\("[^"\n]+", [^\n]+\)', b't.Fatal("invalid held environment")', checks)
     # Keep the pinned rendering helper and os/exec together. Rendering is
     # confined to the proposed tests, never invoked by the resolver.
-    renderer = incoming[incoming.index(b"// composeRendered"):incoming.index(b"// assertRunnerSocket")]
+    renderer = incoming[incoming.index(b"func renderComposeFiles"):incoming.index(b"// assertRunnerSocket")]
+    # Keep the config-only command and explicit env-file. Supply only fixture
+    # values; Go's Output keeps CLI warnings separate from JSON.
+    renderer = (renderer[:renderer.index(b"\tenv := make(")]
+                + b'\tenv := []string{"PATH=" + os.Getenv("PATH"), "POSTGRES_PASSWORD=test", '
+                  b'"ARTEX_RUNNER_TOKEN=testtoken"}\n'
+                + renderer[renderer.index(b"\tenv = append(env, extra...)"):])
+    renderer = (renderer[:renderer.index(b"\tout, err := cmd.CombinedOutput()")]
+                + b'\tout, err := cmd.Output()\n\tif err != nil {\n\t\tt.Fatal("docker compose config failed")\n\t}\n'
+                + renderer[renderer.index(b"\tvar cfg composeProject"):])
+    renderer = renderer.replace(b't.Fatalf("unmarshal compose json: %v", err)', b't.Fatal("invalid Compose JSON")')
     project = incoming[start:incoming.index(b"// composeRendered")].replace(
         b'Networks    map[string]any', b'NetworkMode string `json:"network_mode"`\n\t\tNetworks    map[string]any')
     proposal = incoming[:start] + project + renderer + HELD_TESTS.encode() + checks + incoming[tail:]
     require(b"exec.LookPath" in proposal and b'"os/exec"' in proposal and proposal.count(b"yaml.Unmarshal") == 3
-            and b'NetworkMode string `json:"network_mode"`' in project
+            and b'NetworkMode string `json:"network_mode"`' in project and b"cmd.Output()" in renderer
+            and b"os.Environ()" not in renderer and b"CombinedOutput" not in renderer
             and checks.count(b"present ||") == 2 and b"assertRunnerSocket" not in proposal
             and b"func TestComposeCostBudgetEnvForwarding" in proposal
             and b"func TestComposeLandlockSettings" in proposal and not MARKER.search(proposal))

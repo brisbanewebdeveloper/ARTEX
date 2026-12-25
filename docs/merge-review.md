@@ -425,6 +425,13 @@ timeout or interruption holds that scope. Inspect `--status`, review a correctio
 runner test and use explicit `--restart`. A scope change, policy drift or stale evidence stops
 replay. Existing saved refusals always take precedence.
 
+The host worker derives the reviewed custom insertion and merged test again from local objects.
+It checks the file mode and exact bytes, including when both reviewed installer token helpers
+are present. A different insertion or a changed proposal stops automatic control preservation.
+The held fixture accepts short database volume entries and verifies the approval mounts on
+the two held services independently. The config-only renderer uses fixture variables and
+reads JSON from standard output alone. Diagnostics omit rendered values and CLI warnings.
+
 The correction is confined to the scratch test. The four other runner files still require
 group review. The complete delta goes through scope, whitespace, scan and replay checks.
 The proposal keeps the incoming cancellation and bridge regressions, raw YAML checks and

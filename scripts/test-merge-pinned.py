@@ -307,6 +307,7 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     # Rehearse the original worker identity without executing the old revision.
     # Committed descendants always exercise the actual checked-out worker.
     baselines = {
+        "98872eb08cfbb12999007acb0530c908b8b68f67": "68a47c1d5bc06477e1d85c02293143b7b9494e11",
         WORKER["REVIEWED_CUSTOM"]: "bc4808f2749bd564ed167de6ee8b1e8aead3cd18",
         "c77c56acff20ac1e9aa4d6c9d8dc849d7355dea2": "cd2d6e4ce7407fbb53f011b5feb766bf1e1c1fb4",
     }
@@ -484,6 +485,51 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     unresolved = read("write-tree")
     preserve(read, corrected, tip, GUARD["protected_paths"], GUARD["record"])
     assert read("write-tree") == unresolved
+    with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("combined.index").resolve())):
+        read("read-tree", reviewed)
+        seed, _ = WORKER["cancellation_seed"](read("cat-file", "blob", base + ":" + test_input),
+                                              read("cat-file", "blob", tip + ":" + test_input))
+
+        def stage_test(data: bytes) -> None:
+            oid = subprocess.check_output(["git", "-C", "candidate", "hash-object", "-w", "--stdin"], input=data)
+            read("update-index", "--cacheinfo", "100644", oid.decode().strip(), test_input)
+
+        def commit_seed(data: bytes) -> str:
+            stage_test(data)
+            return read("commit-tree", read("write-tree").decode().strip(), "-p", reviewed,
+                        "-m", "runner fixture").decode().strip()
+
+        seeded = commit_seed(seed)
+        unrelated = commit_seed(seed + b"// drift\n")
+        proof, expected = WORKER["runner_proof"](read, seeded, tip)
+        assert proof["corrected"] and read("cat-file", "blob", final + ":" + test_input) == expected
+        assert b"Volumes     []yaml.Node" in expected and b"node.Kind != yaml.MappingNode" in expected
+        assert b"cmd.Output()" in expected and b"CombinedOutput" not in expected
+        renderer = expected[expected.index(b"func renderComposeFiles"):expected.index(b"func TestHeldComposeRendering")]
+        assert b"os.Environ()" not in renderer and b"cmd.Env = env" in renderer
+        assert b'"--env-file", os.DevNull' in renderer and b'"config", "--format", "json"' in renderer
+        assert b'cmd.Output()' in renderer and b"json.Unmarshal(out, &cfg)" in renderer
+        assert b"t.Fatalf" not in renderer and b"t.Fatal(err)" not in renderer
+        assert b"unexpected mount" in expected and b"[]struct{ Source, Target string }" not in expected
+        assert b"cmd.Env = env" in expected and b"config" in expected
+        for file in ("docker-compose.yml", "docker-compose.ghcr.yml"):
+            manifest = read("cat-file", "blob", base + ":" + file)
+            assert b"- pgdata:/var/lib/postgresql/data" in manifest and b"- type: bind" in manifest
+        for parent, data in ((seeded, expected + b"// unrelated\n"), (unrelated, expected), (seeded, seed)):
+            read("read-tree", unresolved.decode().strip())
+            stage_test(data)
+            drift = read("write-tree")
+            preserve(read, parent, tip, GUARD["protected_paths"], GUARD["record"])
+            assert read("write-tree") == drift
+        read("read-tree", unresolved.decode().strip())
+        read("update-index", "--chmod=+x", "--", test_input)
+        drift = read("write-tree")
+        preserve(read, seeded, tip, GUARD["protected_paths"], GUARD["record"])
+        assert read("write-tree") == drift
+    preserve(read, seeded, tip, GUARD["protected_paths"], GUARD["record"])
+    assert read("write-tree").decode().strip() == final
+    assert not any(map(host["fixed_control"], GUARD["protected_paths"](seeded, final)))
+    print("Exact installer ports and cancellation seed preserved all 22 controls; parent, mode and proposal drift stopped.")
     preserve(read, reviewed, tip, GUARD["protected_paths"], GUARD["record"])
     assert read("write-tree").decode().strip() == final
     head = read("commit-tree", final, "-p", reviewed, "-p", tip, "-m", "review fixture").decode().strip()

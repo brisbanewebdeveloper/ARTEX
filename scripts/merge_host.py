@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 import hashlib
 import os
+import runpy
 import subprocess
 
 
@@ -47,6 +48,7 @@ SOCKET_TEST = "scripts/test-docker-sock.sh"
 HOST_SCRIPTS = INSTALLERS | {SOCKET_TEST}
 WORKFLOWS = {".github/workflows/ci.yml", ".github/workflows/bot.yml"}
 RUNNER_TEST = "sandbox/sandbox_test.go"
+RUNNER_WORKER = Path(__file__).resolve().with_name("merge_conflicts.py")
 
 
 def fixed_control(path: bytes) -> bool:
@@ -210,6 +212,18 @@ def token_port(read: Callable, name: str) -> tuple[bytes, bytes]:
     return b"100755 blob " + oid, result
 
 
+def reviewed_runner(read: Callable, base: str, tip: str, staged: bytes | None) -> bool:
+    """Require the reviewed custom insertion and its exact merged result, including mode."""
+    if not staged or not staged.startswith(b"100644 blob "):
+        return False
+    resolver = runpy.run_path(str(RUNNER_WORKER))
+    try:
+        proof, proposal = resolver["runner_proof"](read, base, tip)
+    except resolver["ConflictStop"]:
+        return False
+    return proof["corrected"] and read("cat-file", "blob", staged.split()[2].decode()) == proposal
+
+
 def preserve_controls(read: Callable, base: str, tip: str, protected: Callable, record: Callable) -> None:
     """Rebuild only the reviewed chart, CI and blocked host group in scratch."""
     if not pinned(read, base, tip):
@@ -221,7 +235,7 @@ def preserve_controls(read: Callable, base: str, tip: str, protected: Callable, 
     chart = {os.fsdecode(p) for p in paths if p.startswith(b"deploy/helm/")}
     runner = RUNNER_TEST.encode()
     if (local.get(runner) != read("ls-tree", CUSTOM, "--", RUNNER_TEST).split(b"\t")[0]
-            and staged.get(runner) != local.get(runner)):
+            and not reviewed_runner(read, base, tip, staged.get(runner))):
         record("control-drift", base=base, tip=tip, tree=before)
         return
     if (not fixed.issubset(chart | WORKFLOWS | INSTALLERS)
