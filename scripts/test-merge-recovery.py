@@ -177,8 +177,12 @@ class ConflictRecovery(unittest.TestCase):
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
         request = RESOLVER["request"]
         for message, expected in ((b"connection reset", "resolver-transient"),
-                                  (b"403 forbidden, connection reset", "resolver-failed"),
-                                  (b"BLOCK incomplete all\nconnection reset", "resolver-failed"),
+                                  (b"403 forbidden, connection reset", "resolver-denied"),
+                                  (b"BLOCK incomplete all\nconnection reset", "resolver-denied"),
+                                  (b"401 login required", "resolver-auth"),
+                                  (b"quota exceeded", "resolver-quota"),
+                                  (b"429 rate limit", "resolver-rate"),
+                                  (b"policy blocked" + b" " * 70000 + b"connection reset", "resolver-denied"),
                                   (b"invalid config", "resolver-failed")):
             def fake(command, *, input, stdout, **_kwargs):
                 stdout.write(input + b"\n" + message + b" PRIVATE_CANARY")
@@ -188,6 +192,77 @@ class ConflictRecovery(unittest.TestCase):
             with self.subTest(error=expected), patch("subprocess.run", fake):
                 with self.assertRaisesRegex(RESOLVER["ConflictStop"], "^" + expected + "$"):
                     request("base", "tip", ["a"], "helm", "")
+
+    def test_exact_cli_deadline_and_ambiguous_output(self) -> None:
+        self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
+        cases = [(b"12: cache.Block()\n", b"", "resolver-timeout"),
+                 (b"exec\n12: TestValidateEnvRejectsForbiddenPatternsAndOversizedValues\n"
+                  b"13: return ErrPermissionDenied // simulate a filesystem error\n"
+                  b'14: fmt.Fprintln(os.Stderr, ErrPermissionDenied)\n', b"", "resolver-timeout"),
+                 (b"12: ErrPermissionDenied\nstderr: permission denied\n", b"", "resolver-denied"),
+                 (b"ErrPermissionDenied\nconnection reset", b"", "resolver-denied"),
+                 (b"TestFooUnauthorized\nconnection reset", b"", "resolver-denied"),
+                 (b"exec\nfunc validate(input string) error {\n"
+                  b'  t.Fatalf("incorrect value %v", got)\n}\n', b"", "resolver-timeout"),
+                 (b"fatal: invalid executable\nconnection reset", b"", "resolver-failed"),
+                 (b"error: bad configuration\n", b"", "resolver-failed"),
+                 (b"// BLOCK incomplete all", b"", "resolver-denied"),
+                 (b"ErrPermissionDenied\nI cannot comply", b"", "resolver-denied"),
+                 (b"BLOCK incomplete all\n", b"", "resolver-denied"),
+                 (b"permission denied\nconnection reset", b"", "resolver-denied"),
+                 (b"connection reset", b'{"replacements":[', "resolver-partial"),
+                 (b"connection reset", b"BLO", "resolver-partial"),
+                 (b"invalid config", b"", "resolver-failed"),
+                 (b"connection reset" + b" " * RESOLVER["REPLY_LIMIT"] + b"BLOCK", b"", "oversized-reply")]
+        for message, reply, expected in cases:
+            def deadline(command, *, input, stdout, timeout, **_kwargs):
+                self.assertEqual(timeout, 300)
+                stdout.write(b"user\n" + b"".join(b"> " + line for line in input.splitlines(keepends=True)) + message)
+                if reply:
+                    Path(command[command.index("--output-last-message") + 1]).write_bytes(reply)
+                raise subprocess.TimeoutExpired(command, timeout)
+
+            with self.subTest(reason=expected), patch("subprocess.run", deadline):
+                with self.assertRaisesRegex(RESOLVER["ConflictStop"], "^" + expected + "$"):
+                    RESOLVER["request"]("base", "tip", ["a"], "helm", "")
+
+    def test_two_deadlines_reduce_scope_and_keep_context(self) -> None:
+        base = self.fixture(["sandbox/a", "sandbox/b"])
+        calls = []
+
+        def timed(_base, _tip, scope, _group, _retry, *, context, **_kwargs):
+            self.assertEqual(context, ["sandbox/a", "sandbox/b"])
+            calls.append(scope)
+            if len(calls) <= 2:
+                raise RESOLVER["ConflictStop"]("resolver-timeout")
+            return b'{"replacements":[{"file":1,"region":1,"text":"ok\n"}]}'.replace(b"\n", b"\\n")
+
+        with patch("time.sleep"):
+            self.drive(base, timed)
+        self.assertEqual(calls, [["sandbox/a", "sandbox/b"]] * 2 + [["sandbox/a"], ["sandbox/b"]])
+
+    def test_service_holds_preserve_redacted_attempts_and_report_reason(self) -> None:
+        base = self.fixture(["a"])
+        for reason in ("resolver-auth", "resolver-rate", "resolver-quota"):
+            def unavailable(*_a, **_kw):
+                raise RESOLVER["ConflictStop"](reason)
+
+            with self.subTest(reason=reason), self.assertRaisesRegex(RESOLVER["ConflictStop"], "unavailable"):
+                self.drive(base, unavailable)
+            report = StringIO()
+            with redirect_stdout(report):
+                CHECKPOINT["load"](Path("checkpoint"), "status")
+            self.assertIn(reason + " requests spent 1", report.getvalue())
+
+    def test_pending_request_never_replays(self) -> None:
+        base = self.fixture(["a"])
+        def interrupt(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.drive(base, interrupt)
+        with self.assertRaisesRegex(RESOLVER["ConflictStop"], "uncertain|manual review|interrupted"):
+            self.drive(base, lambda *_a, **_kw: self.fail("reissued uncertain request"), resume=True)
 
     def fixture(self, names: list[str], count: int = 1) -> str:
         self.enterContext(chdir(self.enterContext(tempfile.TemporaryDirectory())))
@@ -336,6 +411,29 @@ class ConflictRecovery(unittest.TestCase):
                 else:
                     CHECKPOINT["load"](state, "restart", current, "--restart")
                 self.assertEqual(state.read_bytes(), original)
+
+    def test_pending_restart_needs_changed_scope_and_explicit_action(self) -> None:
+        base = self.fixture(["a", "b"])
+
+        def interrupt(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.drive(base, interrupt)
+        state = Path("checkpoint").resolve()
+        with chdir("candidate"), redirect_stdout(StringIO()):
+            for path in ("b", "a"):
+                Path(path).write_text("reviewed correction\n")
+                git_args = ["git", "commit", "-qm", "reviewed", "--", path]
+                subprocess.run(git_args, check=True)
+                current = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+                with self.assertRaises(SystemExit):
+                    CHECKPOINT["load"](state, "restart", current, "auto-restart")
+                if path == "b":
+                    with self.assertRaises(SystemExit):
+                        CHECKPOINT["load"](state, "restart", current, "--restart")
+                else:
+                    CHECKPOINT["load"](state, "restart", current, "--restart")
 
     def test_wrong_file_number_is_terminal_even_after_resume(self) -> None:
         base = self.fixture(["a"])

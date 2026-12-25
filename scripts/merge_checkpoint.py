@@ -36,7 +36,7 @@ def read_preview() -> dict:
     return counts
 
 
-def check_restart(progress: bytes, base: str, tip: str, current: str, mode: str) -> None:
+def check_restart(progress: bytes, base: str, tip: str, current: str, mode: str) -> bool:
     """Require fresh, explicitly reviewed inputs for each saved terminal decision."""
     resolver = runpy.run_path(str(Path(__file__).with_name("merge_conflicts.py")))
     saved = json.loads(progress, object_pairs_hook=resolver["fields"])
@@ -52,11 +52,17 @@ def check_restart(progress: bytes, base: str, tip: str, current: str, mode: str)
         if review.get("state") != "verified":
             if mode != "--restart" or not changed_blob(base, current, resolver["TEST"]):
                 raise SystemExit("Dependency hold retained. Review and correct the runner test before explicit --restart.")
+    held = False
     for group, result in results.items():
         require(isinstance(result, dict) and result.get("kind") in (
             "patch", "keep-custom", "recovery", "declined", "stopped"))
-        if result["kind"] not in ("declined", "stopped"):
+        if result["kind"] == "recovery":
+            require(isinstance(result.get("data"), dict))
+            if result["data"].get("reason") != "pending-request":
+                continue
+        elif result["kind"] not in ("declined", "stopped"):
             continue
+        held = True
         scope = groups[group]
         require(isinstance(scope, list) and scope and all(isinstance(name, str) for name in scope))
         require(resolver["group_paths"](scope) == {group: scope})
@@ -70,6 +76,14 @@ def check_restart(progress: bytes, base: str, tip: str, current: str, mode: str)
             raise SystemExit("Saved refusal retained. Review the affected inputs before explicit --restart.")
         if not any(changed_blob(base, current, name) for name in scope):
             raise SystemExit("Saved refusal retained. The refused inputs still match the checkpoint.")
+    runner = resolver["RUNNER"]
+    if (held or saved["version"] != 2 or saved.get("dependency", {}).get("state") != "verified"
+            or results.get(runner, {}).get("kind") != "recovery"):
+        return False
+    host = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))
+    changed = subprocess.check_output(["git", "--no-replace-objects", "diff", "--no-renames",
+                                       "--name-only", "-z", base, current]).split(b"\0")[:-1]
+    return all(os.fsdecode(path) in host["CONTROLS"] for path in changed)
 
 
 def changed_blob(base: str, current: str, name: str) -> bool:
@@ -125,7 +139,16 @@ def show_progress(progress: bytes) -> bool:
             level, unit, attempt = (cursor.get(k) for k in ("level", "unit", "attempt"))
             require(all(type(n) is int and 0 <= n <= 128 for n in (level, unit, attempt)) and level <= 2)
             print(label, "recovery level", level, "unit", unit + 1, "attempts spent", attempt)
-            if level:
+            reason = cursor.get("reason")
+            if isinstance(reason, str) and reason in ("resolver-auth", "resolver-rate", "resolver-quota",
+                                                      "resolver-timeout", "resolver-transient",
+                                                      "interrupted", "pending-request"):
+                calls = cursor.get("calls", attempt)
+                require(type(calls) is int and 0 <= calls <= 3072)
+                print(label, reason, "requests spent", calls)
+            if reason == "pending-request":
+                print("Uncertain resolver outcome. Correct the affected inputs before explicit --restart.")
+            elif level:
                 print("Continue with ./merge.sh to resume the saved split decision.")
             if cursor.get("reason") in ("resolver-transient", "resolver-timeout"):
                 print("Check connectivity and ./merge.sh --check-codex before resuming.")
@@ -142,7 +165,9 @@ def show_progress(progress: bytes) -> bool:
             print("Git diagnostics", counts["diagnostics"], "including possible CRLF lines", counts["crlf"],
                   "— verify staged identity and both parents during validation.")
     return (document.get("dependency", {}).get("state") in ("blocked", "pending")
-            or any(result.get("kind") in ("declined", "stopped") for result in results.values()))
+            or any(result.get("kind") in ("declined", "stopped") or
+                   result.get("kind") == "recovery" and result["data"].get("reason") == "pending-request"
+                   for result in results.values()))
 
 
 def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"") -> None:
@@ -261,7 +286,8 @@ def load(path: Path, action: str, *args: str) -> tuple[str, str, str] | None:
         elif candidate == "conflicts":
             require(info.st_size - stream.tell() <= MAX_GROUP_PROGRESS)
             if action == "restart" and (progress := stream.read()):
-                check_restart(progress, base, tip, *args)
+                if check_restart(progress, base, tip, *args):
+                    candidate = "carry"
             if action == "load" and (progress := stream.read()):
                 with GROUP_PROGRESS.open("xb") as pending:
                     pending.write(progress)

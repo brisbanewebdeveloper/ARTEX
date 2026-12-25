@@ -147,13 +147,17 @@ main(){
         die "Could not verify incoming ancestry."
       fi
       if [[ $restored == conflicts ]]; then
-        python3 -I "$root/scripts/merge_checkpoint.py" restart "$base" "$resume" >/dev/null
+        saved=$(python3 -I "$root/scripts/merge_checkpoint.py" restart "$base" "$resume")
+        if [[ $saved == "$saved_base $tip carry" ]]; then
+          if [[ $resume == --restart ]]; then checkpoint load >/dev/null; fi
+          echo "$saved_base" > "$scratch/worker-parent"
+        fi
       fi
       if [[ $resume == auto-restart ]]; then
         event checkpoint auto-restart
         echo "Rechecking pinned main against the new custom base without a new fork sync."
       fi
-      restored=''
+      if [[ -f $scratch/worker-parent ]]; then restored=conflicts; else restored=''; fi
       event checkpoint restarting
     elif [[ $base != "$saved_base" ]]; then
       die "Checkpoint branches changed. Review --status before using --restart or --abort."
@@ -257,6 +261,8 @@ main(){
         (cd "$scratch" && python3 -I "$guard" conflicts "$base")
         if [[ $restored != conflicts ]]; then save_progress conflicts; fi
         resolve_conflicts "$restored"
+      elif [[ -f $scratch/worker-parent ]]; then
+        die "Saved runner conflicts disappeared. Inspect the private checkpoint."
       fi
       event stage validation
       git diff --quiet || die "Unstaged candidate changes."

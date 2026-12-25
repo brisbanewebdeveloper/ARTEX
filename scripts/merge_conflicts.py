@@ -20,6 +20,8 @@ MAX_RETRIES = 3
 REQUEST_TIMEOUT = 300
 MAX_GROUP_BYTES = 2 * REPLY_LIMIT
 MAX_UNITS = 128
+# Four attempts, two assembly passes and at most two outage retries per attempt.
+CALLS_PER_UNIT = (MAX_RETRIES + 1) * 2 * 3
 MARKER = re.compile(rb"^(?:<{7,}|={7,}|>{7,}|\|{7,})(?: |\r?$)", re.M)
 REGION = re.compile(rb"^<{7,} [^\n]*\n.*?^={7,}\r?\n.*?^>{7,} [^\n]*(?:\n|$)", re.M | re.S)
 GROUP_ORDER = ("runner-sandbox", "helm", "compose")
@@ -74,6 +76,52 @@ def fields(pairs: list[tuple]) -> dict:
     return result
 
 
+def service_failure(prompt: bytes, timed_out: bool, partial: bool) -> str:
+    """Classify complete diagnostics privately. Never let a late outage hide a hold."""
+    with Path("codex.log").open("rb") as stream:
+        log = stream.read(REPLY_LIMIT + 1)
+    if len(log) > REPLY_LIMIT:
+        return "oversized-reply"
+    # The CLI echoes the task (including BLOCK). Remove only that exact echo.
+    quoted = b"\n".join(b"> " + line for line in prompt.splitlines()) + b"\n"
+    log = log.replace(quoted, b"", 1).replace(prompt, b"", 1)
+    # Remove only tokens in recognizable Go source, never a standalone
+    # diagnostic, an adjacent comment or the contents of a string literal.
+    source = rb"(?m)^[-+ \t]*(?:\d+[: \t]+)?[ \t]*"
+    test_name = rb"Test\w*(?:Forbidden|PermissionDenied|Unauthorized)\w*"
+    log = re.sub(source + rb"func " + test_name + rb"(?=\()", b"", log)
+    log = re.sub(rb"(?m)^\d+: +" + test_name + rb"\r?$", b"", log)
+    log = re.sub(source + rb"(?:return |fmt\.Fprintln\(os\.Stderr, )ErrPermissionDenied\b", b"", log)
+    log = re.sub(source + rb"t\.Fatalf?\(", b"", log)
+    log = re.sub(source + rb"(func [\w.]+\([\w., *\[\]]*\)) error \{[ \t]*$", rb"\1", log)
+    log = log.lower()
+    # Ignore source identifiers only inside literal quoted source lines. Retain
+    # refusal phrases, protocol messages and every standalone decision.
+    log = re.sub(rb"(?m)^([-+ ]*\d+[: ]+[\w.]+[.])block([;(])", rb"\1\2", log)
+    if re.search(rb"denied|forbidden|refus|unauthorized|not allowed|permission|"
+                 rb"access restricted|policy (?:error|denial)|declin(?:ed|e to)|\bdenial\b|"
+                 rb"unable to (?:assist|comply|help)|will not (?:assist|comply|help)|"
+                 rb"i (?:can't|cannot|won't)|policy (?:hold|restriction)|\b(?:b|bl|blo|bloc)\s*$|"
+                 rb"cannot (?:assist|comply|help)|can't (?:assist|comply|help)|"
+                 rb"\bblock(?:ed|ing)?\b|\b403\b|policy violation|rejected", log):
+        return "resolver-denied"
+    if partial:
+        return "resolver-partial"
+    if re.search(rb"\b401\b|authentication|invalid api key|login required|sign in|not logged in", log):
+        return "resolver-auth"
+    if re.search(rb"quota|usage limit|billing|insufficient credits", log):
+        return "resolver-quota"
+    if re.search(rb"\b429\b|rate limit", log):
+        return "resolver-rate"
+    if re.search(rb"invalid config|exception|fatal|unknown error|unexpected failure", log):
+        return "resolver-failed"
+    if re.search(rb"timed out|connection reset|temporarily unavailable|\b50[234]\b", log):
+        return "resolver-transient"
+    if timed_out and not re.search(rb"\berror[: ]|failed|invalid config|exception|fatal", log):
+        return "resolver-timeout"
+    return "resolver-failed"
+
+
 def request(base: str, tip: str, scope: list[str], group: str, retry: str,
             *, context: list[str] | None = None, region: int = 0) -> bytes:
     Path("conflicts").write_bytes(b"".join(os.fsencode(path) + b"\n" for path in scope))
@@ -85,6 +133,8 @@ def request(base: str, tip: str, scope: list[str], group: str, retry: str,
             "and sandbox/cancel_exec_test.go in the pinned inputs. Preserve disconnected Compose services "
             "and engine-socket denial in scripts/compose_policy.py. Check held variants and chart consumers "
             "independently. If the contract or isolation tests cannot be reconciled, BLOCK.\n")
+    if retry.startswith("resolver-"):
+        retry = ""
     correction = ("The previous patch failed its " + retry + " check. Recheck the pinned inputs. "
                   "Use only structured replacements or BLOCK.\n") if retry else ""
     target = (f"Return only file 1 region {region}, using its original region number.\n" if region else
@@ -126,28 +176,18 @@ Do not include filenames, other explanation or a patch in a refusal.
             with output.open("rb") as stream:
                 reply = stream.read(REPLY_LIMIT + 1)
                 if len(reply) > REPLY_LIMIT:
-                    # A refusal may follow a long, otherwise valid-looking prefix.
-                    stream.seek(0)
-                    suffix = b""
-                    while block := stream.read(65536):
-                        if b"BLOCK" in suffix + block:
-                            return b"BLOCK"
-                        suffix = block[-4:]
-        if re.search(rb"\bBLOCK\b", reply) or reply.lstrip().startswith(b"BLOCK"):
+                    raise ConflictStop("oversized-reply")
+        if re.search(rb"\bBLOCK\b", reply, re.I) or reply.lstrip().upper().startswith(b"BLOCK"):
             return reply if proc and not proc.returncode else b"BLOCK"
-        if proc is None or proc.returncode:
-            with Path("codex.log").open("rb") as diagnostics:
-                diagnostics.seek(max(0, os.fstat(diagnostics.fileno()).st_size - 65536))
-                # The CLI can repeat the entire task, including its refusal protocol.
-                # Discard only the exact prompt. A subsequent denial remains binding.
-                tail = diagnostics.read().replace(prompt.encode(), b"").lower()
-            if re.search(rb"denied|forbidden|unauthorized|quota|refusal|\bblock\b|permission|authenticat|401|403", tail):
-                raise ConflictStop("resolver-failed")
-            if proc is None:
-                raise ConflictStop("resolver-timeout")
-            if not reply and re.search(rb"timed out|connection reset|temporarily unavailable|\b50[234]\b", tail):
-                raise ConflictStop("resolver-transient")
-            raise ConflictStop("resolver-failed")
+        log.flush()
+        failed = proc is None or proc.returncode
+        failure = service_failure(prompt.encode(), proc is None, bool(reply) and failed)
+        if failed or failure in ("resolver-denied", "oversized-reply"):
+            raise ConflictStop(failure)
+        if re.search(rb"(?:^|[\r\n])\s*(?:B|BL|BLO|BLOC)\s*$", reply, re.I):
+            raise ConflictStop("resolver-partial")
+        if re.search(rb"\b(?:refus(?:e|ed|al)|declin(?:e|ed)|cannot comply|permission denied)\b", reply, re.I):
+            raise ConflictStop("resolver-denied")
         return reply
 
 
@@ -718,12 +758,18 @@ def load_results(data: bytes, expected: dict, reasons: set[str]) -> dict:
 
 
 RECOVERABLE = {
-    "missing-reply", "malformed-json", "incomplete-json", "oversized-reply",
+    "malformed-json", "incomplete-json",
     "patch-context", "patch-format", "patch-check", "group-syntax", "group-whitespace",
     "unresolved-markers", "missing-newline", "empty-patch", "resolver-timeout",
-    "resolver-transient", "interrupted",
+    "resolver-transient", "resolver-auth", "resolver-rate", "resolver-quota",
 }
 STOP_MESSAGES.update({
+    "resolver-auth": "Resolver authentication failed. Restore CLI access and check ./merge.sh --check-codex.",
+    "resolver-rate": "Resolver rate limited. Wait for service availability before resuming.",
+    "resolver-quota": "Resolver quota unavailable. Check service availability before resuming.",
+    "resolver-denied": "Resolver refusal or policy denial. Manual review required.",
+    "resolver-partial": "Incomplete resolver output. Manual review required.",
+    "interrupted": "Uncertain resolver outcome. Inspect the private checkpoint before manual review.",
     "malformed-json": "Malformed structured conflict response.",
     "incomplete-json": "Missing conflict regions.",
     "oversized-reply": "Conflict response exceeded the per-request byte limit.",
@@ -752,7 +798,19 @@ def plan(scope: list[str]) -> list[list[list[tuple[int, int]]]]:
 def validate_cursor(state: dict, levels: list, requires: str) -> None:
     """Bind partial text and budgets to the exact ordered plan before any new call."""
     try:
-        if set(state) != {"level", "unit", "attempt", "reason", "seen", "texts", "requires", "rounds", "outages"}:
+        original = {"level", "unit", "attempt", "reason", "seen", "texts", "requires", "rounds", "outages"}
+        if set(state) not in (original, original | {"calls", "timeouts"}):
+            raise ValueError
+        if state["reason"] == "pending-request" or (state["reason"] == "interrupted" and "calls" in state):
+            raise ConflictStop("interrupted")
+        # Old workers left this marker even on a normal CLI failure. Preserve
+        # their spent attempt and never infer a transport result from elapsed time.
+        if state["reason"] == "interrupted":
+            state["reason"] = ""
+        state.setdefault("calls", state["attempt"] + state["outages"])
+        state.setdefault("timeouts", 0)
+        if (type(state["calls"]) is not int or not 0 <= state["calls"] <= MAX_UNITS * CALLS_PER_UNIT
+                or type(state["timeouts"]) is not int or not 0 <= state["timeouts"] <= 1):
             raise ValueError
         if (type(state["rounds"]) is not int or not 0 <= state["rounds"] <= 1
                 or type(state["outages"]) is not int or not 0 <= state["outages"] <= 2):
@@ -772,6 +830,8 @@ def validate_cursor(state: dict, levels: list, requires: str) -> None:
         for text in state["texts"]:
             if not isinstance(text, str) or "\0" in text or MARKER.search(text.encode()):
                 raise ValueError
+    except ConflictStop:
+        raise
     except (IndexError, TypeError, ValueError):
         raise ConflictStop("Invalid recovery position. Inspect the private checkpoint.") from None
 
@@ -805,16 +865,18 @@ def recover(base: str, tip: str, group: str, scope: list[str], before: str,
         try:
             if state["outages"]:
                 time.sleep(2 ** (state["outages"] - 1))
-            if state["attempt"] > MAX_RETRIES:
-                raise ConflictStop("interrupted")
+            if state["attempt"] > MAX_RETRIES or state["calls"] >= sum(map(len, levels)) * CALLS_PER_UNIT:
+                raise ConflictStop("retry-limit")
             retry = state["reason"]
+            state["calls"] += 1
             state["attempt"] += 1
-            state["reason"] = "interrupted"
+            state["reason"] = "pending-request"
             persist()
             record("conflict-group", value="request", attempt=state["attempt"], **details)
             reply = request(base, tip, selected, group, retry, context=context, region=region)
             state["outages"] = 0
-            if re.search(rb"\bBLOCK\b", reply) or reply.lstrip().startswith(b"BLOCK"):
+            state["timeouts"] = 0
+            if re.search(rb"\bBLOCK\b", reply, re.I) or reply.lstrip().upper().startswith(b"BLOCK"):
                 reason, number = refusal(reply, selected, reasons)
                 return "declined", (reason, first if number and level else number)
             if not reply:
@@ -853,16 +915,33 @@ def recover(base: str, tip: str, group: str, scope: list[str], before: str,
             if code not in RECOVERABLE:
                 raise
             restore_group(before, scope)
-            if code in ("resolver-transient", "resolver-timeout"):
+            if code.startswith("resolver-"):
                 # Transport failure consumes an outage slot, never a correction.
                 state["attempt"] -= 1
                 state["outages"] += 1
                 state["reason"] = code
-                record("conflict-group", value="service-retry", reason=code, attempt=state["outages"], **details)
+                if code in ("resolver-auth", "resolver-quota", "resolver-rate"):
+                    state["outages"] = 0
+                    persist()
+                    record("conflict-group", value="service-pause", reason=code, attempt=state["calls"], **details)
+                    print(STOP_MESSAGES[code], file=sys.stderr)
+                    raise ConflictStop("service-pause") from None
+                if code == "resolver-timeout":
+                    state["timeouts"] += 1
+                    if state["timeouts"] == 2 and level + 1 < len(levels):
+                        state.update(level=level + 1, unit=0, attempt=0, texts=[], seen=[], timeouts=0)
+                        record("conflict-group", value="narrowed", reason=code, **details)
+                    else:
+                        state["timeouts"] = min(1, state["timeouts"])
+                else:
+                    state["timeouts"] = 0
                 if state["outages"] >= 3:
                     state["outages"] = 0
                     persist()
+                    record("conflict-group", value="service-pause", reason=code, attempt=state["calls"], **details)
+                    print(STOP_MESSAGES[code], file=sys.stderr)
                     raise ConflictStop("service-pause") from None
+                record("conflict-group", value="service-retry", reason=code, attempt=state["outages"], **details)
                 persist()
                 continue
             digest = sha256(reply).hexdigest() if reply else ""
@@ -872,7 +951,7 @@ def recover(base: str, tip: str, group: str, scope: list[str], before: str,
             state["reason"] = code
             record("conflict-group", value="mechanical-retry", reason="invalid-patch" if code == "patch-check" else code,
                    attempt=state["attempt"], **details)
-            split = repeated or code == "oversized-reply" or state["attempt"] > MAX_RETRIES
+            split = repeated or state["attempt"] > MAX_RETRIES
             if split and level + 1 < len(levels):
                 state.update(level=level + 1, unit=0, attempt=0, texts=[], seen=[])
                 record("conflict-group", value="narrowed", reason=code, **details)
@@ -904,6 +983,59 @@ def replay(base: str, scope: list[str], saved: dict, compose: set[str]) -> None:
         raise ConflictStop("no-progress")
 
 
+def resume_runner(data: bytes, expected: dict, reasons: set[str], previous: str) -> dict:
+    """Reprove the investigation and retain only its unfinished runner transaction."""
+    base, tip = expected["pins"]
+    saved = json.loads(data, object_pairs_hook=fields)
+    tree = saved["baseline"]
+    if (not re.fullmatch("[0-9a-f]{40}", previous) or not re.fullmatch("[0-9a-f]{40}", tree)
+            or saved["version"] != 2 or git("merge-base", previous, base).strip() != previous.encode()):
+        raise ConflictStop("Invalid previous runner inputs.")
+    prior = load_results(data, dict(expected, pins=[previous, tip], baseline=tree), reasons)
+    host = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))
+    edits = git("diff", "--no-renames", "--name-only", "-z", previous, base).split(b"\0")[:-1]
+    if (any(os.fsdecode(name) not in host["CONTROLS"] for name in edits)
+            or any(item["kind"] in ("declined", "stopped") for item in prior["results"].values())):
+        raise ConflictStop("Changed merge inputs or saved hold. Inspect the private checkpoint.")
+    # The old scratch tree is gone. Reverse only reviewed worker changes in
+    # a separate index. Neither the real index nor the candidate is altered.
+    with tempfile.TemporaryDirectory(dir=".") as folder:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(folder, "old.index").resolve()))
+
+        def index(*args: str) -> bytes:
+            return subprocess.check_output(
+                ["git", "-C", "candidate", "--no-replace-objects", "--literal-pathspecs", *args],
+                env=env, stderr=subprocess.DEVNULL)
+
+        index("read-tree", expected["baseline"])
+        for name in map(os.fsdecode, edits):
+            if git("ls-tree", base, "--", name) != git("ls-tree", expected["baseline"], "--", name):
+                raise ConflictStop("Changed worker entry in merge baseline.")
+            original = git("ls-tree", previous, "--", name)
+            if original:
+                mode, kind, oid = original.partition(b"\t")[0].decode().split()
+                if mode not in ("100644", "100755") or kind != "blob":
+                    raise ConflictStop("Invalid old worker entry.")
+                index("update-index", "--add", "--cacheinfo", mode, oid, name)
+            else:
+                index("update-index", "--force-remove", "--", name)
+        if index("write-tree").strip() != tree.encode():
+            raise ConflictStop("Changed staged conflict inputs. Private checkpoint retained.")
+    evidence, _ = runner_proof(git, previous, tip)
+    evidence.update(baseline=tree, group=RUNNER_SCOPE, state="verified")
+    current, _ = runner_proof(git, base, tip)
+    current.update(baseline=tree, group=RUNNER_SCOPE, state="verified")
+    if (json.dumps(prior.get("dependency"), sort_keys=True) != json.dumps(evidence, sort_keys=True)
+            or dict(current, pins=[previous, tip]) != evidence):
+        raise ConflictStop("Stale runner investigation. Inspect the private checkpoint.")
+    result = prior["results"].get(RUNNER)
+    if not result or result["kind"] != "recovery":
+        raise ConflictStop("Missing runner cursor.")
+    expected["dependency"] = dict(evidence, pins=[base, tip], baseline=expected["baseline"])
+    expected["results"][RUNNER] = result
+    return expected
+
+
 def resolve(base: str, tip: str, mode: str, resume: bool, record: Callable, scan: Callable,
             compose: set[str], reasons: set[str]) -> None:
     paths = [os.fsdecode(path) for path in Path("resolver-paths").read_bytes().split(b"\0")[:-1]]
@@ -919,7 +1051,13 @@ def resolve(base: str, tip: str, mode: str, resume: bool, record: Callable, scan
         state_file.unlink()
     else:
         data = b""
-    if data:
+    if Path("worker-parent").exists():
+        previous = Path("worker-parent").read_text().strip()
+        try:
+            payload = resume_runner(data, payload, reasons, previous)
+        except (KeyError, TypeError, ValueError, subprocess.CalledProcessError):
+            raise ConflictStop("Cannot revalidate previous runner work. Private checkpoint retained.") from None
+    elif data:
         payload = load_results(data, payload, reasons)
 
     def persist() -> None:
@@ -1033,12 +1171,12 @@ def resolve(base: str, tip: str, mode: str, resume: bool, record: Callable, scan
             if restored and saved["kind"] != "stopped":
                 raise ConflictStop("Saved conflict group failed revalidation. Inspect the private checkpoint.") from None
             restore_group(before, scope)
-            if not restored and code not in ("resolver-failed", "service-pause"):
+            if not restored and code != "service-pause":
                 payload["results"][group] = dict(kind="stopped", data=code, requires=requires)
                 persist()
             record("conflict-decision", value=code, group=label, location=None)
             print(STOP_MESSAGES[code], file=sys.stderr)
-            if code in ("resolver-failed", "service-pause"):
+            if code.startswith("resolver-") or code in ("service-pause", "interrupted", "oversized-reply"):
                 raise ConflictStop(STOP_MESSAGES[code]) from None
             stopped.add(group)
             continue

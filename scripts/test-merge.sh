@@ -318,6 +318,7 @@ case "$prompt" in
       binary) printf 'BLOCK regression 1\0PRIVATE_CANARY'; exit ;;
       missing) exit 0 ;;
       resolverfail) echo PRIVATE_CANARY >&2; exit 1 ;;
+      resolverauth) echo '401 login required PRIVATE_CANARY' >&2; exit 1 ;;
       invalidpatch) echo 'diff --git a/PRIVATE_CANARY b/PRIVATE_CANARY'; exit ;;
     esac
     if [[ $RESULT != combined && $RESULT != mixed && $RESULT != unrelated ]]; then
@@ -716,8 +717,8 @@ grep -Fq "declined (privilege_boundary) at \`$fingerprint\`" "$summary"
 test "$(grep -c "\"location\": \"$fingerprint\"" "$details")" = 2
 check_stop general 'Codex declined conflicts' 'declined (incomplete)'
 grep -q '"location": null' "$details"
-check_stop missing 'Recovery budget exhausted' retry-limit
-test "$(grep -c '^Task: conflicts' ../calls)" = 4
+check_stop missing 'Missing conflicts proposal' missing-reply
+test "$(grep -c '^Task: conflicts' ../calls)" = 1
 check_stop resolverfail 'Codex conflicts failed' resolver-failed
 check_stop mixed 'Codex declined conflicts' 'declined (unspecified)'
 test "$(grep -c '^Task: conflicts' ../calls)" = 1
@@ -799,7 +800,10 @@ RESULT=block reject 'Review blocked'
 # Recreate only the unresolved merge. Then reuse the checked candidate across
 # a failed review, without syncing the fork or retaining an approval.
 state=.git/artex-merge.pause
-if RESULT=resolverfail ./merge.sh >../log 2>&1; then exit 1; fi
+if RESULT=resolverauth ./merge.sh >../log 2>&1; then exit 1; fi
+./merge.sh --status >../auth-status
+grep -q 'resolver-auth' ../auth-status
+if grep -q PRIVATE_CANARY ../auth-status; then exit 1; fi
 cp "$state" ../conflict-pins-only
 if RESULT=scoped ./merge.sh >../log 2>&1; then exit 1; fi
 test -f "$state"

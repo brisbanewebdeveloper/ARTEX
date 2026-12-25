@@ -56,7 +56,7 @@ def legacy_refusal(groups: dict, tree: bytes, tip: str, proof: dict) -> None:
 def reviewed_descendant(base: str, tip: str, proposal: bytes) -> None:
     """Reproduce the approved one-method edit in an independent, disposable index."""
     read, target = WORKER["git"], WORKER["TEST"]
-    local = read("cat-file", "blob", base + ":" + target)
+    local = read("cat-file", "blob", WORKER["REVIEWED_CUSTOM"] + ":" + target)
     incoming = read("cat-file", "blob", tip + ":" + target)
     seed, _ = WORKER["cancellation_seed"](local, incoming)
     with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("seed.index").resolve())):
@@ -82,6 +82,67 @@ def reviewed_descendant(base: str, tip: str, proposal: bytes) -> None:
         payload = dict(pins=[reviewed, tip], baseline=stage)
         with patch.dict(WORKER["prepare_runner"].__globals__, dependency_vote=lambda _: verified["facts"]):
             assert WORKER["prepare_runner"](payload, stage, lambda: None, lambda *_a, **_kw: None) == proposal
+
+
+def worker_resume(base: str, tip: str, groups: dict, tree: bytes, proof: dict, proposal: bytes) -> None:
+    """Exercise the old pre-call marker on an isolated worker descendant."""
+    read = WORKER["git"]
+    runner = WORKER["RUNNER"]
+    previous = tree.decode().strip()
+    requires = WORKER["sha256"](b"").hexdigest()
+    cursor = dict(level=0, unit=0, attempt=1, reason="interrupted", seen=[], texts=[],
+                  requires=requires, rounds=0, outages=0)
+    result = dict(kind="recovery", data=cursor, requires=requires)
+    evidence = dict(proof, baseline=previous, group=groups[runner], state="verified")
+    original = dict(version=2, pins=[base, tip], groups=groups, results={runner: result},
+                    dependency=evidence, baseline=previous, preview={})
+    data = json.dumps(original).encode()
+    control = "docs/merge-review.md"
+    blob = subprocess.check_output(["git", "-C", "candidate", "hash-object", "-w", "--stdin"],
+                                   input=b"offline worker change\n").decode().strip()
+    with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("worker.index").resolve())):
+        read("read-tree", base)
+        read("update-index", "--cacheinfo", "100644", blob, control)
+        current = read("commit-tree", read("write-tree").decode().strip(), "-p", base, "-m", "worker").decode().strip()
+        pause = Path("worker.pause").resolve()
+        CHECKPOINT["save"](pause, base, tip, "conflicts", data)
+        untouched = pause.read_bytes()
+        with chdir("candidate"):
+            for mode in ("auto-restart", "--restart"):
+                output = StringIO()
+                with redirect_stdout(output):
+                    CHECKPOINT["load"](pause, "restart", current, mode)
+                assert output.getvalue().strip() == f"{base} {tip} carry"
+                assert pause.read_bytes() == untouched
+        read("read-tree", previous)
+        read("update-index", "--cacheinfo", "100644", blob, control)
+        baseline = read("write-tree").decode().strip()
+        expected = dict(version=2, pins=[current, tip], baseline=baseline, groups=groups, results={}, preview={})
+        migrated = WORKER["resume_runner"](data, expected, set(), base)
+        assert migrated["results"] == {runner: result}
+        assert migrated["dependency"]["pins"] == [current, tip]
+        assert migrated["dependency"]["baseline"] == baseline
+        assert migrated["dependency"]["state"] == "verified"
+        for bad in (dict(original, baseline="0" * 40), dict(original, dependency=dict(evidence, state="blocked")),
+                    dict(original, dependency=dict(evidence, proposal="0" * 64)),
+                    dict(original, results={runner: dict(result, kind="declined", data=["dependency", 5])})):
+            try:
+                WORKER["resume_runner"](json.dumps(bad).encode(), dict(expected, results={}), {"dependency"}, base)
+            except WORKER["ConflictStop"]:
+                pass
+            else:
+                raise AssertionError("Stale or refused investigation carried forward")
+
+        def unexpected(*_args, **_kwargs):
+            raise AssertionError("Repeated investigation")
+
+        with patch.dict(WORKER["prepare_runner"].__globals__, dependency_vote=unexpected):
+            assert WORKER["prepare_runner"](migrated, baseline, unexpected, lambda *_a, **_k: None) == proposal
+        state = migrated["results"][runner]["data"]
+        WORKER["validate_cursor"](state, WORKER["plan"](groups[runner][:-1]), requires)
+        assert state["attempt"] == state["calls"] == 1 and state["reason"] == ""
+    assert read("write-tree") == tree
+    print("Revalidated legacy runner attempt and investigation across a worker-only descendant.")
 
 
 def simulate(base: str, tip: str, mode: str, restored: str) -> None:
@@ -115,6 +176,7 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
     assert b"Landlock" in proposal and b"BUDGET_USD" in proposal and b"network_mode" in proposal
     legacy_refusal(groups, tree, tip, proof)
     reviewed_descendant(base, tip, proposal)
+    worker_resume(base, tip, groups, tree, proof, proposal)
 
     def no_call(*_args, **_kwargs):
         raise AssertionError("Unexpected repeat investigation, replay or approval")
@@ -154,6 +216,8 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
         assert WORKER["git"]("write-tree") == tree
 
     def record(event: str, **fields) -> None:
+        if fields.get("value") == "assembled-part" and len(attempts) == 3:
+            raise KeyboardInterrupt
         if fields.get("value") == "mechanical-retry":
             print(fields["group"], fields["strategy"], fields["reason"])
         GUARD["record"](event, **fields)
@@ -169,9 +233,7 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
                     assert scope == groups[group][:-1]
                     return malformed(scope)
                 assert retry in ("invalid-patch", "patch-format", "patch-check")
-                return b"x" * (WORKER["REPLY_LIMIT"] + 1)
-            if len(attempts) == 4:
-                raise KeyboardInterrupt
+                return malformed(scope)
         changes = []
         for number, path in enumerate(scope, 1):
             for index, match in enumerate(WORKER["regions"](path), 1):
@@ -251,7 +313,7 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
         run(True)
         assert len(scans) == len(groups)
         assert investigations == [True] and (Path("candidate") / WORKER["TEST"]).read_bytes() == proposal
-        assert attempts[4] == attempts[3] and attempts[4][1] == 1
+        assert attempts[3][1] == 1
         assert sum(size > 1 for group, size, _ in attempts if group == "runner-sandbox") == 2
         final = WORKER["git"]("write-tree")
         WORKER["git"]("restore", "--source=" + tree.decode().strip(), "--staged", "--worktree",
@@ -307,6 +369,7 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     # Rehearse the original worker identity without executing the old revision.
     # Committed descendants always exercise the actual checked-out worker.
     baselines = {
+        "bcc01f0dcf644637b49b2adfbeddfed1c09f07f4": "33af7ff51545f8840dd30f080189e11e37f6d032",
         "98872eb08cfbb12999007acb0530c908b8b68f67": "68a47c1d5bc06477e1d85c02293143b7b9494e11",
         WORKER["REVIEWED_CUSTOM"]: "bc4808f2749bd564ed167de6ee8b1e8aead3cd18",
         "c77c56acff20ac1e9aa4d6c9d8dc849d7355dea2": "cd2d6e4ce7407fbb53f011b5feb766bf1e1c1fb4",
@@ -487,7 +550,7 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     assert read("write-tree") == unresolved
     with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("combined.index").resolve())):
         read("read-tree", reviewed)
-        seed, _ = WORKER["cancellation_seed"](read("cat-file", "blob", base + ":" + test_input),
+        seed, _ = WORKER["cancellation_seed"](read("cat-file", "blob", WORKER["REVIEWED_CUSTOM"] + ":" + test_input),
                                               read("cat-file", "blob", tip + ":" + test_input))
 
         def stage_test(data: bytes) -> None:
