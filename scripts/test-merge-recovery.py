@@ -98,6 +98,30 @@ class HostReview(unittest.TestCase):
         self.assertTrue(all("comparison" not in row for row in queue["protected_review"]))
         self.assertNotIn("PRIVATE_CANARY", self.log.read_text())
 
+    def test_repair_replaces_queue_only_after_verified_save(self) -> None:
+        """An unsaved correction and a cleared gate must never show the old review ID."""
+        stop = {"event": "complete", "result": "stopped"}
+        required = dict(event="host-review-required", paths=["stale"], details=[
+            dict(location="stale", action="manual-diff", reason="inspect")], commit="old", tree="before",
+            phase="review", binding="stale")
+        events = [required, dict(event="snapshot", commit="new", tree="after", phase="recheck"),
+                  dict(required, commit="new", tree="after", phase="recheck", binding="unsaved")]
+        failed = GUARD["review_queue"](events + [stop])
+        self.assertEqual(failed["unsaved_recheck"], dict(commit="new", tree="after"))
+        self.assertEqual(failed["reason"], "unverified-repair")
+        self.assertNotIn("candidate_refs", failed)
+        self.assertNotIn("host_binding", failed)
+        self.assertNotIn("stale", json.dumps(failed))
+        events.extend([dict(event="checkpoint", value="candidate"),
+                       dict(event="snapshot", commit="new", tree="after", phase="review")])
+        cleared = GUARD["review_queue"](events + [stop])
+        self.assertNotIn("unsaved_recheck", cleared)
+        self.assertNotIn("host_binding", cleared)
+        self.assertNotIn("candidate_refs", cleared)
+        self.assertNotIn("protected_review", cleared)
+        self.assertEqual(cleared["protected_paths"], [])
+        self.assertEqual(cleared["decisions"], [])
+
     def test_status_allows_restart_for_both_pins_only_stages(self) -> None:
         git("commit", "-q", "--allow-empty", "-m", "advanced")
         state = Path.cwd() / "candidate/.git/artex-merge.pause"

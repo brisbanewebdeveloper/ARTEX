@@ -421,7 +421,8 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     initial = GUARD["protected_paths"](base, before)
     ported = all(read("ls-tree", base, "--", name).partition(b"\t")[0] == host["token_port"](read, name)[0]
                  for name in host["INSTALLERS"])
-    assert (len(initial), sum(map(host["fixed_control"], initial))) == ((66, 22) if ported else (68, 24))
+    # Both staged installer conflicts already contain the upstream port.
+    assert len(initial) == 68 and sum(map(host["fixed_control"], initial)) == 24
     # Rehearse the original worker identity without executing the old revision.
     # Committed descendants always exercise the actual checked-out worker.
     baselines = {

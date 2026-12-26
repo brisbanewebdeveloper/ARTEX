@@ -1720,13 +1720,30 @@ def review_queue(events: list[dict]) -> dict:
             result.setdefault("candidate_previews", []).append(event)
         elif kind == "conflict-group":
             result.setdefault("conflict_groups", []).append(event)
+        elif kind == "snapshot":
+            # Rechecks happen before publication of the new bundle. An old
+            # receipt must never describe an unsaved or newly unprotected tree.
+            for key in ("candidate_refs", "host_binding", "protected_review", "unsaved_recheck", "scanner_findings"):
+                result.pop(key, None)
+            result["protected_paths"] = []
+            if event["phase"] == "recheck":
+                result["unsaved_recheck"] = dict(commit=event["commit"], tree=event["tree"])
+                result["reason"] = "unverified-repair"
+            elif result["reason"] == "host-review":
+                result["reason"] = None
         elif kind == "host-review-required":
+            if event.get("phase") == "recheck":
+                continue
             result.update(protected_paths=event["paths"], protected_review=event.get("details", []),
                           reason="host-review")
             result["candidate_refs"] = {key: event[key] for key in ("commit", "tree") if key in event}
             result["host_binding"] = event.get("binding")
         elif kind == "host-confirmed":
             result.update(protected_paths=[], protected_review=[], reason=None)
+            result.pop("host_binding", None)
+        elif kind == "checkpoint" and event["value"] == "candidate" and "unsaved_recheck" in result:
+            result["candidate_refs"] = result.pop("unsaved_recheck")
+            result["reason"] = "repeat-review"
         elif kind in ("scanner-investigation", "scanner-progress"):
             result.setdefault("investigations", []).append(event)
         elif kind == "scanners":
@@ -1800,6 +1817,8 @@ def export_reports(path):
     lines = ["# ARTEX merge review", "", "Result **" + events[-1]["result"] + "**", ""]
     if queue["reason"]:
         lines.append(f"- Stopped during {queue['stage'] or 'setup'} — {queue['reason']}")
+    if "unsaved_recheck" in queue:
+        lines.append("- The last correction was not saved. Inspect the earlier checkpoint before restarting.")
     if queue["decisions"]:
         lines.append(f"- Pending actions in blockers.json — {len(queue['decisions'])}")
         for decision in queue["decisions"]:
