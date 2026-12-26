@@ -2,6 +2,7 @@
 from collections.abc import Callable
 from pathlib import Path
 import hashlib
+import json
 import os
 import runpy
 import subprocess
@@ -35,6 +36,35 @@ LOCK_PACKAGES = {
     ("plist", "5.0.0"): ("sandbox/rea/package-lock.json", "rea-lock"),
     ("es-toolkit", "1.49.0"): ("web/package-lock.json", "web-lock"),
 }
+REVIEWED_NPM = {
+    "entities": ("9.0.0", "oJFNDJg3kTPwAD1cNn2+WmUq4wFoo09npc3Ydf1D7ED4smRiWrsKnaLxykrTWgyGEcusc87P5dxlAleol9kpkg=="),
+    "parse5": ("8.1.1", "EcR/6WDcU7b2N3vQSxKALCk9lXGtUMQxXio008OEMBE0kavu/7JLfBEeFPzi43nMqVDSbEn3QCK+BMCc9zO//w=="),
+    "plist": ("5.0.1", "glEmKqNrWpLJAf7VSUxAUTCQ1eh3R4lm6uOYyiSx/eLSlzh+X/Zw59cJCB5IXVTb7AAr3QKNHo1RF+ZK58MdtA=="),
+    "es-toolkit": ("1.53.1", "VhMc6IXmexu8iYFfL2aaAww6IvJTdHlqBLruLoEUs33YD4IcP5DdZcLOybMsMmmLsiy1c8PsiLsrM0DdIuuRUA=="),
+}
+
+
+def lock_replacement(name: str, original: bytes) -> bytes:
+    """Apply only reviewed data transforms, even on the original vulnerable checkout."""
+    if name not in LOCK_UPDATE:
+        raise ValueError("Unreviewed dependency input")
+    if name == "sandbox/rea/package.json":
+        needle = b'    "semver": "7.8.6",'
+        data = original.replace(needle, b'    "parse5": "8.1.1",\n    "plist": "5.0.1",\n' + needle, 1)
+    else:
+        graph = json.loads(original)
+        names = ("es-toolkit",) if name.startswith("web/") else ("parse5", "plist", "entities")
+        for package in names:
+            version, integrity = REVIEWED_NPM[package]
+            locked = graph["packages"]["node_modules/" + package]
+            locked.update(version=version, integrity="sha512-" + integrity,
+                          resolved=f"https://registry.npmjs.org/{package}/-/{package}-{version}.tgz")
+            if package == "parse5":
+                locked["dependencies"]["entities"] = "^9.0.0"
+        data = (json.dumps(graph, indent=2, ensure_ascii=False) + "\n").encode()
+    if hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest() != LOCK_UPDATE[name]:
+        raise ValueError("Dependency correction failed the independent blob check")
+    return data
 
 
 def exact_lock_update(read: Callable, base: str, changed: list[bytes]) -> bool:

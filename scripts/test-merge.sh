@@ -421,7 +421,12 @@ cat > gh <<'MOCK'
 #!/bin/bash
 set -eu
 if [[ $1 == auth ]]; then [[ $RESULT != github_fail ]]; exit; fi
+if [[ $* == 'api --hostname github.com --method GET repos/BaaRai/ARTEX/git/ref/heads/main --jq .object.sha' ]]; then
+  git -C ../upstream rev-parse main
+  exit
+fi
 [[ $* == 'api --hostname github.com --method POST repos/brisbanewebdeveloper/ARTEX/merge-upstream -f branch=main' ]]
+echo post >> "$TMPDIR/fork-mutations"
 [[ ${SYNC_FAIL:-no} == no ]] || exit 1
 git -C ../upstream push -q ../fork main:main
 MOCK
@@ -492,7 +497,12 @@ for failure in auth_fail network model options storage limit access command outp
   if grep -rFq PRIVATE_CANARY ../log .git/merge-reports; then exit 1; fi
 done
 test "$before" = "$(git show-ref)"
-RESULT=outages ./merge.sh --audit-only >../recovery.log 2>&1 || { cat ../recovery.log; exit 1; }
+RESULT=outages ./merge.sh --audit-only >../recovery.log 2>&1 || {
+  cat ../recovery.log
+  test ! -f ../recovery.calls || cat ../recovery.calls
+  summary=$(sed -n 's/^Review summary //p' ../recovery.log)
+  exit 1
+}
 test "$(cat ../recovery.calls)" = $'probe\nprobe\nreview\nreview\nreview'
 if RESULT=refusal_outage ./merge.sh --audit-only >>../recovery.log 2>&1; then exit 1; fi
 test "$(wc -l < ../recovery.calls)" = 6
@@ -614,11 +624,17 @@ RESULT=pass
 SYNC_FAIL=yes reject 'GitHub fork sync failed'
 test "$(remote main)" = "$original"
 test "$(git rev-parse main)" = "$original"
+requests=$(wc -l < ../fork-mutations)
+reject 'Prior fork sync uncertain'
+test "$(wc -l < ../fork-mutations)" = "$requests"
+# Simulate a response lost after the server eventually updated its branch.
+git -C ../upstream push -q ../fork main:main
 state=.git/artex-merge.pause
 ./merge.sh --status >../status
 grep -q 'No paused merge' ../status
 if RESULT=incoming_leak ./merge.sh >../log 2>&1; then exit 1; fi
 grep -q 'Gitleaks blocked incoming' ../log || { cat ../log; exit 1; }
+test "$(wc -l < ../fork-mutations)" = "$requests"
 summary=$(sed -n 's/^Review summary //p' ../log)
 grep -q '"reason": "credential-review"' "${summary%/*}/blockers.json"
 grep -q 'unclassified, review required' "$summary"

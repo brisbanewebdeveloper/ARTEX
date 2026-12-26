@@ -215,7 +215,19 @@ main(){
       { event failure github-auth; die "GitHub authentication failed."; }
     # Validate real scanner invocation and the trusted policy before fork sync.
     local open_findings
-    open_findings=$(cd "$scratch" && python3 -I "$guard" scan "$base" preflight)
+    local eligibility=''
+    if [[ $resume == no && -z $host_review && ! -e $MERGE_CHECKPOINT && ! -L $MERGE_CHECKPOINT ]]; then
+      eligibility=locks
+    fi
+    open_findings=$(cd "$scratch" && python3 -I "$guard" scan "$base" preflight "$base" '' "$eligibility")
+    if [[ $open_findings == DEPENDENCY ]]; then
+      [[ $eligibility == locks ]] || die "Unexpected dependency correction."
+      review_custom_locks
+      base=$(python3 -I "$guard" read-pin base)
+      tip=$base
+      event base "$base"
+      open_findings=$(cd "$scratch" && python3 -I "$guard" scan "$base" preflight)
+    fi
     [[ $open_findings == 0 ]] || die "Open security findings on custom. Fork sync blocked."
     event preflight sync-ready
     git fetch --no-tags --no-recurse-submodules origin refs/heads/custom:refs/remotes/origin/custom
@@ -224,11 +236,23 @@ main(){
 
     if [[ $resume == no ]]; then
       event stage sync
+      local dispatch upstream_oid remote_oid
+      dispatch=$(python3 -I "$guard" sync-receipt claim "$base")
       event write fork-sync
       # GitHub's Sync fork / Update branch operation. No force or local main push.
       echo "Syncing GitHub fork main before reviewing the custom merge."
-      gh api --hostname github.com --method POST repos/brisbanewebdeveloper/ARTEX/merge-upstream -f branch=main ||
-        die "GitHub fork sync failed. Check authentication and upstream conflicts."
+      case "$dispatch" in
+        claimed)
+          gh api --hostname github.com --method POST repos/brisbanewebdeveloper/ARTEX/merge-upstream -f branch=main ||
+            die "GitHub fork sync failed. Reconcile fork and upstream main before proceeding." ;;
+        pending)
+          upstream_oid=$(gh api --hostname github.com --method GET repos/BaaRai/ARTEX/git/ref/heads/main --jq .object.sha)
+          remote_oid=$(git ls-remote --exit-code --refs origin refs/heads/main)
+          [[ $upstream_oid =~ ^[0-9a-f]{40}$ && $remote_oid == "$upstream_oid"$'\trefs/heads/main' ]] ||
+            die "Prior fork sync uncertain. Verify upstream and fork main independently. No POST repeated."
+          event reconciliation fork-observed ;;
+        *) die "Unverified sync state." ;;
+      esac
 
       # Fast-forward local main without switching away from custom. An explicit
       # branch refspec without '+' protects local commits from being discarded.
@@ -238,6 +262,8 @@ main(){
         die "Fork sync completed but local main could not fast-forward. Check worktrees and history."
       tip=$(python3 -I "$guard" read-pin main)
       require_pinned_main "$tip" "Main changed after sync."
+      [[ $dispatch == claimed || $tip == "$upstream_oid" ]] || die "Fork moved during verification."
+      python3 -I "$guard" sync-receipt verified "$base"
       event verified main-fetch
     fi
     git -C "$scratch/candidate" fetch --quiet --no-tags origin "$tip"

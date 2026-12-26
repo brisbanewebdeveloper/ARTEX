@@ -3,6 +3,7 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 import os
+import pty
 from pathlib import Path
 import runpy
 import subprocess
@@ -25,7 +26,7 @@ class RecoveryChecks(unittest.TestCase):
             repo = Path("candidate")
             repo.mkdir()
             read = GUARD["git"]
-            read("init", "-q", "--template=")
+            read("init", "-q", "--template=", "-b", "custom")
             names = list(HOST["LOCK_UPDATE"]) + ["web/package.json"]
             for name in names:
                 target = repo / name
@@ -53,11 +54,94 @@ class RecoveryChecks(unittest.TestCase):
 
             with patch.dict(preflight.__globals__, scan_files=rerun, record=lambda *args, **kw: records.append(kw)), \
                     patch.dict(HOST, CUSTOM=base), patch("runpy.run_path", return_value={"classify": vote}):
-                preflight(base, tree, [repo / name for name in names], 2)
+                self.assertTrue(preflight(base, tree, [repo / name for name in names], 2))
                 self.assertEqual(records[-1]["state"], "verified-scratch-only")
                 self.assertEqual(read("rev-parse", "HEAD").strip(), base.encode())
                 self.assertEqual(read("rev-parse", "HEAD^{tree}").strip(), tree.encode())
                 self.assertNotEqual(read("write-tree").strip(), tree.encode())
+
+            # Start at the exact old checkout. Only the external tools are
+            # replaced. Keep the real scanner gates, pins and approval logic.
+            source = Path("source")
+            subprocess.run(["git", "clone", "-q", "--no-local", "--template=", "candidate", source], check=True)
+            self.assertTrue(all((source / name).read_bytes() == read("cat-file", "blob", base + ":" + name)
+                                for name in names))
+            driver = Path("review-driver.py").resolve()
+            driver.write_text(
+                "import runpy,sys,json\nfrom pathlib import Path\n"
+                f"trusted=runpy.run_path({str(root / 'scripts/merge_guard.py')!r})\n"
+                "task,*args=sys.argv[1:]\n"
+                "if task=='scan':\n"
+                "    def rerun(paths, phase):\n"
+                "        Path('scanner.json').write_text('[]')\n"
+                "        return 0\n"
+                "    scan=trusted['scan']\n"
+                "    scan.__globals__['scan_files']=rerun\n"
+                "    scan(*args)\n"
+                "elif task=='lock-binding':\n"
+                "    base,head=args\n"
+                "    print(trusted['host_binding'](base,base,head,trusted['git']('rev-parse',head+'^{tree}').decode().strip()))\n"
+                "elif task=='verdict': trusted['verdict'](*args)\n"
+                "elif task=='secrets': Path('checked').touch()\n"
+                "else: raise SystemExit(2)\n")
+            env = dict(os.environ, MERGE_LOG=work + "/events", MERGE_CHECKPOINT=work + "/state",
+                       GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file")
+            script = r"""
+set -eu
+scratch=$PWD root=$1 guard=$PWD/review-driver.py base=$2 tip=$2 mode=merge limit=1
+name=Fixture email=test@example.invalid host_review='' parents=$base
+source "$root/scripts/merge_review.sh"
+die(){ echo "$*" >&2; exit 9; }
+require_clean_custom(){ [[ $(git symbolic-ref HEAD) == refs/heads/custom && -z $(git status --porcelain) ]]; }
+ask_codex(){
+  cat >/dev/null
+  printf '{"commit":"%s","decision":"APPROVE","findings":[]}\n' "$candidate" > "$1"
+}
+touch seen issues
+cd source
+review_custom_locks
+base=$(git rev-parse HEAD)
+tip=$base parents=$base
+review
+"""
+            for confirmation in ("DECLINED", "REVIEWED"):
+                master, terminal = pty.openpty()
+                try:
+                    os.write(master, (confirmation + "\n").encode())
+                    result = subprocess.run(["bash", "-c", script, "fixture", root, base], env=env,
+                                            stdin=terminal, stderr=terminal, stdout=subprocess.PIPE, timeout=25)
+                    log = os.read(master, 8192)
+                finally:
+                    os.close(master)
+                    os.close(terminal)
+                if confirmation == "DECLINED":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(b"Independent dependency review declined", log)
+                    self.assertEqual(subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"]).strip(),
+                                     base.encode())
+                    read("reset", "--soft", base)
+                else:
+                    self.assertEqual(result.returncode, 0, log[-500:])
+                    self.assertEqual(result.stdout.count(b"Verification round"), 4)
+                    self.assertEqual(subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"]).strip(),
+                                     read("rev-parse", "HEAD").strip())
+                    for name in names:
+                        self.assertEqual((source / name).read_bytes(), (repo / name).read_bytes())
+
+    def test_sync_receipt_survives_interruption_and_rejects_changed_base(self) -> None:
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, MERGE_CHECKPOINT=work + "/state"), \
+                redirect_stdout(StringIO()) as out:
+            receipt = GUARD["sync_receipt"]
+            receipt("claim", "a" * 40)
+            receipt("claim", "a" * 40)
+            self.assertEqual(out.getvalue().split(), ["claimed", "pending"])
+            with self.assertRaises(ValueError):
+                receipt("claim", "b" * 40)
+            with self.assertRaises(ValueError):
+                receipt("verified", "b" * 40)
+            receipt("verified", "a" * 40)
+            receipt("claim", "b" * 40)
+            self.assertTrue(out.getvalue().endswith("claimed\n"))
 
     def test_interruption_charges_budget_and_changed_inputs_invalidate_it(self) -> None:
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, MERGE_CHECKPOINT=work + "/pause"):

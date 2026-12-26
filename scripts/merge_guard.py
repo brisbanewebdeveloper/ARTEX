@@ -101,6 +101,40 @@ def finish_attempt(operation: str, inputs: bytes) -> None:
         prefix.with_suffix(f".{attempt}").unlink(missing_ok=True)
 
 
+def sync_receipt(action: str, base: str) -> int:
+    """Durably claim a fork mutation. A previous ambiguous request is never replayed."""
+    marker = Path(os.environ["MERGE_CHECKPOINT"]).with_name("merge-upstream.pending")
+    if not re.fullmatch("[0-9a-f]{40}", base):
+        raise ValueError("Invalid custom pin")
+    if action == "claim":
+        try:
+            fd = os.open(marker, os.O_EXCL | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            if (marker.is_symlink() or not marker.is_file() or marker.stat().st_nlink != 1
+                    or marker.stat().st_mode & 0o077 or marker.stat().st_uid != os.getuid()
+                    or marker.stat().st_size != 40 or marker.read_bytes() != base.encode()):
+                raise ValueError("Unverified sync receipt")
+            print("pending")
+            return 0
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(base.encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        print("claimed")
+    elif action == "verified":
+        if marker.is_symlink() or marker.read_bytes() != base.encode():
+            raise ValueError("Sync receipt changed")
+        marker.unlink()
+    else:
+        raise ValueError("Invalid receipt operation")
+    directory = os.open(marker.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return 0
+
+
 def read_git_pin(kind: str) -> int:
     """Only local immutable-object reads qualify for transport recovery."""
     refs = {"base": "HEAD", "main": "refs/heads/main", "fork": "refs/remotes/origin/main"}
@@ -110,7 +144,17 @@ def read_git_pin(kind: str) -> int:
     while True:
         attempt = reserve_attempt(operation, scope)
         if attempt == 3:
-            raise ValueError("Read budget exhausted")
+            # A fresh process can demonstrate availability independently after
+            # exhaustion. Never accept the health check as the requested pin.
+            probe = "refs/heads/custom" if ref == "HEAD" else ref
+            oid = subprocess.check_output(["git", "show-ref", "--verify", "--hash", probe],
+                                          timeout=3, stderr=subprocess.DEVNULL,
+                                          env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
+            if not re.fullmatch(rb"[a-f0-9]{40}\n", oid):
+                raise ValueError("Unverified read availability")
+            finish_attempt(operation, scope)
+            record("recovery-attempt", operation="git-availability", ref=kind)
+            attempt = reserve_attempt(operation, scope)
         try:
             value = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "--verify", ref],
                                             env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
@@ -147,10 +191,26 @@ def request_review(output: Path, options: list[str]) -> int:
     operation = "probe" if probe else "review-request"
     # Bind each budget to the input commits even when the prompt is constant.
     scope = hashlib.sha256(prompt)
+    standalone = False
     for event in Path(os.environ["MERGE_LOG"]).read_text().splitlines():
         item = json.loads(event)
+        if item["event"] == "mode" and item.get("value") == "check-codex":
+            standalone = True
         if item["event"] in ("base", "incoming", "stage"):
             scope.update(item["value"].encode("ascii"))
+    if standalone and probe:
+        # The health check conveys no review authority. A verified answer
+        # supplies new availability evidence for exhausted transport budgets.
+        scope.update(os.fsencode(os.environ["MERGE_LOG"]))
+    elif operation in ("probe", "review-request"):
+        recovery = Path(os.environ["MERGE_CHECKPOINT"]).with_name("merge-recovery")
+        health = recovery / "ready"
+        if health.exists():
+            info = health.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size != 32):
+                raise ValueError("Invalid availability evidence")
+            scope.update(health.read_bytes())
     if not probe:
         # A remediation proposal must not be replayed against changed evidence.
         for name in ("findings", "scanner.json"):
@@ -173,6 +233,14 @@ def request_review(output: Path, options: list[str]) -> int:
                 status = 124
         if not status:
             finish_attempt(operation, scope.digest())
+            if (standalone and probe and output.is_file() and output.stat().st_size <= 256
+                    and output.read_bytes().strip(b" \t\r\n") == b"READY"):
+                health = retry_prefix(operation, scope.digest()).parent / "ready"
+                with tempfile.NamedTemporaryFile(dir=health.parent, delete=False) as temporary:
+                    temporary.write(os.urandom(32))
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                os.replace(temporary.name, health)
             return 0
         partial = output.exists() and output.stat().st_size > 0
         reason = worker["service_failure"](prompt, status == 124, partial)
@@ -1493,9 +1561,8 @@ def json_key(item: dict) -> str:
     return json.dumps(item, sort_keys=True)
 
 
-def preflight_locks(base: str, tree: str, paths: list[Path], count: int) -> None:
+def preflight_locks(base: str, tree: str, paths: list[Path], count: int) -> bool:
     """Validate a reviewed npm correction in scratch. The source stays blocked."""
-    root = Path(__file__).resolve().parents[1]
     if (os.environ.get("MERGE_SCRATCH") != str(Path.cwd()) or Path("candidate").is_symlink()
             or Path("candidate/.git").is_symlink() or not Path("candidate/.git").is_dir()
             or git("rev-parse", "HEAD").strip() != base.encode()
@@ -1506,7 +1573,7 @@ def preflight_locks(base: str, tree: str, paths: list[Path], count: int) -> None
                and row["tool"] == "osv" and row["location"] in (
                    row["affected"], "candidate/" + row["affected"], "/work/candidate/" + row["affected"])}
     if not targets:
-        return
+        return False
     updates = HOST["LOCK_UPDATE"]
     prior = HOST["OLD_LOCKS"]
     graph = set(targets)
@@ -1516,15 +1583,11 @@ def preflight_locks(base: str, tree: str, paths: list[Path], count: int) -> None
     baseline = HOST["entries"](git, base)
     expected = baseline.copy()
     for name in sorted(set(updates) | {"web/package.json"}):
-        trusted = root / name
         candidate = Path("candidate", name)
-        if (trusted.resolve() != trusted or not trusted.is_file() or candidate.resolve() != candidate.absolute()
+        if (candidate.resolve() != candidate.absolute()
                 or not candidate.is_file() or candidate.stat().st_nlink != 1 or candidate.stat().st_mode & 0o111):
             raise ReviewStop("Unsafe dependency input.")
-        blob = trusted.read_bytes()
-        oid = hashlib.sha1(b"blob " + str(len(blob)).encode() + b"\0" + blob).hexdigest()
-        if name in updates and oid != updates[name]:
-            raise ReviewStop("Reviewed dependency replacement drifted.")
+        oid = updates.get(name, "e7e55fa478d1b1f61b547aa61aac56dadde9721f")
         safe_entry = b"100644 blob " + oid.encode()
         if baseline.get(name.encode()) == safe_entry:
             continue
@@ -1534,11 +1597,11 @@ def preflight_locks(base: str, tree: str, paths: list[Path], count: int) -> None
                 or candidate.read_bytes() != git("cat-file", "blob", base + ":" + name)
                 or (name in prior and old_entry != b"100644 blob " + prior[name].encode())):
             record("dependency-preview", state="unreviewed-graph")
-            return
+            return False
         expected[name.encode()] = safe_entry
-        replacements[name] = blob
+        replacements[name] = HOST["lock_replacement"](name, candidate.read_bytes())
     if not targets <= replacements.keys():
-        return
+        return False
     worker = runpy.run_path(str(Path(__file__).with_name("merge_conflicts.py")))
     facts = dict(actions=sorted({label for name, label in HOST["LOCK_PACKAGES"].values() if name in targets}),
                  affected_locks=len(targets), outstanding=count)
@@ -1569,8 +1632,9 @@ update in scratch or require manual review. No install or execution. Refuse if u
         raise ReviewStop("Dependency rehearsal failed to prove progress. Custom remains blocked.")
     record("dependency-preview", state="verified-scratch-only", before=tree, after=proposed,
            remaining=remaining, actions=facts["actions"])
-    print("Verified dependency correction in scratch. Review the pinned manifest and lock update on custom "
-          "and rerun the complete preflight. Fork sync remains blocked.", file=sys.stderr)
+    print("Verified dependency correction in scratch. Fork sync remains blocked until custom passes.",
+          file=sys.stderr)
+    return remaining == 0
 
 
 def scan(base: str, phase: str, tip: str = "", approval: str = "", investigate: str = "") -> None:
@@ -1643,8 +1707,10 @@ def scan(base: str, phase: str, tip: str = "", approval: str = "", investigate: 
                   file=sys.stderr)
     record("static-regression", result="passed")
     count = scan_files(paths, phase)
-    if phase == "preflight" and count:
-        preflight_locks(base, tree, paths, count)
+    if (phase == "preflight" and count and investigate == "locks" and not changed
+            and head == base == tip and preflight_locks(base, tree, paths, count)):
+        print("DEPENDENCY")
+        return
     if phase == "recheck":
         check_progress(head, tree, count)
         return
@@ -1655,9 +1721,12 @@ def scan(base: str, phase: str, tip: str = "", approval: str = "", investigate: 
             if phase == "review" and investigate == "once" and not approval:
                 investigate_scanner(base, tip, head, tree, binding, count)
                 return
-        elif (approval and approval == binding and tip and phase in ("review", "final") and
-              git("show", "-s", "--format=%P", head).split() == [base.encode(), tip.encode()]
-              and not fixed):
+        elif (approval and approval == binding and tip and phase in ("review", "final") and not fixed
+              and (git("show", "-s", "--format=%P", head).split() == [base.encode(), tip.encode()]
+                   or (investigate == "custom-locks" and base == tip
+                       and git("show", "-s", "--format=%P", head).split() == [base.encode()]
+                       and set(delta) <= set(map(os.fsencode, HOST["LOCK_UPDATE"]))
+                       and HOST["exact_lock_update"](git, head, delta)))):
             record("host-confirmed", phase=phase, binding=binding)
             print(0)
             return
@@ -2374,12 +2443,23 @@ if __name__ == "__main__":
         sys.exit(codex_check(params[0], int(params[1])))
     if task == "request":
         sys.exit(request_review(Path(params[0]), params[1:]))
+    if task == "lock-binding":
+        base, head = params
+        tree = git("rev-parse", head + "^{tree}").decode().strip()
+        print(host_binding(base, base, head, tree))
+        sys.exit(0)
     if task == "read-pin":
         try:
             sys.exit(read_git_pin(*params))
         except (ValueError, OSError, subprocess.SubprocessError):
             record("failure", value="git-read-incomplete")
             sys.exit("Unable to verify the requested local reference.")
+    if task == "sync-receipt":
+        try:
+            sys.exit(sync_receipt(*params))
+        except (ValueError, OSError, TypeError):
+            record("failure", value="sync-receipt-invalid")
+            sys.exit("Inspect the pending fork sync and original custom pin before proceeding.")
     if task == "run":
         sys.exit(supervise(params))
     try:

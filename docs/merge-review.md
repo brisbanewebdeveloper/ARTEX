@@ -187,6 +187,21 @@ under its checkout lock. Matching refs alone cannot verify a clean index,
 remote publication or completion of every step. The supervisor never repeats
 a write to determine whether it succeeded.
 
+Before sending a fork sync, the worker creates a private
+`merge-upstream.pending` receipt in this checkout's Git directory and flushes
+it to disk. If the reply or local main update was lost, the next fresh
+invocation checks the authoritative upstream main and the fork main without
+sending another sync request. A mismatch, changed custom pin or unavailable
+ref holds the run for operator reconciliation. The verified fetch must
+reproduce the observed tip before retiring the receipt.
+
+The private `merge-recovery` directory charges each transport attempt before
+dispatch. Interrupted reads spend their slot. Only a successful, independent
+`./merge.sh --check-codex` readiness response supplies new service evidence
+after exhaustion. Git reads independently probe the named reference with
+`show-ref` before a fresh budget and full pin verification. The ledger stores
+fingerprints and transport evidence. No saved reply can satisfy a new review.
+
 The reviewed dependency input consists of the exact REA manifest and both
 lockfiles. The runner and held-control proofs check their regular-file modes
 and complete blob identities together. In a pinned, saved merge, OSV evidence
@@ -196,6 +211,19 @@ may veto restoration. Only the reviewed bytes can enter the disposable index.
 The full tree, parent list, target disappearance and strict scanner progress
 must verify before a new checkpoint replaces the old one. Any other graph
 change requires independent review. All host and publication holds apply.
+
+During fresh normal preflight, an affected npm package at an exact old version
+can also trigger a rehearsal before fork sync. The trusted worker derives the
+replacement from the old inputs using reviewed versions and SHA-512 values.
+Both the old and new complete Git blobs must match. A scratch-only scanner
+rerun must remove every target with no new or outstanding finding. After
+independent interactive review of the exact protected diff, the worker runs
+both static reviews and the original gates in audit mode. A different proposal,
+refusal, dirty checkout, paused checkpoint or changed parent stops the run.
+Only the verified single-parent commit is eligible for local fast-forward.
+The worker runs preflight again on that corrected commit before sync. This
+local correction can survive a later failed merge. Audit, preview, recovery
+and noninteractive holds cannot apply the preflight correction.
 
 Run `python3 -IB scripts/test-merge-dependencies.py` for the consumer graph.
 An optional directory containing one public registry archive per changed

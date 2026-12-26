@@ -176,16 +176,61 @@ restore_candidate(){
   event checkpoint restored
 }
 
+review_custom_locks(){
+  local mode=audit parents=$base tip=$base host_review=''
+  local proposed binding confirmation
+  event stage validation
+  (
+    cd "$scratch/candidate" || exit 1
+    isolate_candidate_git
+    check_candidate
+    (cd "$scratch" && python3 -I "$guard" secrets)
+    git -c user.name="$name" -c user.email="$email" commit -qm "Restore reviewed npm dependency graph"
+  )
+  proposed=$(git -C "$scratch/candidate" rev-parse HEAD)
+  [[ $(git -C "$scratch/candidate" show -s --format=%P "$proposed") == "$base" ]] ||
+    die "Unexpected custom correction parent."
+  [[ -t 0 && -t 2 ]] || die "Protected dependency review needs an interactive terminal. Fork sync blocked."
+  binding=$(cd "$scratch" && python3 -I "$guard" lock-binding "$base" "$proposed")
+  git --no-pager -C "$scratch/candidate" diff --no-ext-diff --no-textconv --no-renames --no-color \
+    "$base" "$proposed" >&2
+  printf 'Independent host review of all dependency changes for %s required. Type REVIEWED to continue: ' \
+    "$binding" >&2
+  read -r confirmation && [[ $confirmation == REVIEWED ]] || die "Independent dependency review declined."
+  host_review=$binding
+  review custom-locks
+  [[ $candidate == "$proposed" ]] || die "Dependency review target changed."
+  require_clean_custom
+  [[ $(git rev-parse HEAD) == "$base" && ! -e $MERGE_CHECKPOINT && ! -L $MERGE_CHECKPOINT ]] ||
+    die "Custom or checkpoint changed during dependency review."
+  git fetch -q --no-tags --no-recurse-submodules "$scratch/candidate" "$proposed"
+  require_clean_custom
+  [[ $(git rev-parse HEAD) == "$base" && ! -e $MERGE_CHECKPOINT && ! -L $MERGE_CHECKPOINT ]] ||
+    die "Custom or checkpoint changed during dependency import."
+  event write "$proposed"
+  git merge --ff-only --no-overwrite-ignore "$proposed"
+  require_clean_custom
+  [[ $(git rev-parse HEAD) == "$proposed" ]] || die "Unexpected dependency integration result."
+  event applied "$proposed"
+  event repair-result verified-locks
+}
+
 review(){
   local attempt reply verdict count tree previous=-1 stalled=0 phase=review signature
+  local seen=$scratch/seen issues=$scratch/issues
+  if [[ ${1:-} == custom-locks ]]; then
+    seen=$scratch/preflight-seen
+    issues=$scratch/preflight-issues
+    touch "$seen" "$issues"
+  fi
   for ((attempt=0; attempt<=limit; attempt++)); do
     candidate=$(git -C "$scratch/candidate" rev-parse HEAD)
     tree=$(git -C "$scratch/candidate" rev-parse 'HEAD^{tree}')
-    if grep -Fxq "$tree" "$scratch/seen"; then
+    if grep -Fxq "$tree" "$seen"; then
       die "Repeated candidate tree. Stopping repairs."
     fi
-    echo "$tree" >> "$scratch/seen"
-    local investigation=''
+    echo "$tree" >> "$seen"
+    local investigation=${1:-}
     if [[ $mode == merge && $parents == "$base $tip" && $attempt == 0 && -z $host_review ]]; then
       investigation=once
     fi
@@ -249,13 +294,13 @@ PROMPT
       # repairs. Two consecutive passes without progress require human review.
       event findings "$signature"
       if [[ $count -gt 0 && $previous -ge 0 && $count -ge $previous ]] ||
-         grep -Fxq "$signature" "$scratch/issues"; then
+         grep -Fxq "$signature" "$issues"; then
         stalled=$((stalled+1))
       else
         stalled=0
       fi
       [[ $stalled -lt 2 ]] || die "No progress after two repairs."
-      echo "$signature" >> "$scratch/issues"
+      echo "$signature" >> "$issues"
       previous=$count
       cp "$reply" "$scratch/findings"
       event repair "$((attempt+1))"
