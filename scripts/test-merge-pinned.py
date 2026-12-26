@@ -592,7 +592,8 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
             assert not host["pinned"](read, drift, tip)
     read("restore", "--source=" + post.decode().strip(), "--staged", "--worktree", "--", ".github/workflows",
          "deploy/helm", host["SOCKET_TEST"], *host["CHART_TESTS"], *host["INSTALLERS"])
-    read("restore", "--source=" + (host["CUSTOM"] if ported else reviewed),
+    # Simulate one alternate legal resolver outcome, even when custom is already ported.
+    read("restore", "--source=" + (tip if ported else reviewed),
          "--staged", "--worktree", "--", "install.sh")
     assert read("write-tree").decode().strip() != final
     test_input = host["RUNNER_TEST"]
