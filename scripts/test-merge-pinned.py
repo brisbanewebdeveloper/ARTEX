@@ -559,11 +559,9 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     apply()
     final = read("write-tree").decode().strip()
     pending = GUARD["protected_paths"](base, final)
-    if ported:
-        assert not any(map(host["fixed_control"], pending))
     assert len(pending) == (43 if ported else 45)
     assert set(filter(host["fixed_control"], pending)) == (set() if ported else {b"install.sh", b"update.sh"})
-    restored = set(filter(host["fixed_control"], initial)) - {b"install.sh", b"update.sh"}
+    restored = set(filter(host["fixed_control"], initial)) - set(filter(host["fixed_control"], pending))
     assert set(initial) - set(pending) == restored | {host["SOCKET_TEST"].encode()}
     held = ["deploy/helm", ".github/workflows", host["SOCKET_TEST"], *host["CHART_TESTS"]]
     assert read("ls-tree", "-rz", final, "--", *held) == read("ls-tree", "-rz", base, "--", *held)
