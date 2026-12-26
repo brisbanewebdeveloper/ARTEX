@@ -513,6 +513,8 @@ def runner_proof(read: Callable, base: str, tip: str) -> tuple[dict, bytes]:
     require(read("merge-base", REVIEWED_CUSTOM, base).strip() == REVIEWED_CUSTOM.encode())
     host = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))
     drift = read("diff", "--name-only", "-z", "--no-renames", REVIEWED_CUSTOM, base).split(b"\0")[:-1]
+    if host["exact_lock_update"](read, base, drift):
+        drift = [path for path in drift if os.fsdecode(path) not in host["LOCK_UPDATE"]]
     for raw in drift:
         name = os.fsdecode(raw)
         if name in host["INSTALLERS"]:

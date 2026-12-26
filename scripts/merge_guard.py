@@ -59,6 +59,290 @@ def supervise(args):
         os.close(lock)
 
 
+def retry_prefix(operation: str, inputs: bytes) -> Path:
+    """Bind the budget to trusted code, operation and immutable request inputs."""
+    digest = hashlib.sha256(Path(__file__).read_bytes())
+    digest.update(operation.encode("ascii") + b"\0" + inputs)
+    return Path(os.environ["MERGE_CHECKPOINT"]).parent / "merge-recovery" / digest.hexdigest()
+
+
+def reserve_attempt(operation: str, inputs: bytes, maximum: int = 3) -> int:
+    """Charge before dispatch. An interrupted operation consumes its slot."""
+    prefix = retry_prefix(operation, inputs)
+    directory = prefix.parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("Invalid retry directory")
+    stamp = prefix.name
+    for attempt in range(maximum):
+        path = directory / f"{stamp}.{attempt}"
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        except FileExistsError:
+            continue
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(stamp.encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        parent = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        return attempt
+    return maximum
+
+
+def finish_attempt(operation: str, inputs: bytes) -> None:
+    """Reset only after verified transport completion. Never restore a prior reply."""
+    prefix = retry_prefix(operation, inputs)
+    for attempt in range(3):
+        prefix.with_suffix(f".{attempt}").unlink(missing_ok=True)
+
+
+def read_git_pin(kind: str) -> int:
+    """Only local immutable-object reads qualify for transport recovery."""
+    refs = {"base": "HEAD", "main": "refs/heads/main", "fork": "refs/remotes/origin/main"}
+    ref = refs[kind]
+    scope = subprocess.check_output(["git", "symbolic-ref", "-q", "HEAD"], timeout=3)
+    operation = "git-read-" + kind
+    while True:
+        attempt = reserve_attempt(operation, scope)
+        if attempt == 3:
+            raise ValueError("Read budget exhausted")
+        try:
+            value = subprocess.check_output(["git", "--no-replace-objects", "rev-parse", "--verify", ref],
+                                            env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
+                                            stderr=subprocess.DEVNULL, timeout=3 * (attempt + 1))
+        except (OSError, subprocess.TimeoutExpired) as error:
+            if isinstance(error, OSError) and error.errno not in (errno.EAGAIN, errno.ETXTBSY):
+                finish_attempt(operation, scope)
+                raise
+            if attempt == 2:
+                raise
+            record("recovery-attempt", operation="git-read", ref=kind, attempt=attempt + 1,
+                   cause=type(error).__name__, delay=2 ** attempt)
+            time.sleep(2 ** attempt)
+            continue
+        except subprocess.CalledProcessError:
+            finish_attempt(operation, scope)
+            raise
+        if not re.fullmatch(rb"[0-9a-f]{40}\n", value):
+            raise ValueError("Invalid pin")
+        finish_attempt(operation, scope)
+        print(value.decode().strip())
+        return 0
+
+
+def request_review(output: Path, options: list[str]) -> int:
+    """Repeat a failed read only on positive transport evidence with no reply."""
+    prompt = sys.stdin.buffer.read()
+    worker = runpy.run_path(str(Path(__file__).with_name("merge_conflicts.py")))
+    probe = output.name == "ready"
+    command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+               "-c", 'model_reasoning_effort="xhigh"', "--sandbox", "read-only",
+               *options, "--output-last-message", str(output), "-"]
+    deadline = float(os.environ["MERGE_DEADLINE"])
+    operation = "probe" if probe else "review-request"
+    # Bind each budget to the input commits even when the prompt is constant.
+    scope = hashlib.sha256(prompt)
+    for event in Path(os.environ["MERGE_LOG"]).read_text().splitlines():
+        item = json.loads(event)
+        if item["event"] in ("base", "incoming", "stage"):
+            scope.update(item["value"].encode("ascii"))
+    if not probe:
+        # A remediation proposal must not be replayed against changed evidence.
+        for name in ("findings", "scanner.json"):
+            if Path(name).is_file():
+                scope.update(hashlib.sha256(Path(name).read_bytes()).digest())
+    while True:
+        attempt = reserve_attempt(operation, scope.digest())
+        if attempt >= 3:
+            record("failure", value="read-budget-exhausted")
+            return 1
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return 124
+        timeout = min(remaining, (60 if probe else 300) * (attempt + 1))
+        with Path("codex.log").open("wb") as log:
+            try:
+                status = subprocess.run(command, input=prompt, stdout=log, stderr=subprocess.STDOUT,
+                                        timeout=timeout).returncode
+            except subprocess.TimeoutExpired:
+                status = 124
+        if not status:
+            finish_attempt(operation, scope.digest())
+            return 0
+        partial = output.exists() and output.stat().st_size > 0
+        reason = worker["service_failure"](prompt, status == 124, partial)
+        plan = recovery_plan([dict(event="stage", value="preflight" if probe else "review"),
+                              dict(event="failure", value=reason)], status)
+        if (plan["operation"] != "repeat-read" or partial or attempt == 2
+                or time.monotonic() + 2 ** attempt + 1 >= deadline):
+            record("failure", value=reason)
+            if plan["operation"] != "repeat-read" or partial:
+                finish_attempt(operation, scope.digest())
+            return status
+        record("recovery-attempt", operation="probe" if probe else "review-request",
+               cause=reason, delay=2 ** attempt, attempt=attempt + 1)
+        time.sleep(2 ** attempt)
+
+
+def recovery_plan(events: list[dict], code: int) -> dict:
+    """Derive next steps from trusted events. A diagnosis cannot authorize a write."""
+    stage = "setup"
+    pending = ""
+    reason = "unknown"
+    pins = {}
+    attempts = []
+    for item in events:
+        kind = item["event"]
+        value = item.get("value", "")
+        if kind == "stage":
+            stage, reason = value, "unknown"
+        elif kind in ("base", "incoming", "approved", "applied", "pushed"):
+            pins[kind] = value
+            if kind in ("applied", "pushed"):
+                pending = ""
+        elif kind == "write":
+            pending = value if value in ("fork-sync", "main-fetch", "publish") else "integration"
+        elif kind == "verified":
+            pending = ""
+        elif kind == "failure":
+            reason = value
+        elif kind == "conflict-decision" and value not in ("patch-validated", "custom-preserved"):
+            reason = item.get("reason", value)
+        elif kind == "running":
+            reason = item["tool"]
+        elif kind == "scanners":
+            reason = "scanner-findings" if item["outstanding"] else "unknown"
+        elif kind == "preflight" and value in ("codex-auth", "github-auth", "scanner-cache"):
+            reason = value
+        elif kind == "check-failed" and reason in ("unknown", "scanner-cache"):
+            reason = item["stage"]
+        elif kind == "validation" and value not in ("json-normalized", "crlf-verified"):
+            reason = value
+        elif kind == "host-review-required":
+            reason = "host-review"
+        elif kind == "gitleaks" and item["result"] == "blocked":
+            reason = "credential-review"
+        elif kind == "codex" and item["effective"] == "BLOCK":
+            reason = "review-hold"
+        elif kind in ("scanner-retry", "recovery-attempt", "scanner-progress", "repair-result"):
+            attempts.append(item)
+    if not code:
+        return dict(stage=stage, category="verified", progress=pins, attempts=attempts)
+    transient = reason in ("resolver-transient", "resolver-timeout")
+    if code in (124, 130):
+        reason = "deadline" if code == 124 else "interrupted"
+    steps = {
+        "checkout": "Inspect git status --short --branch and pending Git operations. Preserve unrelated work.",
+        "recovery": "Inspect ./merge.sh --status and verify both pins and the private checkpoint.",
+        "preflight": "Run ./merge.sh --check-scanners and ./merge.sh --check-codex on the trusted host.",
+        "preview": "Verify both remote histories and fork ancestry before repeating the preview.",
+        "sync": "Compare fork and local main history and worktree registrations before proceeding.",
+        "incoming": "Inspect incoming findings and exact credential evidence before resuming.",
+        "merge": "Inspect merge ancestry and unsupported entries in the pinned inputs.",
+        "conflicts": "Inspect ./merge.sh --status and the refused or unresolved group before resuming.",
+        "validation": "Review the pinned delta for markers, whitespace, syntax and credential findings.",
+        "restore": "Verify saved parents and bundle integrity with ./merge.sh --status.",
+        "review": "Inspect blockers.json and the saved candidate. Resolve findings before approval.",
+        "repair": "Inspect the last verified checkpoint and the scoped correction. Recheck all gates.",
+        "final": "Inspect final evidence and resolve the hold before a fresh two-pass review.",
+        "integration": "Compare HEAD, status, reviewed parents and both main refs before continuing.",
+        "push": "Compare remote custom with the verified local commit before any publication.",
+    }
+    action = steps.get(stage, "Inspect the last verified stage and tool availability before retrying.")
+    if reason == "read-budget-exhausted":
+        action = "Inspect the previous transport attempts and verify CLI readiness on the trusted host."
+    elif reason.startswith("codex-") or reason == "missing-codex":
+        action = "Restore CLI access and verify ./merge.sh --check-codex."
+    elif reason == "github-auth":
+        action = "Verify gh auth status --active --hostname github.com before sync."
+    elif reason == "host-review":
+        action = "Inspect ./merge.sh --inspect-host and the nonwaivable controls in blockers.json."
+    if pending:
+        action = {
+            "fork-sync": "Compare fork main with upstream main before repeating the sync request.",
+            "main-fetch": "Compare local main and origin/main with fork main. Inspect worktree locks.",
+            "integration": "Compare HEAD and git status with both the reviewed commit and original base.",
+            "publish": "Compare git ls-remote origin refs/heads/custom with the applied commit before publishing again.",
+        }[pending]
+    operation = "stop"
+    if pending:
+        operation = "reconcile"
+    elif transient and stage in ("preflight", "review") and code != 130:
+        operation = "repeat-read"
+    return dict(stage=stage, category=reason, uncertain_write=pending or None, operation=operation,
+                action=action, progress=pins, attempts=attempts)
+
+
+def investigate_stop(plan: dict, events: list[dict]) -> None:
+    """Classify unknown worker stops with a constrained, advisory-only dependency vote."""
+    groups = {
+        "preview": ["transport", "ancestry"],
+        "preflight": ["scanner-runtime", "cache", "clone", "identity"],
+        "incoming": ["snapshot", "history", "static-policy"],
+        "merge": ["history", "index", "compatibility"],
+        "validation": ["syntax", "whitespace", "tracked-inputs"],
+        "restore": ["bundle", "pin-drift", "index"],
+        "integration": ["ref-movement", "dirty-index", "import"],
+    }
+    stage = plan["stage"]
+    if (plan["category"] != "unknown" or stage not in groups or plan["uncertain_write"]
+            or not any(e["event"] == "preflight" and e.get("value") == "codex-ready" for e in events)
+            or any(e["event"] in ("failure", "codex", "conflict-decision", "check-failed",
+                                  "host-review-required", "blocked", "scanner-investigation") for e in events)):
+        return
+    # No raw exception, refs, paths, stdout, finding text or candidate context.
+    observations = dict(stage=stage, verified_base="base" in plan["progress"],
+                        verified_incoming="incoming" in plan["progress"],
+                        snapshots=sum(e["event"] == "snapshot" for e in events),
+                        completed_scans=sum(e["event"] == "scanners" for e in events))
+    choices = {"cause": groups[stage], "dependency": ["tool", "policy", "git", "input", "environment"]}
+    prompt = b"""Read-only root cause investigation. No tools, commands, edits or approvals.
+Identify the likely failing prerequisite and related dependency from these redacted lifecycle facts.
+Return unknown for insufficient evidence. Select refuse to decline. Never propose changing a gate.
+""" + json.dumps(observations, sort_keys=True).encode("ascii")
+    worker = runpy.run_path(str(Path(__file__).with_name("merge_conflicts.py")))
+    verdict = worker["classify"](prompt, choices)
+    record("diagnosis", state="advisory" if verdict else "unresolved", evidence=observations,
+           hypothesis=verdict)
+
+
+def reconcile_write(plan: dict, events: list[dict]) -> None:
+    """Read back local refs under the checkout lock. Never repeat a mutation."""
+    operation = plan["uncertain_write"]
+    evidence = "unverified"
+
+    def resolve(ref: str) -> str:
+        result = subprocess.run(["git", "--no-replace-objects", "rev-parse", "--verify", ref],
+                                capture_output=True, timeout=3, env=dict(os.environ, GIT_NO_LAZY_FETCH="1"))
+        if result.returncode or not re.fullmatch(rb"[0-9a-f]{40}\n", result.stdout):
+            raise ValueError("Unreadable ref")
+        return result.stdout.decode().strip()
+
+    try:
+        if operation == "integration":
+            target = next(event["value"] for event in reversed(events) if event["event"] == "write")
+            current = resolve("refs/heads/custom")
+            if current == target:
+                evidence = "target-ref-observed"
+            elif current == plan["progress"].get("base"):
+                evidence = "original-ref-observed"
+            else:
+                evidence = "different-ref"
+        elif operation == "main-fetch":
+            evidence = ("local-refs-agree" if resolve("refs/heads/main") == resolve("refs/remotes/origin/main")
+                        else "local-refs-differ")
+        else:
+            evidence = "remote-verification-required"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    record("reconciliation", operation=operation, evidence=evidence)
+
+
 def run_worker(args: list[str], git_dir: str) -> int:
     # Keep the timer, cleanup and report outside the disposable clone.
     checkpoint = Path(git_dir) / "artex-merge.pause"
@@ -68,9 +352,14 @@ def run_worker(args: list[str], git_dir: str) -> int:
     os.close(fd)
     os.environ["MERGE_LOG"] = path
     print("Merge report", path, file=sys.stderr)
-    seconds = int(os.environ.get("MERGE_TIMEOUT_SECONDS", "3600"))
+    raw = os.environ.get("MERGE_TIMEOUT_SECONDS", "3600")
+    seconds = int(raw) if re.fullmatch("[0-9]{1,5}", raw) else 0
     if not 1 <= seconds <= 86400:
-        raise SystemExit("Timeout must be 1–86400 seconds")
+        record("failure", value="invalid-timeout")
+        record("complete", result="stopped", exit_code=2)
+        export_reports(path)
+        print("Timeout must be 1–86400 seconds", file=sys.stderr)
+        return 2
     record("start", timeout=seconds)
     def interrupted(*_):
         raise KeyboardInterrupt
@@ -78,8 +367,13 @@ def run_worker(args: list[str], git_dir: str) -> int:
     signal.signal(signal.SIGTERM, interrupted)
     with tempfile.TemporaryDirectory(prefix="artex-merge-") as scratch:
         env = dict(os.environ, MERGE_SCRATCH=str(Path(scratch).resolve()),
-                   MERGE_CHECKPOINT=str(checkpoint))
-        proc = subprocess.Popen(["bash", "-c", 'source ./merge.sh; main "$@"', "merge-worker", *args],
+                   MERGE_CHECKPOINT=str(checkpoint), MERGE_DEADLINE=str(time.monotonic() + seconds))
+        script = """set -E
+source ./merge.sh
+trap 'event implicit "$LINENO"' ERR
+main "$@"
+"""
+        proc = subprocess.Popen(["bash", "-c", script, "merge-worker", *args],
                                 env=env, start_new_session=True)
         try:
             code = proc.wait(timeout=seconds)
@@ -94,6 +388,13 @@ def run_worker(args: list[str], git_dir: str) -> int:
     if code and checkpoint.exists():
         record("checkpoint", value="paused")
         print("Private checkpoint retained. Inspect ./merge.sh --status before retrying.", file=sys.stderr)
+    if code:
+        events = [json.loads(line) for line in Path(path).read_text().splitlines()]
+        plan = recovery_plan(events, code)
+        if plan["operation"] == "reconcile":
+            reconcile_write(plan, events)
+        elif code > 0 and time.monotonic() + 90 < float(env["MERGE_DEADLINE"]):
+            investigate_stop(plan, events)
     record("complete", result="passed" if code == 0 else "stopped", exit_code=code)
     export_reports(path)
     return code
@@ -1091,16 +1392,29 @@ def investigate_scanner(base: str, tip: str, head: str, tree: str, binding: str,
             for tool, rule, location in rules}) != count:
         raise ReviewStop("Scanner inventory changed. Review the saved candidate.")
     options = {}
+    lock_targets = {}
+    for finding in findings:
+        if finding["tool"] != "osv":
+            continue
+        package = finding.get("affected")
+        location = finding["location"]
+        if package and location in ("candidate/" + package, "/work/candidate/" + package, package):
+            lock_targets.setdefault(package, []).append(("osv", finding["rule"], location))
     for raw, number in rules.items():
         tool, code, target = raw
         # Only the exact scan root or a repository-relative target is allowed.
         if tool == "trivy" and target in ("candidate/Dockerfile.runner", "/work/candidate/Dockerfile.runner"):
             target = "Dockerfile.runner"
         key = (tool, code, target)
-        if number == 1 and key in HOST["DEFENSES"] and HOST["defensive_delta"](git, base, tip, head, key):
+        if (tool != "osv" and number == 1 and key in HOST["DEFENSES"]
+                and HOST["defensive_delta"](git, base, tip, head, key)):
             if key in options:
                 raise ReviewStop("Duplicate scanner evidence. Inspect the saved candidate.")
-            options[key] = raw
+            options[key] = [raw]
+    for lock, targets in lock_targets.items():
+        key = ("osv", "exact-lock-rollback", lock)
+        if key in HOST["LOCK_ACTIONS"] and HOST["defensive_delta"](git, base, tip, head, key):
+            options[key] = targets
     if not options:
         record("scanner-investigation", binding=binding, state="manual", outstanding=count, eligible=[])
         raise ReviewStop("No exact scanner correction. Inspect outstanding findings in blockers.json.")
@@ -1108,7 +1422,8 @@ def investigate_scanner(base: str, tip: str, head: str, tree: str, binding: str,
     if any(f["tool"] not in ("trivy", "compose", "shellcheck", "osv") for f in findings):
         raise ReviewStop("Unsupported scanner group.")
     facts = dict(tools=dict(Counter(f["tool"] for f in findings)), eligible=[
-        HOST["DEFENSES"][key][3] for key in options], outstanding=count)
+        HOST["LOCK_ACTIONS"][key] if key in HOST["LOCK_ACTIONS"] else HOST["DEFENSES"][key][3]
+        for key in options], outstanding=count)
     identity = hashlib.sha256(json.dumps([binding, sorted(rules.items())]).encode()).hexdigest()
     checkpoint["save"](state, base, tip, head, investigation=identity)
     with state.open("rb") as saved:
@@ -1118,6 +1433,8 @@ def investigate_scanner(base: str, tip: str, head: str, tree: str, binding: str,
 Only exact regressions in otherwise byte-identical held inputs can be corrected.
 readonly-root means CP-007 on a dormant disconnected benchmark changed read_only true to false.
 runner-identity means DS-0002 on a runner image changed its final numeric non-root USER to root.
+rea-lock and web-lock mean an exact vulnerable lock rollback with unchanged consumers and overrides.
+The trusted custom replacement has reviewed registry integrity and all required transitive edges.
 Choose restore per listed defense only if unambiguous. Otherwise choose manual. Other findings stay open for human
 review. Never relax a hold or infer safety from scanner counts. Return unknown if uncertain
 or refuse to stop. Return structured JSON only. Redacted observations:
@@ -1150,7 +1467,8 @@ or refuse to stop. Return structured JSON only. Redacted observations:
             or any(Path("candidate", name).read_bytes() != verified for name, _, verified in deltas)):
         raise ReviewStop("Scanner correction changed unrelated inputs.")
     Path("before-scan.json").write_text(json.dumps(findings))
-    Path("defense.json").write_text(json.dumps(dict(before=head, tree=staged, targets=list(options.values()), count=count)))
+    targets = [target for group in options.values() for target in group]
+    Path("defense.json").write_text(json.dumps(dict(before=head, tree=staged, targets=targets, count=count)))
     record("scanner-investigation", binding=binding, evidence=identity, state="staged",
            before=tree, after=staged, actions=facts["eligible"])
     print("DEFENSE")
@@ -1173,6 +1491,86 @@ def check_progress(head: str, tree: str, count: int) -> None:
 
 def json_key(item: dict) -> str:
     return json.dumps(item, sort_keys=True)
+
+
+def preflight_locks(base: str, tree: str, paths: list[Path], count: int) -> None:
+    """Validate a reviewed npm correction in scratch. The source stays blocked."""
+    root = Path(__file__).resolve().parents[1]
+    if (os.environ.get("MERGE_SCRATCH") != str(Path.cwd()) or Path("candidate").is_symlink()
+            or Path("candidate/.git").is_symlink() or not Path("candidate/.git").is_dir()
+            or git("rev-parse", "HEAD").strip() != base.encode()
+            or git("write-tree").strip() != tree.encode()):
+        raise ReviewStop("Dependency verification requires a pinned private preflight.")
+    findings = json.loads(Path("scanner.json").read_bytes(), object_pairs_hook=unique_fields)
+    targets = {row["affected"] for row in findings if row.get("affected") in HOST["OLD_LOCKS"]
+               and row["tool"] == "osv" and row["location"] in (
+                   row["affected"], "candidate/" + row["affected"], "/work/candidate/" + row["affected"])}
+    if not targets:
+        return
+    updates = HOST["LOCK_UPDATE"]
+    prior = HOST["OLD_LOCKS"]
+    graph = set(targets)
+    if "sandbox/rea/package-lock.json" in graph:
+        graph.add("sandbox/rea/package.json")
+    replacements = {}
+    baseline = HOST["entries"](git, base)
+    expected = baseline.copy()
+    for name in sorted(set(updates) | {"web/package.json"}):
+        trusted = root / name
+        candidate = Path("candidate", name)
+        if (trusted.resolve() != trusted or not trusted.is_file() or candidate.resolve() != candidate.absolute()
+                or not candidate.is_file() or candidate.stat().st_nlink != 1 or candidate.stat().st_mode & 0o111):
+            raise ReviewStop("Unsafe dependency input.")
+        blob = trusted.read_bytes()
+        oid = hashlib.sha1(b"blob " + str(len(blob)).encode() + b"\0" + blob).hexdigest()
+        if name in updates and oid != updates[name]:
+            raise ReviewStop("Reviewed dependency replacement drifted.")
+        safe_entry = b"100644 blob " + oid.encode()
+        if baseline.get(name.encode()) == safe_entry:
+            continue
+        old_entry = git("ls-tree", HOST["CUSTOM"], "--", name).partition(b"\t")[0]
+        if (name not in graph or baseline.get(name.encode()) != old_entry
+                or not old_entry.startswith(b"100644 blob ")
+                or candidate.read_bytes() != git("cat-file", "blob", base + ":" + name)
+                or (name in prior and old_entry != b"100644 blob " + prior[name].encode())):
+            record("dependency-preview", state="unreviewed-graph")
+            return
+        expected[name.encode()] = safe_entry
+        replacements[name] = blob
+    if not targets <= replacements.keys():
+        return
+    worker = runpy.run_path(str(Path(__file__).with_name("merge_conflicts.py")))
+    facts = dict(actions=sorted({label for name, label in HOST["LOCK_PACKAGES"].values() if name in targets}),
+                 affected_locks=len(targets), outstanding=count)
+    prompt = b"""Read-only dependency root cause investigation. No tools, edits or approval.
+OSV found exact old npm inputs. rea-lock couples the transitive parsers and entity decoder
+to the parent overrides. web-lock has a single chart consumer with a compatible range.
+Only byte-pinned reviewed lock updates are available. Decide whether to rehearse each exact
+update in scratch or require manual review. No install or execution. Refuse if unsafe.
+""" + json.dumps(facts, sort_keys=True).encode("ascii")
+    choices = {action: ["rehearse", "manual"] for action in facts["actions"]}
+    if worker["classify"](prompt, choices) != {action: "rehearse" for action in choices}:
+        record("dependency-preview", state="held")
+        raise ReviewStop("Dependency preview declined or unresolved. Custom and fork held.")
+    if git("status", "--porcelain", "--untracked-files=all") or git("write-tree").strip() != tree.encode():
+        raise ReviewStop("Dependency rehearsal inputs changed.")
+    for name, contents in replacements.items():
+        Path("candidate", name).write_bytes(contents)
+        git("--literal-pathspecs", "add", "--", name)
+    proposed = git("write-tree").strip().decode()
+    if (HOST["entries"](git, proposed) != expected or git("diff", "--name-only", "-z")
+            or git("rev-parse", "HEAD").strip() != base.encode()):
+        raise ReviewStop("Unexpected dependency correction scope.")
+    remaining = scan_files(paths, "dependency-preview")
+    after = json.loads(Path("scanner.json").read_bytes(), object_pairs_hook=unique_fields)
+    if (remaining >= count or Counter(map(json_key, after)) - Counter(map(json_key, findings))
+            or any(f.get("affected") in targets for f in after) or git("write-tree").strip() != proposed.encode()
+            or git("diff", "--name-only", "-z")):
+        raise ReviewStop("Dependency rehearsal failed to prove progress. Custom remains blocked.")
+    record("dependency-preview", state="verified-scratch-only", before=tree, after=proposed,
+           remaining=remaining, actions=facts["actions"])
+    print("Verified dependency correction in scratch. Review the pinned manifest and lock update on custom "
+          "and rerun the complete preflight. Fork sync remains blocked.", file=sys.stderr)
 
 
 def scan(base: str, phase: str, tip: str = "", approval: str = "", investigate: str = "") -> None:
@@ -1245,6 +1643,8 @@ def scan(base: str, phase: str, tip: str = "", approval: str = "", investigate: 
                   file=sys.stderr)
     record("static-regression", result="passed")
     count = scan_files(paths, phase)
+    if phase == "preflight" and count:
+        preflight_locks(base, tree, paths, count)
     if phase == "recheck":
         check_progress(head, tree, count)
         return
@@ -1361,6 +1761,11 @@ def scan_files(paths, phase: str = "offline"):
             for vuln in array(package["vulnerabilities"]):
                 count += 1
                 add("osv", vuln["id"], "UNRATED", source["source"]["path"])
+                metadata = package.get("package")
+                if isinstance(metadata, dict) and metadata.get("ecosystem") == "npm":
+                    pair = (metadata.get("name"), metadata.get("version"))
+                    if all(isinstance(part, str) for part in pair) and pair in HOST["LOCK_PACKAGES"]:
+                        findings[-1]["affected"] = HOST["LOCK_PACKAGES"][pair][0]
     if bool(code) != bool(count):
         raise ValueError("Inconsistent OSV result")
 
@@ -1801,6 +2206,10 @@ def export_reports(path):
     directory.mkdir(mode=0o700)
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     queue = review_queue(events)
+    queue["recovery"] = recovery_plan(events, events[-1]["exit_code"])
+    for event in events:
+        if event["event"] in ("reconciliation", "diagnosis"):
+            queue["recovery"][event["event"]] = event
     (directory / "blockers.json").write_text(json.dumps(queue, indent=2) + "\n")
     groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review", "fixture-investigation",
                            "scanner-investigation", "scanner-progress"],
@@ -1817,6 +2226,7 @@ def export_reports(path):
     lines = ["# ARTEX merge review", "", "Result **" + events[-1]["result"] + "**", ""]
     if queue["reason"]:
         lines.append(f"- Stopped during {queue['stage'] or 'setup'} — {queue['reason']}")
+        lines.append("- " + queue["recovery"]["action"])
     if "unsaved_recheck" in queue:
         lines.append("- The last correction was not saved. Inspect the earlier checkpoint before restarting.")
     if queue["decisions"]:
@@ -1962,6 +2372,14 @@ if __name__ == "__main__":
             sys.exit(2)
     if task == "codex-check":
         sys.exit(codex_check(params[0], int(params[1])))
+    if task == "request":
+        sys.exit(request_review(Path(params[0]), params[1:]))
+    if task == "read-pin":
+        try:
+            sys.exit(read_git_pin(*params))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            record("failure", value="git-read-incomplete")
+            sys.exit("Unable to verify the requested local reference.")
     if task == "run":
         sys.exit(supervise(params))
     try:

@@ -10,7 +10,12 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "${BASH_SOURCE[0]}")"
-die(){ printf 'merge.sh: %s\n' "$*" >&2; exit 1; }
+die(){
+  # Only a source line can cross the worker boundary, never the diagnostic.
+  event stop "${BASH_LINENO[0]}"
+  printf 'merge.sh: %s\n' "$*" >&2
+  exit 1
+}
 
 require_clean_custom(){
   local status tracked
@@ -32,8 +37,8 @@ require_clean_custom(){
 }
 
 require_pinned_main(){
-  if [[ $(git rev-parse --verify refs/heads/main) != "$1" ||
-        $(git rev-parse --verify refs/remotes/origin/main) != "$1" ]]; then
+  if [[ $(python3 -I "$guard" read-pin main) != "$1" ||
+        $(python3 -I "$guard" read-pin fork) != "$1" ]]; then
     event failure main-moved
     die "$2"
   fi
@@ -113,7 +118,7 @@ main(){
   event stage checkout
   require_clean_custom "$resume"
   guard=$root/scripts/merge_guard.py
-  base=$(git rev-parse HEAD)
+  base=$(python3 -I "$guard" read-pin base)
   event base "$base"
   if [[ $resume != no ]]; then
     event stage recovery
@@ -219,6 +224,7 @@ main(){
 
     if [[ $resume == no ]]; then
       event stage sync
+      event write fork-sync
       # GitHub's Sync fork / Update branch operation. No force or local main push.
       echo "Syncing GitHub fork main before reviewing the custom merge."
       gh api --hostname github.com --method POST repos/brisbanewebdeveloper/ARTEX/merge-upstream -f branch=main ||
@@ -226,10 +232,13 @@ main(){
 
       # Fast-forward local main without switching away from custom. An explicit
       # branch refspec without '+' protects local commits from being discarded.
+      event write main-fetch
       git fetch --atomic --no-tags --no-recurse-submodules origin \
         refs/heads/main:refs/remotes/origin/main refs/heads/main:refs/heads/main ||
         die "Fork sync completed but local main could not fast-forward. Check worktrees and history."
-      tip=$(git rev-parse refs/heads/main)
+      tip=$(python3 -I "$guard" read-pin main)
+      require_pinned_main "$tip" "Main changed after sync."
+      event verified main-fetch
     fi
     git -C "$scratch/candidate" fetch --quiet --no-tags origin "$tip"
   fi
@@ -291,6 +300,7 @@ main(){
   require_clean_custom
   [[ $(git rev-parse HEAD) == "$base" ]] || die "custom changed during import."
   require_pinned_main "$tip" "Main changed during import."
+  event write "$candidate"
   git merge --ff-only --no-overwrite-ignore "$candidate"
   [[ $(git rev-parse HEAD) == "$candidate" ]] || die "Reviewed commit was not applied."
   event applied "$candidate"
@@ -298,6 +308,7 @@ main(){
   event checkpoint retired
   if [[ $push == yes ]]; then
     event stage push
+    event write publish
     git -c push.followTags=false push origin "$candidate:refs/heads/custom"
     event pushed "$candidate"
   fi

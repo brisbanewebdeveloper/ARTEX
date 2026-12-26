@@ -16,6 +16,115 @@ HOST = GUARD["HOST"]
 POLICY = GUARD["POLICY"]
 
 
+class RecoveryChecks(unittest.TestCase):
+    def test_verified_custom_rehearsal_holds_source_and_rejects_graph_drift(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        preflight = GUARD["preflight_locks"]
+        records = []
+        with tempfile.TemporaryDirectory() as work, chdir(work), patch.dict(os.environ, MERGE_SCRATCH=work):
+            repo = Path("candidate")
+            repo.mkdir()
+            read = GUARD["git"]
+            read("init", "-q", "--template=")
+            names = list(HOST["LOCK_UPDATE"]) + ["web/package.json"]
+            for name in names:
+                target = repo / name
+                target.parent.mkdir(exist_ok=True, parents=True)
+                target.write_bytes(subprocess.check_output(["git", "-C", root, "cat-file", "blob",
+                                                            HOST["CUSTOM"] + ":" + name]))
+            read("add", "--", *names)
+            read("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "before")
+            base = read("rev-parse", "HEAD").decode().strip()
+            tree = read("write-tree").decode().strip()
+            scanner = Path("scanner.json")
+            scanner.write_text(json.dumps([dict(tool="osv", rule="PRIVATE_CANARY", affected=name,
+                                                location="candidate/" + name) for name in HOST["OLD_LOCKS"]]))
+
+            def rerun(paths, phase):
+                self.assertEqual(phase, "dependency-preview")
+                self.assertTrue(HOST["exact_lock_update"](read, read("write-tree").decode().strip(),
+                                                         [name.encode() for name in names]))
+                scanner.write_text("[]")
+                return 0
+
+            def vote(prompt, choices):
+                self.assertNotIn(b"PRIVATE_CANARY", prompt)
+                return {key: "rehearse" for key in choices}
+
+            with patch.dict(preflight.__globals__, scan_files=rerun, record=lambda *args, **kw: records.append(kw)), \
+                    patch.dict(HOST, CUSTOM=base), patch("runpy.run_path", return_value={"classify": vote}):
+                preflight(base, tree, [repo / name for name in names], 2)
+                self.assertEqual(records[-1]["state"], "verified-scratch-only")
+                self.assertEqual(read("rev-parse", "HEAD").strip(), base.encode())
+                self.assertEqual(read("rev-parse", "HEAD^{tree}").strip(), tree.encode())
+                self.assertNotEqual(read("write-tree").strip(), tree.encode())
+
+    def test_interruption_charges_budget_and_changed_inputs_invalidate_it(self) -> None:
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, MERGE_CHECKPOINT=work + "/pause"):
+            reserve, done = GUARD["reserve_attempt"], GUARD["finish_attempt"]
+            for operation in ("probe", "review-request", "git-read-base"):
+                self.assertEqual([reserve(operation, b"same") for _ in range(5)], [0, 1, 2, 3, 3])
+                self.assertEqual(reserve(operation, b"changed"), 0)
+                done(operation, b"same")
+                self.assertEqual(reserve(operation, b"same"), 0)
+
+    def test_local_git_pin_recovers_only_for_positive_launch_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, MERGE_CHECKPOINT=work + "/pause",
+                                                                MERGE_LOG=work + "/events"), \
+                patch("time.sleep"), patch("subprocess.check_output") as read, redirect_stdout(StringIO()) as result:
+            read.side_effect = [b"refs/heads/custom", BlockingIOError(11, "busy"),
+                                subprocess.TimeoutExpired("git", 3), b"f" * 40 + b"\n"]
+            self.assertEqual(GUARD["read_git_pin"]("base"), 0)
+            self.assertEqual(result.getvalue(), "f" * 40 + "\n")
+            read.side_effect = [b"refs/heads/custom", PermissionError("PRIVATE_CANARY")]
+            with self.assertRaises(PermissionError):
+                GUARD["read_git_pin"]("base")
+            self.assertEqual(read.call_count, 6)
+            self.assertNotIn("PRIVATE_CANARY", Path(work, "events").read_text())
+
+    def test_diagnosis_is_enumerated_redacted_and_skips_refusals(self) -> None:
+        plan = GUARD["recovery_plan"]
+        events = [dict(event="preflight", value="codex-ready"), dict(event="stage", value="merge"),
+                  dict(event="implicit", value="PRIVATE_CANARY")]
+        with patch("subprocess.run") as cli, patch.dict(GUARD["investigate_stop"].__globals__, record=lambda *_a, **_kw: None):
+            cli.return_value.returncode = 1
+            GUARD["investigate_stop"](plan(events, 1), events)
+            self.assertEqual(cli.call_count, 1)
+            self.assertNotIn(b"PRIVATE_CANARY", cli.call_args.kwargs["input"])
+            self.assertIn("read-only", cli.call_args.args[0])
+            self.assertEqual(list(cli.call_args.kwargs["env"].keys() - {"HOME", "PATH", "CODEX_HOME"}), [])
+            refused = events + [dict(event="failure", value="resolver-denied")]
+            GUARD["investigate_stop"](plan(refused, 1), refused)
+            self.assertEqual(cli.call_count, 1)
+
+    def test_lock_update_requires_the_complete_reviewed_set(self) -> None:
+        locks = HOST["LOCK_UPDATE"]
+        records = {name: f"100644 blob {oid}\t{name}\n".encode() for name, oid in locks.items()}
+        changed = [name.encode() for name in locks]
+        verify = HOST["exact_lock_update"]
+        self.assertTrue(verify(lambda *args: records[args[-1]], "base", changed))
+        for name in locks:
+            for wrong in (b"", records[name].replace(b"100644", b"100755"), b"100644 blob unknown"):
+                inputs = {**records, name: wrong}
+                self.assertFalse(verify(lambda *args: inputs[args[-1]], "base", changed))
+
+    def test_write_uncertainty_overrides_a_retryable_failure(self) -> None:
+        plan = GUARD["recovery_plan"]
+        failure = dict(event="failure", value="resolver-transient")
+        for stage in ("checkout", "preflight", "preview", "sync", "recovery", "merge", "conflicts",
+                      "incoming", "validation", "restore", "review", "repair", "final", "integration",
+                      "push", "unknown"):
+            with self.subTest(stage=stage):
+                events = [dict(event="stage", value=stage), failure]
+                result = plan(events, 1)
+                self.assertEqual(result["operation"], "repeat-read" if stage in ("preflight", "review") else "stop")
+                self.assertTrue(result["action"])
+                for write in ("fork-sync", "main-fetch", "a" * 40, "publish"):
+                    blocked = plan([*events, dict(event="write", value=write)], 124)
+                    self.assertEqual(blocked["operation"], "reconcile")
+                    self.assertEqual(blocked["category"], "deadline")
+
+
 class ComposeChecks(unittest.TestCase):
     def test_unknown_file_service_and_engine_access_are_independent(self) -> None:
         files = [Path("candidate", name) for name in POLICY["FILES"]]

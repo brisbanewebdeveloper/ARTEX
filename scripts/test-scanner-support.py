@@ -173,6 +173,21 @@ class SupportTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", str(err.exception))
         self.assertEqual(path.read_bytes(), original)
 
+    def test_transient_cache_recovery_and_policy_stop(self):
+        retry = support["recover_cache"]
+        for fault, expected in ((TimeoutError(), 3), (PermissionError(), 1), (ValueError(), 1)):
+            with self.subTest(error=type(fault).__name__), patch("time.sleep") as sleep, \
+                    patch.dict(retry.__globals__, refresh=Mock(side_effect=[fault, fault, None]),
+                               database=Mock()) as context:
+                if expected == 1:
+                    with self.assertRaises(type(fault)):
+                        retry("npm", Mock())
+                else:
+                    retry("npm", Mock())
+                self.assertEqual(context["refresh"].call_count, expected)
+                self.assertEqual(context["database"].call_count, int(expected == 3))
+                self.assertEqual(sleep.call_count, expected - 1)
+
     def test_missing_policy(self):
         (database("trivy") / "metadata.json").unlink()
         with patch.dict(prepare.__globals__, {"executable": lambda _: "/bin/trivy"}), \

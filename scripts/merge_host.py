@@ -12,11 +12,39 @@ MAIN = "c3f4b554beed7679a46a202ab5ad573e5c8fdc35"
 CUSTOM_TREE = "d07cd74f7267d0806e21a54a1e86a82344c17539"
 MAIN_TREE = "89792d7107f8fc24fb57897e7750e4c9be2034be"
 CONTROLS = {
+    "scripts/test-merge-dependencies.py",
+    "scripts/test-scanner-support.py",
     "merge.sh", "scripts/merge_guard.py", "scripts/merge_review.sh", "scripts/merge_host.py",
     "scripts/test-merge.sh", "scripts/test-merge-pinned.py", "scripts/test-merge-host.py",
     "scripts/test-merge-recovery.py", "scripts/scanner_support.py", "docs/merge-review.md",
     "docs/host-security-review.md", "scripts/merge_checkpoint.py", "scripts/merge_conflicts.py",
 }
+# Only these three regular blobs may vary together from the reviewed custom
+# parent. This is input provenance, never approval of a proposed merge tree.
+LOCK_UPDATE = {
+    "sandbox/rea/package-lock.json": "89904a5dfcd22eaf0bacff735a7c3ca829b35bb0",
+    "sandbox/rea/package.json": "549badbef9b626b34c7c2477eab18f3715ca6e89",
+    "web/package-lock.json": "b86b25f3df5190abea2427b41e4cda43835f9de8",
+}
+OLD_LOCKS = {
+    "sandbox/rea/package-lock.json": "4397d461158a8bd80edf9ccb014ebce84ed76f76",
+    "web/package-lock.json": "1775aee3d8924286529b5c79d18f126611f7d737",
+}
+LOCK_PACKAGES = {
+    ("parse5", "8.0.1"): ("sandbox/rea/package-lock.json", "rea-lock"),
+    ("plist", "5.0.0"): ("sandbox/rea/package-lock.json", "rea-lock"),
+    ("es-toolkit", "1.49.0"): ("web/package-lock.json", "web-lock"),
+}
+
+
+def exact_lock_update(read: Callable, base: str, changed: list[bytes]) -> bool:
+    """Reject partial, executable, substituted or nested dependency changes."""
+    if not set(LOCK_UPDATE).intersection(map(os.fsdecode, changed)):
+        return False
+    return all(read("ls-tree", base, "--", name) == f"100644 blob {oid}\t{name}\n".encode()
+               for name, oid in LOCK_UPDATE.items())
+
+
 JEPA = "docker-compose.jepa.yml"
 ORB = "docker-compose.orbstack.yml"
 DENIED = (JEPA, ORB)
@@ -83,6 +111,8 @@ def trusted_custom(read: Callable, base: str, *, note: bool = False) -> bool:
         # Only non-consumer notes and a separately reviewed runner test correction
         # are independent of these holds. The editorial proof keeps every consumer.
         if not note:
+            if exact_lock_update(read, base, changed):
+                changed = [p for p in changed if os.fsdecode(p) not in LOCK_UPDATE]
             for script in INSTALLERS:
                 if script.encode() in changed:
                     if read("ls-tree", base, "--", script).split(b"\t")[0] != token_port(read, script)[0]:
@@ -165,12 +195,30 @@ DEFENSES = {
     ("trivy", "DS-0002", "Dockerfile.runner"):
         ("Dockerfile.runner", b"USER 10003:10003\n", b"USER root\n", "runner-identity"),
 }
+LOCK_ACTIONS = {("osv", "exact-lock-rollback", lock): label for lock, label in LOCK_PACKAGES.values()}
 
 
 def defensive_delta(read: Callable, base: str, tip: str, head: str, rule: tuple[str, str, str]) -> tuple | None:
     """Prove the complete before and after images, including modes, before modifying scratch."""
-    if rule not in DEFENSES or not pinned(read, base, tip):
+    if (rule not in DEFENSES and rule not in LOCK_ACTIONS) or not pinned(read, base, tip):
         return None
+    if rule in LOCK_ACTIONS:
+        # A complete pinned rollback is the only dependency correction. Require
+        # both manifests to retain the exact graph consumers and overrides.
+        name = rule[2]
+        if not exact_lock_update(read, base, [name.encode()]):
+            return None
+        for manifest in ("web/package.json", "sandbox/rea/package.json"):
+            if read("ls-tree", base, "--", manifest) != read("ls-tree", head, "--", manifest):
+                return None
+        damaged = read("ls-tree", head, "--", name)
+        if damaged != f"100644 blob {OLD_LOCKS[name]}\t{name}\n".encode():
+            return None
+        path = Path("candidate", name)
+        if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_nlink != 1
+                or path.stat().st_mode & 0o111 or path.read_bytes() != read("cat-file", "blob", head + ":" + name)):
+            return None
+        return name, LOCK_ACTIONS[rule], read("cat-file", "blob", base + ":" + name)
     name, safe, unsafe, action = DEFENSES[rule]
     trusted = read("ls-tree", CUSTOM, "--", name)
     if (not trusted.startswith(b"100644 blob ") or read("ls-tree", base, "--", name) != trusted

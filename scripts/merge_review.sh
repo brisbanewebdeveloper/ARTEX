@@ -9,8 +9,7 @@ ask_codex(){
   shift
   (
     cd "$scratch" || exit 1
-    codex exec --ephemeral --ignore-user-config --skip-git-repo-check \
-      -c 'model_reasoning_effort="xhigh"' --sandbox read-only "$@" --output-last-message "$output" - >"$scratch/codex.log" 2>&1
+    python3 -I "$guard" request "$output" "$@"
   )
 }
 
@@ -19,6 +18,7 @@ check_codex(){
   event preflight codex-auth
   command -v codex >/dev/null || { event failure missing-codex; die "Missing required tool codex"; }
   ask_codex "$scratch/ready" <<< 'Reply exactly READY without using tools.' || status=$?
+  if [[ $status == 124 ]]; then exit 124; fi
   python3 -I "$guard" codex-check "$scratch" "$status" || exit 1
   event preflight codex-ready
 }

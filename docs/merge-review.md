@@ -160,6 +160,48 @@ on disposable copies before any migration to named volumes. No data is moved
 by the checks. Require clean scans and independent security and compatibility
 tests inside a dedicated guest before a reviewed change lifts the hold.
 
+## Recovery evidence and limits
+
+Open the private review summary printed by the supervisor. The recovery entry
+in the adjacent JSON report records the last stage, verified pins, outstanding
+write, attempts and next action. An implicit shell failure records its source
+line only. A timeout or interruption takes priority over earlier symptoms.
+Check the private checkpoint separately using `./merge.sh --status`. Reports
+are diagnostic history. A new invocation verifies the pinned inputs and reruns
+the required checks before accepting any saved work.
+
+An isolated scanner launch and a managed cache transfer have independent retry
+budgets. The cache helper retries only a timeout, reset or truncated transport,
+then validates the refreshed database. Offline mode still prohibits refresh.
+The read-only CLI probe and static reviews can retry a verified transient
+failure twice with one and two seconds of backoff. Their initial time limits
+are 60 and 300 seconds respectively and grow within the overall deadline.
+Refusal, partial replies, unsupported diagnostics and changed evidence stop
+recovery. An optional read-only CLI investigation of an unclassified failure
+receives only stage identifiers, pin-presence flags and counts. Its structured
+response is advisory. It has no authority to apply a patch or approve a gate.
+
+After an uncertain sync, fetch, integration or publication, compare the refs
+listed in the report before proceeding. The supervisor reads back local refs
+under its checkout lock. Matching refs alone cannot verify a clean index,
+remote publication or completion of every step. The supervisor never repeats
+a write to determine whether it succeeded.
+
+The reviewed dependency input consists of the exact REA manifest and both
+lockfiles. The runner and held-control proofs check their regular-file modes
+and complete blob identities together. In a pinned, saved merge, OSV evidence
+for a reviewed package at its old version can identify an exact lock rollback.
+Both consumers must retain the custom manifests. A read-only investigation
+may veto restoration. Only the reviewed bytes can enter the disposable index.
+The full tree, parent list, target disappearance and strict scanner progress
+must verify before a new checkpoint replaces the old one. Any other graph
+change requires independent review. All host and publication holds apply.
+
+Run `python3 -IB scripts/test-merge-dependencies.py` for the consumer graph.
+An optional directory containing one public registry archive per changed
+package, named `PACKAGE.tgz`, adds SHA-512 and embedded manifest checks.
+The test reads package metadata without extracting files or running scripts.
+
 ## Offline development checks
 
 From the trusted checkout run `python3 -I scripts/merge_guard.py offline`

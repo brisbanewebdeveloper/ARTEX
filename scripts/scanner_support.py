@@ -152,6 +152,27 @@ def refresh(name):
             source.replace(target)
 
 
+def recover_cache(name: str, record) -> None:
+    """Retry signed-off database sources only for transient read failures."""
+    for attempt in range(3):
+        try:
+            refresh(name)
+            database(name)
+            return
+        except (TimeoutError, ConnectionResetError, http.client.IncompleteRead,
+                urllib.error.URLError) as error:
+            cause = getattr(error, "reason", error)
+            if (not isinstance(cause, (TimeoutError, ConnectionResetError, http.client.IncompleteRead))
+                    or attempt == 2):
+                raise
+            delay = 2 ** attempt
+            if time.monotonic() + delay + 1 >= float(os.environ.get("MERGE_DEADLINE", "inf")):
+                raise
+            record("recovery-attempt", operation="cache-refresh", database=name,
+                   cause=type(cause).__name__, delay=delay, attempt=attempt + 1)
+            time.sleep(delay)
+
+
 def prepare(record, online):
     dependencies()
     if any(not path.is_absolute() for key in (*ECOSYSTEMS, "trivy") for path in locations(key)):
@@ -166,8 +187,7 @@ def prepare(record, online):
             print(f"Refreshing missing, invalid or stale {name} cache.", file=sys.stderr)
             record("preflight", value="refresh-" + name)
             try:
-                refresh(name)
-                database(name)
+                recover_cache(name, record)
             except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile,
                     subprocess.SubprocessError, http.client.HTTPException) as exc:
                 service = "Trivy checks registry" if name == "trivy" else "storage.googleapis.com"

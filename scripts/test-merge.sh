@@ -103,6 +103,7 @@ python3 -I scripts/test-merge-secrets.py
 python3 -IB scripts/test-merge-crlf.py
 python3 -IB scripts/test-merge-recovery.py
 python3 -IB scripts/test-merge-host.py
+python3 -IB scripts/test-merge-dependencies.py
 cp merge.sh scripts/merge_guard.py scripts/merge_conflicts.py scripts/merge_fixtures.py \
   scripts/merge_checkpoint.py scripts/merge_host.py scripts/scanner_support.py scripts/compose_policy.py \
   scripts/check-host-mounts.py "$temp"
@@ -224,6 +225,25 @@ cat > codex <<'MOCK'
 set -eu
 [[ $* == *"--sandbox read-only"* ]]
 prompt=$(cat)
+if [[ ${RESULT:-} == outages || ${RESULT:-} == refusal_outage ]]; then
+  original_args=("$@")
+  while [[ $1 != --output-last-message ]]; do shift; done
+  case "$prompt" in
+    'Reply exactly READY'*) step=probe ;;
+    'Perform a fresh'*) step=review ;;
+    *) exit 4 ;;
+  esac
+  echo "$step" >> "$TMPDIR/recovery.calls"
+  if [[ $RESULT == refusal_outage ]]; then
+    echo '403 forbidden, connection reset PRIVATE_CANARY' >&2
+    exit 1
+  fi
+  if [[ ! -s $2 && $(grep -c "^$step$" "$TMPDIR/recovery.calls") == 1 ]]; then
+    echo 'connection reset PRIVATE_CANARY' >&2
+    exit 1
+  fi
+  set -- "${original_args[@]}"
+fi
 if [[ $prompt == 'Investigate redacted Gitleaks findings.'* ]]; then
   [[ -z ${MERGE_LOG-} && ! -e candidate && ! -e .git && $prompt != *CANARY* ]]
   echo investigate >> "$(dirname "$0")/calls"
@@ -471,6 +491,12 @@ for failure in auth_fail network model options storage limit access command outp
   grep -Fq "failure — codex-$code" "$summary"
   if grep -rFq PRIVATE_CANARY ../log .git/merge-reports; then exit 1; fi
 done
+test "$before" = "$(git show-ref)"
+RESULT=outages ./merge.sh --audit-only >../recovery.log 2>&1 || { cat ../recovery.log; exit 1; }
+test "$(cat ../recovery.calls)" = $'probe\nprobe\nreview\nreview\nreview'
+if RESULT=refusal_outage ./merge.sh --audit-only >>../recovery.log 2>&1; then exit 1; fi
+test "$(wc -l < ../recovery.calls)" = 6
+if grep -rFq PRIVATE_CANARY ../recovery.log .git/merge-reports; then exit 1; fi
 test "$before" = "$(git show-ref)"
 test "$(remote main)" = "$original"
 test "$(remote custom)" = "$base"
