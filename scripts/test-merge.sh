@@ -225,12 +225,14 @@ cat > codex <<'MOCK'
 set -eu
 [[ $* == *"--sandbox read-only"* ]]
 prompt=$(cat)
-if [[ ${RESULT:-} == outages || ${RESULT:-} == refusal_outage ]]; then
+if [[ ${RESULT:-} == outages || ${RESULT:-} == refusal_outage || ${COMBINED_RECOVERY:-} == yes ]]; then
   original_args=("$@")
   while [[ $1 != --output-last-message ]]; do shift; done
   case "$prompt" in
     'Reply exactly READY'*) step=probe ;;
     'Perform a fresh'*) step=review ;;
+    'Task: conflicts'*) step=resolver ;;
+    'Task: remediation'*) step=repair ;;
     *) exit 4 ;;
   esac
   echo "$step" >> "$TMPDIR/recovery.calls"
@@ -238,7 +240,8 @@ if [[ ${RESULT:-} == outages || ${RESULT:-} == refusal_outage ]]; then
     echo '403 forbidden, connection reset PRIVATE_CANARY' >&2
     exit 1
   fi
-  if [[ ! -s $2 && $(grep -c "^$step$" "$TMPDIR/recovery.calls") == 1 ]]; then
+  if [[ $step == probe || $step == review ]] && [[ ! -s $2 && $(grep -c "^$step$" "$TMPDIR/recovery.calls") == 1 ]]; then
+    if [[ $step == review && ${COMBINED_RECOVERY:-} == yes ]]; then exit 0; fi
     echo 'connection reset PRIVATE_CANARY' >&2
     exit 1
   fi
@@ -935,7 +938,29 @@ test "$(grep -c '^Task: conflicts' ../calls)" = 2
 test "$(grep -c '^Task: remediation' ../calls)" = 1
 test ! -e "$state"
 : > ../calls
-RESULT=twice ./merge.sh >../log 2>&1 || { cat ../log; exit 1; }
+: > ../recovery.calls
+RESULT=twice COMBINED_RECOVERY=yes ./merge.sh >../log 2>&1 || { cat ../log ../recovery.calls; exit 1; }
+test "$(cat ../recovery.calls)" = $'probe\nprobe\nresolver\nreview\nreview\nrepair\nreview\nrepair\nreview\nreview' ||
+  { cat ../recovery.calls; exit 1; }
+report=$(sed -n 's/^Merge report //p' ../log)
+python3 -IB - "$report" "$(git rev-parse HEAD)" <<'RECOVERED'
+import json, sys
+from pathlib import Path
+events = [json.loads(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+attempts = [row for row in events if row["event"] == "recovery-attempt"]
+assert [(x["operation"], x["cause"], x["attempt"]) for x in attempts] == [
+    ("probe", "resolver-transient", 1), ("review-request", "resolver-empty", 1)]
+assert [e["value"] for e in events if e["event"] == "approved"] == [sys.argv[2], sys.argv[2]]
+assert [e["value"] for e in events if e["event"] == "applied"] == [sys.argv[2]]
+assert not any(e["event"] == "pushed" for e in events)
+assert [e["value"] for e in events if e["event"] == "phase"] == ["review", "review", "review", "final"]
+assert sum(e["event"] == "scanners" for e in events) >= 5
+assert [e["value"] for e in events if e["event"] == "repair"] == ["1", "2"]
+assert [e["effective"] for e in events if e["event"] == "codex"] == ["FIX", "FIX", "APPROVE", "APPROVE"]
+assert not [e for e in events if e["event"] == "host-confirmed"]
+assert events[-1]["result"] == "passed"
+RECOVERED
+if grep -rFq PRIVATE_CANARY ../log .git/merge-reports; then exit 1; fi
 test "$(grep -c '^Perform a fresh' ../calls)" = 4
 test "$(grep -c '^Task: conflicts' ../calls)" = 1
 test "$(grep -c '^Task: remediation' ../calls)" = 2

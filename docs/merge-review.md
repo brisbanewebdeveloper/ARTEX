@@ -176,6 +176,10 @@ then validates the refreshed database. Offline mode still prohibits refresh.
 The read-only CLI probe and static reviews can retry a verified transient
 failure twice with one and two seconds of backoff. Their initial time limits
 are 60 and 300 seconds respectively and grow within the overall deadline.
+An exit of zero with a completely empty response and empty diagnostic log
+also qualifies for these bounded reads. One byte of content, including a
+truncated verdict or whitespace, disqualifies this recovery. Both attempts
+and the final structured answer still pass through the original gates.
 Refusal, partial replies, unsupported diagnostics and changed evidence stop
 recovery. An optional read-only CLI investigation of an unclassified failure
 receives only stage identifiers, pin-presence flags and counts. Its structured
@@ -229,6 +233,21 @@ Run `python3 -IB scripts/test-merge-dependencies.py` for the consumer graph.
 An optional directory containing one public registry archive per changed
 package, named `PACKAGE.tgz`, adds SHA-512 and embedded manifest checks.
 The test reads package metadata without extracting files or running scripts.
+
+### Failure and exit coverage
+
+The supervisor distinguishes explicit holds from implicit command exits,
+invalid input, missing or inaccessible programs, deadlines, interruptions and
+signals. The first source line is retained when Bash reports it. The stage
+inventory in `scripts/test-merge-host.py` checks every declared worker stage
+and standalone mode. A new stage needs a specific action in the recovery plan
+and an inventory entry. An unclassified exit stops automatically.
+
+The local rehearsal injects an unavailable probe, conflict, silent review
+transport and two successive repairs in one invocation. It checks the attempt
+order, fresh scans, two approvals for the same result, both parents, a clean
+checkout and unchanged remote custom. Separate controls hold refusal,
+ambiguous evidence, malformed verdicts and incomplete output.
 
 ## Offline development checks
 

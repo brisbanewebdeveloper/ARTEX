@@ -9,6 +9,13 @@ ask_codex(){
   shift
   (
     cd "$scratch" || exit 1
+    # A pinned rehearsal may source the helpers without starting a supervisor.
+    # Keep its ledger and event trail inside the private fixture directory.
+    export MERGE_CHECKPOINT=${MERGE_CHECKPOINT:-$PWD/fixture.pause}
+    if [[ -z ${MERGE_LOG:-} ]]; then
+      MERGE_LOG=$(mktemp "$PWD/fixture.events.XXXXXXXX")
+      export MERGE_LOG
+    fi
     python3 -I "$guard" request "$output" "$@"
   )
 }

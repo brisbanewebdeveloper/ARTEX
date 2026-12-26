@@ -4,6 +4,7 @@ from io import StringIO
 import json
 import os
 import pty
+import re
 from pathlib import Path
 import runpy
 import subprocess
@@ -18,6 +19,97 @@ POLICY = GUARD["POLICY"]
 
 
 class RecoveryChecks(unittest.TestCase):
+    def test_fatal_exit_inventory_covers_all_worker_stages_and_both_review_passes(self) -> None:
+        """Any new Bash stage must acquire an explicit recovery action and fixture."""
+        root = Path(__file__).resolve().parents[1]
+        sources = "\n".join((root / path).read_text() for path in ("merge.sh", "scripts/merge_review.sh"))
+        stages = set(re.findall(r'\bevent stage (\S+)', sources))
+        self.assertIn('"$phase"', stages)
+        stages.remove('"$phase"')
+        phases = re.findall(r"for phase in ([a-z ]+); do", sources)
+        self.assertEqual(phases, ["review final"])
+        stages.update(phases[0].split())
+        self.assertEqual(stages, {"checkout", "recovery", "preflight", "preview", "sync", "incoming",
+                                  "restore", "merge", "conflicts", "validation", "review", "final",
+                                  "repair", "integration", "push"})
+        modes = set(re.findall(r'\bevent mode ([a-z-]+)', sources))
+        self.assertEqual(modes, {"inspect-host", "check-scanners", "check-codex"})
+        plan = GUARD["recovery_plan"]
+        fallback = plan([], 1)["action"]
+        for stage in sorted(stages | modes):
+            entry = dict(event="mode" if stage in modes else "stage", value=stage)
+            for origin in ("stop", "implicit"):
+                events = [entry, dict(event=origin, value="42"), dict(event="implicit", value="PRIVATE_CANARY")]
+                for status, reason in ((1, "explicit-hold" if origin == "stop" else "unknown"),
+                                       (2, "invalid-input"), (124, "deadline"), (126, "execution-denied"),
+                                       (127, "missing-command"), (130, "interrupted"), (-9, "signal"), (143, "signal")):
+                    with self.subTest(stage=stage, status=status, origin=origin):
+                        result = plan(events, status)
+                        self.assertEqual(result["stage"], stage)
+                        self.assertNotEqual(result["action"], fallback)
+                        self.assertEqual(result["category"], reason)
+                        self.assertEqual(result["operation"], "stop")
+                        self.assertEqual(result["exit"], dict(origin=origin, line=42, status=status))
+                        self.assertNotIn("PRIVATE_CANARY", json.dumps(result))
+            verified = plan([entry, dict(event="implicit", value="22")], 0)
+            self.assertEqual(verified["category"], "verified")
+
+    def test_success_without_transport_content_cannot_override_a_hold_or_partial_reply(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as work, chdir(work), \
+                patch.dict(os.environ, MERGE_SCRATCH=work, MERGE_LOG=work + "/events",
+                           MERGE_CHECKPOINT=work + "/state", MERGE_DEADLINE="999999999999"), \
+                patch("time.sleep"), patch("subprocess.run") as cli:
+            Path("events").touch()
+            prompt = b"Return a structured verdict. Never execute candidate code."
+            for log, answer in ((b"BLOCK", b""), (b"refused, connection reset", b""),
+                                (b"permission denied", b""), (b"policy violation", b""),
+                                (b"", b'{"decision":"BLOCK"}'), (b"", b"not-json"),
+                                (b"connection reset", b'{"decision":"B'), (b"", b" \t\n")):
+                with self.subTest(log=log, answer=answer):
+                    target = Path("reply")
+                    target.write_bytes(b"")
+                    cli.reset_mock()
+
+                    def request(command, **kwargs):
+                        self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
+                        kwargs["stdout"].write(log)
+                        target.write_bytes(answer)
+                        return subprocess.CompletedProcess(command, 0)
+
+                    cli.side_effect = request
+                    with patch("sys.stdin") as incoming:
+                        incoming.buffer.read.return_value = prompt
+                        GUARD["request_review"](target, [])
+                    self.assertEqual(cli.call_count, 1)
+                    self.assertEqual(target.read_bytes(), answer)
+
+    def test_sourced_review_helper_supplies_private_defaults_without_a_supervisor(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as work:
+            cli = Path(work, "codex")
+            cli.write_text("""#!/bin/bash
+set -eu
+while [[ $1 != --output-last-message ]]; do shift; done
+cat >/dev/null
+printf 'READY\\n' > "$2"
+""")
+            cli.chmod(0o700)
+            script = """
+set -eu
+umask 077
+scratch=$PWD guard=$1/scripts/merge_guard.py
+source "$1/scripts/merge_review.sh"
+ask_codex "$scratch/ready" <<< "Reply exactly READY without using tools."
+"""
+            result = subprocess.run(["bash", "-c", script, "rehearsal", root], cwd=work, capture_output=True,
+                                    timeout=10, env={"PATH": work + ":/usr/bin:/bin"})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(work, "ready").read_bytes(), b"READY\n")
+            private, = Path(work).glob("fixture.events.*")
+            self.assertEqual(private.stat().st_mode & 0o077, 0)
+            self.assertTrue(Path(work, "merge-recovery").is_dir())
+
     def test_verified_custom_rehearsal_holds_source_and_rejects_graph_drift(self) -> None:
         root = Path(__file__).resolve().parents[1]
         preflight = GUARD["preflight_locks"]

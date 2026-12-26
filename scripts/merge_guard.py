@@ -187,7 +187,7 @@ def request_review(output: Path, options: list[str]) -> int:
     command = ["codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
                "-c", 'model_reasoning_effort="xhigh"', "--sandbox", "read-only",
                *options, "--output-last-message", str(output), "-"]
-    deadline = float(os.environ["MERGE_DEADLINE"])
+    deadline = float(os.environ["MERGE_DEADLINE"]) if "MERGE_DEADLINE" in os.environ else time.monotonic() + 900
     operation = "probe" if probe else "review-request"
     # Bind each budget to the input commits even when the prompt is constant.
     scope = hashlib.sha256(prompt)
@@ -231,7 +231,10 @@ def request_review(output: Path, options: list[str]) -> int:
                                         timeout=timeout).returncode
             except subprocess.TimeoutExpired:
                 status = 124
-        if not status:
+        # Exit zero with a truly empty channel is distinct from a malformed
+        # answer. Any partial byte or ambiguous CLI output keeps the hold.
+        partial = output.is_symlink() or (output.exists() and (not output.is_file() or output.stat().st_size > 0))
+        if not status and partial:
             finish_attempt(operation, scope.digest())
             if (standalone and probe and output.is_file() and output.stat().st_size <= 256
                     and output.read_bytes().strip(b" \t\r\n") == b"READY"):
@@ -242,15 +245,21 @@ def request_review(output: Path, options: list[str]) -> int:
                     os.fsync(temporary.fileno())
                 os.replace(temporary.name, health)
             return 0
-        partial = output.exists() and output.stat().st_size > 0
+        empty = status == 0
         reason = worker["service_failure"](prompt, status == 124, partial)
+        if empty and not Path("codex.log").stat().st_size:
+            reason = "resolver-empty"
+        # A local per-read deadline and a process reporting an empty channel
+        # both count as failed reads. The supervisor owns the run deadline.
         plan = recovery_plan([dict(event="stage", value="preflight" if probe else "review"),
-                              dict(event="failure", value=reason)], status)
+                              dict(event="failure", value=reason)], 1 if status in (0, 124) else status)
         if (plan["operation"] != "repeat-read" or partial or attempt == 2
                 or time.monotonic() + 2 ** attempt + 1 >= deadline):
             record("failure", value=reason)
             if plan["operation"] != "repeat-read" or partial:
                 finish_attempt(operation, scope.digest())
+            # Keep the existing probe and verdict-specific missing-output
+            # diagnostics, even when the process claimed success.
             return status
         record("recovery-attempt", operation="probe" if probe else "review-request",
                cause=reason, delay=2 ** attempt, attempt=attempt + 1)
@@ -264,11 +273,19 @@ def recovery_plan(events: list[dict], code: int) -> dict:
     reason = "unknown"
     pins = {}
     attempts = []
+    termination = {}
     for item in events:
         kind = item["event"]
         value = item.get("value", "")
         if kind == "stage":
             stage, reason = value, "unknown"
+        elif kind == "mode" and value in ("check-codex", "check-scanners", "inspect-host"):
+            stage = value
+        elif kind in ("stop", "implicit") and not termination:
+            # Keep only source positions. Nested ERR traps can fire more than once.
+            termination = dict(origin=kind)
+            if re.fullmatch(r"[0-9]{1,6}", str(value)):
+                termination["line"] = int(value)
         elif kind in ("base", "incoming", "approved", "applied", "pushed"):
             pins[kind] = value
             if kind in ("applied", "pushed"):
@@ -301,10 +318,23 @@ def recovery_plan(events: list[dict], code: int) -> dict:
             attempts.append(item)
     if not code:
         return dict(stage=stage, category="verified", progress=pins, attempts=attempts)
-    transient = reason in ("resolver-transient", "resolver-timeout")
+    termination["status"] = code
+    if not termination.get("origin"):
+        termination["origin"] = "supervisor" if code in (124, 130) else "worker"
+    transient = reason in ("resolver-transient", "resolver-timeout", "resolver-empty")
     if code in (124, 130):
         reason = "deadline" if code == 124 else "interrupted"
+    elif code < 0 or code >= 128:
+        reason = "signal"
+    elif reason == "unknown" and code in (2, 126, 127):
+        reason = {2: "invalid-input", 126: "execution-denied", 127: "missing-command"}[code]
+    elif reason == "unknown" and termination["origin"] == "stop":
+        reason = "explicit-hold"
     steps = {
+        "setup": "Inspect merge options, trusted worker files and checkout availability before proceeding.",
+        "check-codex": "Inspect the CLI probe category and verify ./merge.sh --check-codex after correction.",
+        "check-scanners": "Check scanner isolation, tool versions and cache validity on the managing host.",
+        "inspect-host": "Inspect ./merge.sh --status and verify the bundle from an interactive terminal.",
         "checkout": "Inspect git status --short --branch and pending Git operations. Preserve unrelated work.",
         "recovery": "Inspect ./merge.sh --status and verify both pins and the private checkpoint.",
         "preflight": "Run ./merge.sh --check-scanners and ./merge.sh --check-codex on the trusted host.",
@@ -340,9 +370,9 @@ def recovery_plan(events: list[dict], code: int) -> dict:
     operation = "stop"
     if pending:
         operation = "reconcile"
-    elif transient and stage in ("preflight", "review") and code != 130:
+    elif transient and stage in ("preflight", "review") and 0 < code < 124:
         operation = "repeat-read"
-    return dict(stage=stage, category=reason, uncertain_write=pending or None, operation=operation,
+    return dict(stage=stage, category=reason, uncertain_write=pending or None, operation=operation, exit=termination,
                 action=action, progress=pins, attempts=attempts)
 
 
