@@ -157,6 +157,98 @@ def preserve_release(read: Callable, base: str, tip: str, record: Callable) -> N
     record("release-preserved", base=base, tip=tip, before=before, after=after)
 
 
+# The scanner location is necessary but insufficient. Each inverse has one
+# reviewed byte sequence, including every build instruction and deployment hold.
+DEFENSES = {
+    ("compose", "CP-007", "docker-compose.bench.yml#artex-bench"):
+        ("docker-compose.bench.yml", b"    read_only: true\n", b"    read_only: false\n", "readonly-root"),
+    ("trivy", "DS-0002", "Dockerfile.runner"):
+        ("Dockerfile.runner", b"USER 10003:10003\n", b"USER root\n", "runner-identity"),
+}
+
+
+def defensive_delta(read: Callable, base: str, tip: str, head: str, rule: tuple[str, str, str]) -> tuple | None:
+    """Prove the complete before and after images, including modes, before modifying scratch."""
+    if rule not in DEFENSES or not pinned(read, base, tip):
+        return None
+    name, safe, unsafe, action = DEFENSES[rule]
+    trusted = read("ls-tree", CUSTOM, "--", name)
+    if (not trusted.startswith(b"100644 blob ") or read("ls-tree", base, "--", name) != trusted
+            or not read("ls-tree", head, "--", name).startswith(b"100644 blob ")):
+        return None
+    original = read("cat-file", "blob", CUSTOM + ":" + name)
+    if original.count(safe) != 1 or b"\n" + safe not in original:
+        return None
+    damaged = original.replace(safe, unsafe)
+    path = Path("candidate", name)
+    if (path.resolve() != path.absolute() or not path.is_file() or path.stat().st_nlink != 1
+            or path.stat().st_mode & 0o111 or path.read_bytes() != damaged
+            or read("cat-file", "blob", head + ":" + name) != damaged):
+        return None
+    return name, action, original
+
+
+def dependencies(name: str) -> tuple[str, list[str]]:
+    """Couple consumers to their evidence. Unknown paths still require inspection."""
+    if name in INSTALLERS or name == "scripts/test-runner-token.sh":
+        return "token-fixtures", ["install.sh", "update.sh", "scripts/verify.sh", ".github/workflows/ci.yml"]
+    if name.startswith(("Dockerfile", ".docker", "sandbox/dockerfile_", "build.sh", "scripts/test-build")):
+        return "build-and-runtime", ["build.sh", "Dockerfile.runner", "docker-compose.yml", "scripts/check-host-mounts.py"]
+    if name.startswith("go."):
+        return "go-checksums", ["go.mod", "go.sum", "Dockerfile"]
+    if name.startswith("web/"):
+        return "web-lock", ["web/package.json", "web/package-lock.json", "Dockerfile"]
+    if name.startswith("jepa_service/"):
+        return "service-lock", ["jepa_service/pyproject.toml", "jepa_service/uv.lock",
+                                "jepa_service/requirements.lock", "Dockerfile.jepa"]
+    if name.startswith(".github/") or "bot-mention" in name:
+        return "untrusted-mentions", [".github/scripts/bot.sh", ".github/workflows/bot.yml"]
+    if name.startswith(("db/", "server/", "scripts/rotate-", "scripts/test-rotate-")):
+        return "credential-lifecycle", ["db/secrets.go", "db/task_credentials.go", "scripts/rotate-secrets.sh",
+                                        "server/llm_credential_route.go"]
+    if name.startswith("cmd/"):
+        return "host-entrypoints", ["start.sh", "internal/hostguard/check.go", RUNNER_TEST]
+    if name == "scripts/check-migration-overlap.sh":
+        return "migration-overlap", [".github/workflows/ci.yml", "cmd/artex-migration-overlap/main.go"]
+    if name == ".env.example":
+        return "credential-defaults", ["install.sh", "update.sh", "docker-compose.yml"]
+    if name.startswith(("scripts/benchmark/", "scripts/submission_review/", "scripts/posture_check")):
+        return "external-inputs", ["scripts/verify.sh", "docker-compose.bench.yml", ".github/workflows/ci.yml"]
+    if name.startswith(("scripts/extract-", "scripts/test-extract-")):
+        return "changelog-consumers", [RELEASE, "scripts/verify.sh"]
+    return "verification-coverage", [".github/workflows/ci.yml", "scripts/verify.sh", "scripts/test-verify.sh"]
+
+
+def consumer_evidence(read: Callable, name: str, inputs: list[dict], tip: str, head: str,
+                      fingerprint: Callable) -> dict:
+    """Compare parent and consumer identity and flag disconnected checks."""
+    group, consumers = dependencies(name)
+    evidence = []
+    for other in consumers:
+        raw = other.encode()
+        if other == name:
+            continue
+        old, upstream, current = [side.get(raw) for side in inputs]
+        relation = ("missing" if current is None else
+                    "mode-drift" if old and old.split()[0] != current.split()[0] else
+                    "unchanged" if old == current == upstream else
+                    "held-custom" if current == old else "incoming" if current == upstream else "combined")
+        item = dict(location=fingerprint(other), relation=relation)
+        if (upstream and current and upstream.startswith(b"100") and current.startswith(b"100")):
+            # Check direct consumers, without treating comments as proof of execution.
+            shell_consumer = name.endswith(".sh") and other in ("scripts/verify.sh", ".github/workflows/ci.yml", RELEASE)
+            build_consumer = group in ("web-lock", "service-lock", "go-checksums") and other.startswith("Dockerfile")
+            if shell_consumer or build_consumer:
+                mentions = [name.encode() in read("cat-file", "blob", rev + ":" + other) for rev in (tip, head)]
+                item["reference"] = "retained" if all(mentions) else "lost" if mentions[0] else "unproven"
+            if other == "jepa_service/requirements.lock":
+                exports = [b"uv export" in read("cat-file", "blob", rev + ":Dockerfile.jepa")
+                           for rev in (tip, head) if inputs[1 if rev == tip else 2].get(b"Dockerfile.jepa", b"").startswith(b"100")]
+                item["export"] = "recipe-mentioned" if exports == [True, True] else "verify-frozen-export"
+        evidence.append(item)
+    return dict(group=group, consumers=evidence)
+
+
 def review_reason(name: str) -> str:
     """Name the outstanding evidence without disclosing proposed content."""
     if name in INSTALLERS:

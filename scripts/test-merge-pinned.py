@@ -88,6 +88,17 @@ def worker_resume(base: str, tip: str, groups: dict, tree: bytes, proof: dict, p
     """Exercise the old pre-call marker on an isolated worker descendant."""
     read = WORKER["git"]
     runner = WORKER["RUNNER"]
+    # Reconstruct the pre-port parent when rehearsing an already corrected worker.
+    with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("original.index").resolve())):
+        read("read-tree", base)
+        for name in GUARD["HOST"]["INSTALLERS"]:
+            original_id = read("rev-parse", WORKER["REVIEWED_CUSTOM"] + ":" + name).decode().strip()
+            read("update-index", "--cacheinfo", "100755", original_id, name)
+        original_tree = read("write-tree").decode().strip()
+        if original_tree != read("rev-parse", base + "^{tree}").decode().strip():
+            base = read("commit-tree", original_tree, "-p", base, "-m", "pre-port").decode().strip()
+            proof, verified_proposal = WORKER["runner_proof"](read, base, tip)
+            assert verified_proposal == proposal
     previous = tree.decode().strip()
     requires = WORKER["sha256"](b"").hexdigest()
     cursor = dict(level=0, unit=0, attempt=1, reason="interrupted", seen=[], texts=[],
@@ -102,8 +113,26 @@ def worker_resume(base: str, tip: str, groups: dict, tree: bytes, proof: dict, p
                                    input=b"offline worker change\n").decode().strip()
     with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("worker.index").resolve())):
         read("read-tree", base)
+        for name in sorted(GUARD["HOST"]["INSTALLERS"]):
+            entry, content = GUARD["HOST"]["token_port"](read, name)
+            oid = subprocess.check_output(["git", "-C", "candidate", "hash-object", "-w", "--stdin"], input=content)
+            assert entry == b"100755 blob " + oid.strip()
+            read("update-index", "--cacheinfo", "100755", oid.decode().strip(), name)
         read("update-index", "--cacheinfo", "100644", blob, control)
         current = read("commit-tree", read("write-tree").decode().strip(), "-p", base, "-m", "worker").decode().strip()
+    alternate = Path("candidate/.git/objects").resolve()
+    Path("ports").mkdir()
+    with chdir("ports"), patch.dict(os.environ, GIT_ALTERNATE_OBJECT_DIRECTORIES=str(alternate)):
+        subprocess.run(["git", "init", "-q", "--template=", "candidate"], check=True)
+        read("switch", "--detach", "--quiet", current)
+        merged = subprocess.run(["git", "-C", "candidate", "-c", "rerere.enabled=false", "merge",
+                                 "--no-ff", "--no-commit", tip], capture_output=True)
+        assert merged.returncode == 1
+        read("add", "-u")
+        actual = read("write-tree").decode().strip()
+        assert read("ls-tree", actual, "--", "install.sh", "update.sh") == read(
+            "ls-tree", previous, "--", "install.sh", "update.sh")
+    with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("worker.index").resolve())):
         pause = Path("worker.pause").resolve()
         CHECKPOINT["save"](pause, base, tip, "conflicts", data)
         untouched = pause.read_bytes()
@@ -117,6 +146,7 @@ def worker_resume(base: str, tip: str, groups: dict, tree: bytes, proof: dict, p
         read("read-tree", previous)
         read("update-index", "--cacheinfo", "100644", blob, control)
         baseline = read("write-tree").decode().strip()
+        assert baseline == actual
         expected = dict(version=2, pins=[current, tip], baseline=baseline, groups=groups, results={}, preview={})
         migrated = WORKER["resume_runner"](data, expected, set(), base)
         assert migrated["results"] == {runner: result}
@@ -142,7 +172,7 @@ def worker_resume(base: str, tip: str, groups: dict, tree: bytes, proof: dict, p
         WORKER["validate_cursor"](state, WORKER["plan"](groups[runner][:-1]), requires)
         assert state["attempt"] == state["calls"] == 1 and state["reason"] == ""
     assert read("write-tree") == tree
-    print("Revalidated legacy runner attempt and investigation across a worker-only descendant.")
+    print("Revalidated legacy runner attempt and investigation across worker and exact installer edits.")
 
 
 def simulate(base: str, tip: str, mode: str, restored: str) -> None:
@@ -360,15 +390,42 @@ def simulate(base: str, tip: str, mode: str, restored: str) -> None:
     GUARD["prepare_candidate"](base)
 
 
+def exact_installer_ports(read, host: dict) -> None:
+    """Check the checkout and inert .env records. Never source or execute a candidate."""
+    import re
+
+    expressions = set()
+    for script in host["INSTALLERS"]:
+        entry, script_bytes = host["token_port"](read, script)
+        trusted = HERE.parent / script
+        assert trusted.is_file() and not trusted.is_symlink() and trusted.stat().st_mode & 0o111
+        assert trusted.read_bytes() == script_bytes and entry.startswith(b"100755 blob ")
+        marker = b"ensure_runner_token(){\n"
+        first = script_bytes.index(marker)
+        body = script_bytes[first:script_bytes.index(b"\n}\n", first)]
+        expression = body.split(b'if grep -Eq "', 1)[1].split(b'" .env; then', 1)[0]
+        expressions.add(expression)
+        key = b"ARTEX_RUNNER_TOKEN="
+        for value, regenerate in ((b"$(ignored)", True), (b"'placeholder-${ignored}'", True),
+                                  (b"literal", False), (b"literal#$(comment)", False)):
+            assert bool(re.search(expression, key + value)) is regenerate
+    assert len(expressions) == 1
+    print("Compared both executable installer blobs and synthetic token patterns as data.")
+
+
 def preserve(base: str, tip: str, test_mode: str) -> None:
     """Exercise real index preservation with simulated isolated Compose replies."""
     read, host, policy = GUARD["git"], GUARD["HOST"], GUARD["POLICY"]
+    exact_installer_ports(read, host)
     before = read("write-tree").decode().strip()
     initial = GUARD["protected_paths"](base, before)
-    assert len(initial) == 68 and sum(map(host["fixed_control"], initial)) == 24
+    ported = all(read("ls-tree", base, "--", name).partition(b"\t")[0] == host["token_port"](read, name)[0]
+                 for name in host["INSTALLERS"])
+    assert (len(initial), sum(map(host["fixed_control"], initial))) == ((66, 22) if ported else (68, 24))
     # Rehearse the original worker identity without executing the old revision.
     # Committed descendants always exercise the actual checked-out worker.
     baselines = {
+        "3db71bdb6498c76fb61a298ad8b583637ef15424": "dd5113fe9b8f18314c2851895b43cc936c82d8b2",
         "bcc01f0dcf644637b49b2adfbeddfed1c09f07f4": "33af7ff51545f8840dd30f080189e11e37f6d032",
         "98872eb08cfbb12999007acb0530c908b8b68f67": "68a47c1d5bc06477e1d85c02293143b7b9494e11",
         WORKER["REVIEWED_CUSTOM"]: "bc4808f2749bd564ed167de6ee8b1e8aead3cd18",
@@ -501,8 +558,10 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     apply()
     final = read("write-tree").decode().strip()
     pending = GUARD["protected_paths"](base, final)
-    assert len(pending) == 45
-    assert set(filter(host["fixed_control"], pending)) == {b"install.sh", b"update.sh"}
+    if ported:
+        assert not any(map(host["fixed_control"], pending))
+    assert len(pending) == (43 if ported else 45)
+    assert set(filter(host["fixed_control"], pending)) == (set() if ported else {b"install.sh", b"update.sh"})
     restored = set(filter(host["fixed_control"], initial)) - {b"install.sh", b"update.sh"}
     assert set(initial) - set(pending) == restored | {host["SOCKET_TEST"].encode()}
     held = ["deploy/helm", ".github/workflows", host["SOCKET_TEST"], *host["CHART_TESTS"]]
@@ -512,7 +571,8 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
     assert read("ls-tree", final, "--", other.name) == read("ls-tree", post.decode().strip(), "--", other.name)
     apply()
     assert read("write-tree").decode().strip() == final
-    print("Exact staged preservation: 24 fixed and 44 manual -> 2 fixed and 43 manual.")
+    print("Observed protected Git diffs", len(initial), "->", len(pending),
+          "fixed", sum(map(host["fixed_control"], pending)), "manual", 43)
     # Model a separate reviewed custom correction using only disposable Git
     # objects. No script, workflow, test or proposed binary is executed.
     with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("reviewed.index").resolve())):
@@ -533,7 +593,8 @@ def preserve(base: str, tip: str, test_mode: str) -> None:
             assert not host["pinned"](read, drift, tip)
     read("restore", "--source=" + post.decode().strip(), "--staged", "--worktree", "--", ".github/workflows",
          "deploy/helm", host["SOCKET_TEST"], *host["CHART_TESTS"], *host["INSTALLERS"])
-    read("restore", "--source=" + reviewed, "--staged", "--worktree", "--", "install.sh")
+    read("restore", "--source=" + (host["CUSTOM"] if ported else reviewed),
+         "--staged", "--worktree", "--", "install.sh")
     assert read("write-tree").decode().strip() != final
     test_input = host["RUNNER_TEST"]
     with patch.dict(os.environ, GIT_INDEX_FILE=str(Path("runner.index").resolve())):
@@ -627,7 +688,16 @@ def downstream(base: str, tip: str) -> None:
         raise AssertionError("Missing protected-path stop")
     events = [json.loads(line) for line in Path(os.environ["MERGE_LOG"]).read_text().splitlines()]
     required = next(e for e in reversed(events) if e["event"] == "host-review-required")
-    assert len(required["details"]) == 45
+    corrected = all(GUARD["git"]("ls-tree", base, "--", n).partition(b"\t")[0] ==
+                    GUARD["HOST"]["token_port"](GUARD["git"], n)[0] for n in GUARD["HOST"]["INSTALLERS"])
+    assert len(required["details"]) == (43 if corrected else 45)
+    manual = [item for item in required["details"] if item["action"] == "manual-diff"]
+    assert len(manual) == 43 and all(len(item["objects"]) == 3 and item["consumers"] for item in manual)
+    assert all(item["provenance"] in ("exact-incoming", "independent-resolution") for item in manual)
+    overlap = next(item for item in manual if item["group"] == "migration-overlap")
+    assert any(c.get("reference") == "lost" for c in overlap["consumers"])
+    token = next(item for item in manual if item["group"] == "token-fixtures")
+    assert any(c.get("reference") == "retained" for c in token["consumers"])
     assert all(item["decision"] == "REQUIRE_REVIEW" for item in required["details"])
     applied = next(e for e in events if e["event"] == "controls-preserved")
     assert sum(applied["counts"].values()) == len(applied["decisions"])
@@ -636,7 +706,12 @@ def downstream(base: str, tip: str) -> None:
     assert set(calls) == {"gitleaks", "shellcheck", "trivy", "osv-scanner", "docker-compose"}
     assert calls.count("docker-compose") == len(GUARD["POLICY"]["FILES"])
     queue = GUARD["review_queue"](events + [dict(event="complete", result="stopped")])
-    assert queue["reason"] == "host-review" and queue["scanner_findings"]
+    assert queue["reason"] == "host-review" and len(queue["scanner_findings"]) == 23
+    assert sum(len(item.get("locations", [])) for item in queue["decisions"]) == len(required["details"])
+    assert len([d for d in queue["decisions"] if d["action"] == "resolve-scanner"]) == 23
+    assert all(item.get("next_step") for item in queue["decisions"] if item["action"] == "resolve-scanner")
+    for rule in GUARD["HOST"]["DEFENSES"]:
+        assert GUARD["HOST"]["defensive_delta"](GUARD["git"], base, tip, required["commit"], rule) is None
     assert any(f["rule"] == "CP-003" for f in queue["scanner_findings"])
     assert not any(f["rule"] == "CP-009" for f in queue["scanner_findings"])
     print("Pending protected paths", len(queue["protected_paths"]), "and simulated scanner findings",

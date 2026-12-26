@@ -1,6 +1,7 @@
 """Trusted host decisions with inert local models and Git objects only."""
 from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import runpy
@@ -85,6 +86,263 @@ class HostTests(unittest.TestCase):
         head = self.git("commit-tree", tree, "-p", self.base, "-p", self.tip, "-m", "candidate").decode().strip()
         self.git("switch", "-q", "--detach", head)
         return GUARD["host_binding"](self.base, self.tip, head, tree)
+
+    def prepare_investigation(self) -> tuple[str, Path, str]:
+        """Only rendered, inert policy data and a private two-parent Git object."""
+        self.enterContext(patch.dict(os.environ, MERGE_SCRATCH=str(Path.cwd()),
+                                     MERGE_CHECKPOINT=str(Path("saved.pause").resolve())))
+        name = "docker-compose.bench.yml"
+        path = Path("candidate", name)
+        path.write_bytes(b"services:\n  artex-bench:\n    read_only: true\n")
+        self.runner = Path("candidate/Dockerfile.runner")
+        self.runner.write_bytes(b"FROM scratch\nUSER 10003:10003\n")
+        self.git("add", "--", name, self.runner.name)
+        self.git("commit", "-qm", "trusted policy")
+        self.base = self.git("rev-parse", "HEAD").decode().strip()
+        self.note.write_text("Check private changes\n")
+        self.git("commit", "-qam", "upstream")
+        self.tip = self.git("rev-parse", "HEAD").decode().strip()
+        self.enterContext(patch.dict(HOST["pinned"].__globals__, CUSTOM=self.base, MAIN=self.tip,
+                                    CUSTOM_TREE=self.git("rev-parse", self.base + "^{tree}").decode().strip(),
+                                    MAIN_TREE=self.git("rev-parse", self.tip + "^{tree}").decode().strip()))
+        path.write_bytes(path.read_bytes().replace(b"true", b"false"))
+        receipt = self.merge_snapshot()
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        helper = runpy.run_path(str(Path(__file__).with_name("merge_checkpoint.py")))
+        helper["save"](Path("saved.pause"), self.base, self.tip, head)
+        self.helper = helper
+        self.service = dict(scale=0, user="10004:10004", network_mode="none", restart="no",
+                            cap_drop=["ALL"], security_opt=["no-new-privileges:true"], mem_limit="1024",
+                            pull_policy="never", cpus=1, pids_limit=10, image="artex-bench:latest",
+                            build=dict(context="/tmp", dockerfile="Dockerfile.bench"))
+
+        def render(files: tuple[str, ...]) -> dict:
+            # The genuine CP rules and stricter mount validator consume this static fixture.
+            return {"services": {"artex-bench": dict(self.service, read_only=b"read_only: true" in path.read_bytes())}}
+
+        def commands(argv: list, *_args) -> tuple[int, object]:
+            findings = []
+            if b"USER root" in self.runner.read_bytes():
+                findings.append(dict(Target="candidate/Dockerfile.runner", Misconfigurations=[
+                    dict(ID="DS-0002", Severity="HIGH", Message="PRIVATE_CANARY")]))
+            return 0, {"trivy": {"SchemaVersion": 2, "Results": findings}, "osv-scanner": {"results": []}}[argv[0]]
+
+        self.enterContext(patch.dict(self.guard.__globals__, scan_files=GUARD["scan_files"], run=commands,
+                                    secrets=lambda _: None, render_compose=render))
+        self.enterContext(patch.dict(POLICY, FILES=(name,), STANDALONE=(name,)))
+        return receipt, path, head
+
+    def test_shell_review_saves_a_rescanned_candidate_and_restores_it_without_a_vote(self) -> None:
+        old, path, head = self.prepare_investigation()
+        # Invoke the real Bash worker and Python guard with only the scanner
+        # and CLI boundaries replaced in an isolated fixture process.
+        root = Path(__file__).resolve().parents[1]
+        test_guard = Path("driver.py").resolve()
+        test_guard.write_text(
+            "import runpy, sys, os, json\nfrom pathlib import Path\n"
+            f"guard = runpy.run_path({str(root / 'scripts/merge_guard.py')!r})\n"
+            "scan = guard['scan']\n"
+            "def offline(paths, phase):\n"
+            "    findings = []\n"
+            "    for key, (name, safe, damaged, _) in guard['HOST']['DEFENSES'].items():\n"
+            "        if damaged in Path('candidate', name).read_bytes():\n"
+            "            findings.append(dict(zip(('tool','rule','location'), key),severity='UNRATED'))\n"
+            "    Path('scanner.json').write_text(json.dumps(findings))\n"
+            "    return len(findings)\n"
+            "scan.__globals__['scan_files'] = offline\n"
+            f"guard['HOST']['pinned'].__globals__.update(CUSTOM={self.base!r}, MAIN={self.tip!r},\n"
+            f"    CUSTOM_TREE={self.git('rev-parse', self.base + '^{tree}').decode().strip()!r},\n"
+            f"    MAIN_TREE={self.git('rev-parse', self.tip + '^{tree}').decode().strip()!r})\n"
+            "if sys.argv[1] == 'scan':\n"
+            "    scan(*sys.argv[2:])\n"
+            "elif sys.argv[1] == 'secrets':\n"
+            "    Path('checked-secrets').touch()\n"
+            "else: raise SystemExit(2)\n")
+        cli = Path("codex")
+        cli.write_text("""#!/bin/bash
+set -eu
+while [[ $1 != --output-last-message ]]; do shift; done
+cat >/dev/null
+echo '{"readonly-root":"restore"}' > "$2"
+""")
+        cli.chmod(0o700)
+        env = dict(os.environ, PATH=str(Path.cwd()) + ":/usr/bin:/bin", MERGE_LOG=str(Path("events").resolve()))
+        script = """
+set -eu
+root=$1 base=$2 tip=$3 scratch=$PWD mode=merge parents="$2 $3" name=Test email=test@example.invalid
+guard=$PWD/driver.py limit=1 host_review=''
+source "$root/scripts/merge_review.sh"
+die(){ exit 9; }
+ask_codex(){ exit 99; }
+: > "$scratch/seen"
+review
+"""
+        result = subprocess.run(["bash", "-c", script, "fixture", str(root), self.base, self.tip],
+                                env=env, capture_output=True, timeout=20)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"Manual review required", result.stderr)
+        self.assertTrue(Path("checked-secrets").exists())
+        saved = self.git("rev-parse", "HEAD").decode().strip()
+        self.assertNotEqual(saved, head)
+        self.assertEqual(self.git("show", "-s", "--format=%P", saved).decode().strip(), self.base + " " + self.tip)
+        self.assertIn(b"read_only: true", path.read_bytes())
+        self.assertNotIn(old, result.stderr.decode())
+        output = StringIO()
+        with redirect_stdout(output):
+            self.helper["load"](Path("saved.pause"), "load")
+        self.assertEqual(output.getvalue().split(), [self.base, self.tip, saved])
+        self.assertIn(saved.encode(), self.git("bundle", "list-heads", "../resume.bundle"))
+        self.git("switch", "--detach", "--quiet", self.base)
+        cli.write_text("#!/bin/bash\nexit 98\n")
+        restart = script.replace("review\n", 'cd "$scratch/candidate"\nrestore_candidate "$4"\ncd "$scratch"\nreview\n')
+        restored = subprocess.run(["bash", "-c", restart, "fixture", str(root), self.base, self.tip, saved],
+                                  env=env, capture_output=True, timeout=20)
+        self.assertNotEqual(restored.returncode, 0)
+        self.assertIn(b"Manual review required", restored.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), saved)
+        self.assertIn("restored", Path("events").read_text())
+        self.assertEqual(Path("scanner.json").read_text(), "[]")
+        self.assertNotIn("host-confirmed", Path("events").read_text())
+
+    def test_two_disjoint_repairs_and_no_general_model_patch(self) -> None:
+        _, path, previous = self.prepare_investigation()
+        self.runner.write_bytes(b"FROM scratch\nUSER root\n")
+        self.merge_snapshot()
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        state = Path("saved.pause")
+        self.helper["save"](state, self.base, self.tip, head)
+        with self.assertRaises(ValueError):
+            self.helper["load"](state, "investigate", self.base, self.tip, previous)
+        original = subprocess.run
+
+        def vote(argv, *args, **kwargs):
+            if argv[0] != "codex":
+                return original(argv, *args, **kwargs)
+            self.assertNotIn(b"PRIVATE_CANARY", kwargs["input"])
+            output = Path(argv[argv.index("--output-last-message") + 1])
+            output.write_text(json.dumps({"readonly-root": "restore", "runner-identity": "restore"}))
+            return subprocess.CompletedProcess(argv, 0)
+
+        with patch("subprocess.run", new=vote), redirect_stdout(StringIO()):
+            self.guard(self.base, "review", self.tip, "", "once")
+        self.assertEqual(set(self.git("diff", "--cached", "--name-only").decode().splitlines()),
+                         {path.name, self.runner.name})
+        self.assertNotIn("PRIVATE_CANARY", Path("events").read_text())
+        self.git("commit", "--amend", "--no-edit", "-q")
+        with redirect_stdout(StringIO()):
+            self.guard(self.base, "recheck", self.tip)
+        self.assertEqual(Path("scanner.json").read_text(), "[]")
+        self.assertIn(b"USER 10003:10003", self.runner.read_bytes())
+
+    def test_ineligible_or_final_findings_never_start_investigation(self) -> None:
+        _, path, _ = self.prepare_investigation()
+        untouched = Path("saved.pause").read_bytes()
+        with self.assertRaises(GUARD["ReviewStop"]):
+            self.guard(self.base, "final", self.tip, "", "once")
+        path.write_bytes(path.read_bytes() + b"# changed context\n")
+        self.merge_snapshot()
+        head = self.git("rev-parse", "HEAD").decode().strip()
+        self.helper["save"](Path("saved.pause"), self.base, self.tip, head)
+        held = Path("saved.pause").read_bytes()
+        self.assertNotEqual(untouched, held)
+        with self.assertRaisesRegex(GUARD["ReviewStop"], "No exact"):
+            self.guard(self.base, "review", self.tip, "", "once")
+        self.assertEqual(Path("saved.pause").read_bytes(), held)
+        self.assertEqual(self.git("diff", "--cached"), b"")
+
+    def test_real_policy_defense_rechecks_and_invalidates_host_confirmation(self) -> None:
+        receipt, path, head = self.prepare_investigation()
+        original = subprocess.run
+        with patch("subprocess.run") as run:
+            def classify(argv, *args, **kwargs):
+                if argv[0] != "codex":
+                    return original(argv, *args, **kwargs)
+                self.assertIn("read-only", argv)
+                self.assertIn("features.shell_tool=false", argv)
+                self.assertNotIn(b"candidate/", kwargs["input"])
+                self.assertNotIn(b"PRIVATE_CANARY", kwargs["input"])
+                self.assertEqual(set(kwargs["env"]) - {"HOME", "PATH", "CODEX_HOME"}, set())
+                self.assertEqual([p.name for p in Path(kwargs["cwd"]).iterdir()], ["schema.json"])
+                Path(argv[argv.index("--output-last-message") + 1]).write_text('{"readonly-root":"restore"}')
+                return subprocess.CompletedProcess(argv, 0)
+
+            run.side_effect = classify
+            with redirect_stdout(StringIO()) as output:
+                self.guard(self.base, "review", self.tip, "", "once")
+            self.assertEqual(output.getvalue().strip(), "DEFENSE")
+        self.assertEqual(path.read_bytes(), self.git("cat-file", "blob", self.base + ":" + path.name))
+        self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), head)
+        self.assertEqual(self.git("diff", "--cached", "--name-only").decode().strip(), path.name)
+        self.git("commit", "--amend", "--no-edit", "-q")
+        with redirect_stdout(StringIO()):
+            self.guard(self.base, "recheck", self.tip)
+        with self.assertRaises(GUARD["ReviewStop"]):
+            self.guard(self.base, "review", self.tip, receipt)
+        fixed = self.git("rev-parse", "HEAD").decode().strip()
+        tree = self.git("rev-parse", "HEAD^{tree}").decode().strip()
+        fresh = GUARD["host_binding"](self.base, self.tip, fixed, tree)
+        self.assertNotEqual(receipt, fresh)
+        for phase in ("review", "final"):
+            with redirect_stdout(StringIO()):
+                self.guard(self.base, phase, self.tip, fresh)
+        Path("scanner.json").write_bytes(Path("before-scan.json").read_bytes())
+        with self.assertRaises(GUARD["ReviewStop"]):
+            GUARD["check_progress"](fixed, tree, 1)
+        with self.assertRaises(GUARD["ReviewStop"]):
+            GUARD["check_progress"](fixed, "0" * 40, 0)
+
+    def test_interrupted_request_cannot_repeat_or_reuse_an_approval(self) -> None:
+        receipt, path, head = self.prepare_investigation()
+        untouched = Path("saved.pause").read_bytes()
+        with self.assertRaises(GUARD["ReviewStop"]):
+            self.guard(self.base, "review", self.tip, receipt, "once")
+        self.assertEqual(Path("saved.pause").read_bytes(), untouched)
+        with patch("subprocess.run", wraps=subprocess.run) as run:
+            original = run._mock_wraps
+
+            def interrupt(argv, *args, **kwargs):
+                if argv[0] == "codex":
+                    raise KeyboardInterrupt
+                return original(argv, *args, **kwargs)
+
+            run.side_effect = interrupt
+            with self.assertRaises(KeyboardInterrupt):
+                self.guard(self.base, "review", self.tip, "", "once")
+            with self.assertRaises(SystemExit):
+                self.guard(self.base, "review", self.tip, "", "once")
+            self.assertEqual(sum(call.args[0][0] == "codex" for call in run.call_args_list), 1)
+        with self.assertRaises(SystemExit):
+            self.helper["load"](Path("saved.pause"), "load")
+        with redirect_stdout(StringIO()):
+            self.helper["load"](Path("saved.pause"), "inspect")
+        self.assertIn(head.encode(), self.git("bundle", "list-heads", "../resume.bundle"))
+        self.assertIn(b"read_only: false", path.read_bytes())
+        self.assertEqual(self.git("rev-parse", "HEAD").decode().strip(), head)
+        self.assertEqual(self.git("diff", "--cached"), b"")
+        self.assertNotIn("PRIVATE_CANARY", Path("events").read_text())
+
+    def test_denial_and_unrelated_changes_cannot_select_a_defense(self) -> None:
+        _, path, head = self.prepare_investigation()
+        rule = next(key for key in HOST["DEFENSES"] if key[0] == "compose")
+        self.assertTrue(HOST["defensive_delta"](self.git, self.base, self.tip, head, rule))
+        path.write_bytes(path.read_bytes() + b"# drift\n")
+        self.assertIsNone(HOST["defensive_delta"](self.git, self.base, self.tip, head, rule))
+        self.git("restore", "--", path.name)
+        self.assertIsNone(HOST["defensive_delta"](self.git, self.base, self.tip, head, (*rule[:2], "elsewhere")))
+        with patch("subprocess.run", wraps=subprocess.run) as run:
+            original = run._mock_wraps
+
+            def refuse(argv, *args, **kwargs):
+                if argv[0] == "codex":
+                    Path(argv[argv.index("--output-last-message") + 1]).write_text('{"readonly-root":"refuse"}')
+                    return subprocess.CompletedProcess(argv, 0)
+                return original(argv, *args, **kwargs)
+
+            run.side_effect = refuse
+            with self.assertRaises(GUARD["ReviewStop"]):
+                self.guard(self.base, "review", self.tip, "", "once")
+        self.assertEqual(self.git("diff", "--cached"), b"")
+        self.assertIn(b"read_only: false", path.read_bytes())
 
     def test_manual_receipt_is_specific_and_cannot_release_controls(self) -> None:
         stamp = self.merge_snapshot()

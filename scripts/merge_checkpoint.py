@@ -80,10 +80,12 @@ def check_restart(progress: bytes, base: str, tip: str, current: str, mode: str)
     if (held or saved["version"] != 2 or saved.get("dependency", {}).get("state") != "verified"
             or results.get(runner, {}).get("kind") != "recovery"):
         return False
-    host = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))
-    changed = subprocess.check_output(["git", "--no-replace-objects", "diff", "--no-renames",
-                                       "--name-only", "-z", base, current]).split(b"\0")[:-1]
-    return all(os.fsdecode(path) in host["CONTROLS"] for path in changed)
+
+    def read(*args: str) -> bytes:
+        return subprocess.check_output(["git", "--no-replace-objects", "--literal-pathspecs", *args],
+                                       stderr=subprocess.DEVNULL)
+
+    return resolver["worker_edits"](base, current, tip, read) is not None
 
 
 def changed_blob(base: str, current: str, name: str) -> bool:
@@ -170,15 +172,18 @@ def show_progress(progress: bytes) -> bool:
                    for result in results.values()))
 
 
-def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"") -> None:
+def save(path: Path, base: str, tip: str, candidate: str, progress: bytes = b"", *, investigation: str = "") -> None:
     """Atomically replace the last checkpoint. Exclude both parents from the bundle."""
     require(not progress or (candidate == "conflicts" and len(progress) <= MAX_GROUP_PROGRESS))
+    require(not investigation or (re.fullmatch("[a-f0-9]{40}", candidate)
+                                  and re.fullmatch("[a-f0-9]{64}", investigation)))
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         pending = Path(tmp) / "pending"
         with pending.open("w+b", buffering=0) as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(b"ARTEX1 " + b"0" * 64 + b"\n")
-            stream.write(f"{base} {tip} {candidate}\n".encode("ascii"))
+            marker = " " + investigation if investigation else ""
+            stream.write(f"{base} {tip} {candidate}{marker}\n".encode("ascii"))
             stream.write(progress)
             if candidate not in PINS_ONLY:
                 subprocess.run(["git", "-C", "candidate", "bundle", "create", "-", "HEAD",
@@ -273,9 +278,9 @@ def load(path: Path, action: str, *args: str) -> tuple[str, str, str] | None:
         header = stream.read(72)
         require(header == b"ARTEX1 " + digest(stream) + b"\n")
         stream.seek(72)
-        fields = stream.readline(128)
-        require(bool(re.fullmatch(rb"[0-9a-f]{40} [0-9a-f]{40} (incoming|conflicts|[0-9a-f]{40})\n", fields)))
-        base, tip, candidate = fields.decode("ascii").split()
+        fields = stream.readline(192)
+        require(bool(re.fullmatch(rb"[0-9a-f]{40} [0-9a-f]{40} (incoming|conflicts|[0-9a-f]{40}(?: [0-9a-f]{64})?)\n", fields)))
+        base, tip, candidate, *investigation = fields.decode("ascii").split()
         if action == "diagnose":
             require(candidate == "conflicts" and info.st_size - stream.tell() <= MAX_GROUP_PROGRESS)
             diagnose(stream.read(), base, tip, *args)
@@ -295,6 +300,17 @@ def load(path: Path, action: str, *args: str) -> tuple[str, str, str] | None:
                 refused = show_progress(progress)
         else:
             require(info.st_size > stream.tell())
+        if action == "investigate":
+            require((base, tip, candidate) == args and candidate not in PINS_ONLY)
+            if investigation:
+                raise SystemExit("Previous scanner investigation retained. Inspect the saved candidate before restarting.")
+            return base, tip, candidate
+        if investigation:
+            if action == "status":
+                refused = True
+                print("Scanner investigation stopped or interrupted. Inspect the saved candidate.")
+            if action == "load":
+                raise SystemExit("Scanner investigation retained. Review the candidate and correct custom before --restart.")
         if action == "status":
             print("Paused stage", candidate if candidate in PINS_ONLY else "candidate")
             print("Pinned custom", base)
@@ -305,7 +321,7 @@ def load(path: Path, action: str, *args: str) -> tuple[str, str, str] | None:
         if action == "abort":
             path.unlink()
             return
-        if candidate not in PINS_ONLY and action == "load":
+        if candidate not in PINS_ONLY and action in ("load", "inspect"):
             with Path("resume.bundle").open("xb") as bundle:
                 while chunk := stream.read(1024 * 1024):
                     bundle.write(chunk)

@@ -622,9 +622,7 @@ def runner_proof(read: Callable, base: str, tip: str) -> tuple[dict, bytes]:
 
 def dependency_vote(observations: dict) -> dict | None:
     """Request classification only, in an empty directory with no repository context."""
-    schema = dict(type="object", required=list(OPTIONS), additionalProperties=False,
-                  properties={key: {"type": "string", "enum": values + ["unknown", "refuse"]}
-                              for key, values in OPTIONS.items()})
+
     prompt = b"""Read-only dependency investigation. Never use tools, inspect files or propose edits.
 Distinguish API incompatibility from fixture drift and deployment-policy conflicts.
 Triples describe ancestor, local and incoming fixtures. interface_delta indicates single-execution
@@ -633,6 +631,14 @@ disconnected network, filesystem-mode forwarding and budget forwarding respectiv
 are binding. Identify the compatible obligation for each area. Return unknown for insufficient
 evidence or refuse to stop. Return only the requested JSON. Observations:
 """ + json.dumps(observations, sort_keys=True).encode("ascii")
+    return classify(prompt, OPTIONS)
+
+
+def classify(prompt: bytes, choices: dict[str, list[str]]) -> dict | None:
+    """Send trusted enums and counts only. No candidate, logs, model edits or tools."""
+    schema = dict(type="object", required=list(choices), additionalProperties=False,
+                  properties={key: {"type": "string", "enum": values + ["unknown", "refuse"]}
+                              for key, values in choices.items()})
     with tempfile.TemporaryDirectory() as directory:
         schema_path = Path(directory, "schema.json")
         schema_path.write_text(json.dumps(schema), encoding="ascii")
@@ -650,8 +656,8 @@ evidence or refuse to stop. Return only the requested JSON. Observations:
                 raw = stream.read(2049)
             if len(raw) <= 2048:
                 reply = json.loads(raw.decode("ascii"), object_pairs_hook=fields)
-                if (isinstance(reply, dict) and set(reply) == set(OPTIONS)
-                        and all(value in OPTIONS[key] for key, value in reply.items())):
+                if (isinstance(reply, dict) and set(reply) == set(choices)
+                        and all(value in choices[key] for key, value in reply.items())):
                     return reply
         except (ValueError, RecursionError, OSError, subprocess.SubprocessError):
             return None
@@ -983,6 +989,24 @@ def replay(base: str, scope: list[str], saved: dict, compose: set[str]) -> None:
         raise ConflictStop("no-progress")
 
 
+def worker_edits(previous: str, base: str, tip: str, read: Callable) -> list[str] | None:
+    """Only worker changes and the independently reviewed executable helper pair."""
+    host = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))
+    edits = [os.fsdecode(p) for p in read("diff", "--no-renames", "--name-only", "-z",
+                                         previous, base).split(b"\0")[:-1]]
+    ports = set(edits) & host["INSTALLERS"]
+    if set(edits) - ports - host["CONTROLS"]:
+        return None
+    if ports:
+        if ports != host["INSTALLERS"] or tip != REVIEWED_MAIN:
+            return None
+        for name in ports:
+            if (read("ls-tree", previous, "--", name) != read("ls-tree", REVIEWED_CUSTOM, "--", name)
+                    or read("ls-tree", base, "--", name).partition(b"\t")[0] != host["token_port"](read, name)[0]):
+                return None
+    return sorted(set(edits) - ports)
+
+
 def resume_runner(data: bytes, expected: dict, reasons: set[str], previous: str) -> dict:
     """Reprove the investigation and retain only its unfinished runner transaction."""
     base, tip = expected["pins"]
@@ -992,9 +1016,10 @@ def resume_runner(data: bytes, expected: dict, reasons: set[str], previous: str)
             or saved["version"] != 2 or git("merge-base", previous, base).strip() != previous.encode()):
         raise ConflictStop("Invalid previous runner inputs.")
     prior = load_results(data, dict(expected, pins=[previous, tip], baseline=tree), reasons)
-    host = runpy.run_path(str(Path(__file__).with_name("merge_host.py")))
-    edits = git("diff", "--no-renames", "--name-only", "-z", previous, base).split(b"\0")[:-1]
-    if (any(os.fsdecode(name) not in host["CONTROLS"] for name in edits)
+    # Both exact helper ports already occur on main. Keep the staged
+    # installer conflicts in the full-tree comparison, including their modes.
+    edits = worker_edits(previous, base, tip, git)
+    if (edits is None
             or any(item["kind"] in ("declined", "stopped") for item in prior["results"].values())):
         raise ConflictStop("Changed merge inputs or saved hold. Inspect the private checkpoint.")
     # The old scratch tree is gone. Reverse only reviewed worker changes in
@@ -1008,7 +1033,7 @@ def resume_runner(data: bytes, expected: dict, reasons: set[str], previous: str)
                 env=env, stderr=subprocess.DEVNULL)
 
         index("read-tree", expected["baseline"])
-        for name in map(os.fsdecode, edits):
+        for name in edits:
             if git("ls-tree", base, "--", name) != git("ls-tree", expected["baseline"], "--", name):
                 raise ConflictStop("Changed worker entry in merge baseline.")
             original = git("ls-tree", previous, "--", name)

@@ -185,11 +185,30 @@ review(){
       die "Repeated candidate tree. Stopping repairs."
     fi
     echo "$tree" >> "$scratch/seen"
+    local investigation=''
+    if [[ $mode == merge && $parents == "$base $tip" && $attempt == 0 && -z $host_review ]]; then
+      investigation=once
+    fi
     for phase in review final; do
       event stage "$phase"
       printf 'Verification round %s, %s pass.\n' "$((attempt+1))" "$phase"
       event phase "$phase"
-      count=$(cd "$scratch" && python3 -I "$guard" scan "$base" "$phase" "$tip" "$host_review")
+      count=$(cd "$scratch" && python3 -I "$guard" scan "$base" "$phase" "$tip" "$host_review" "$investigation")
+      if [[ $count == DEFENSE ]]; then
+        [[ $phase == review && $investigation == once ]] || die "Unexpected scanner correction."
+        (
+          cd "$scratch/candidate" || exit 1
+          isolate_candidate_git
+          check_candidate
+          (cd "$scratch" && python3 -I "$guard" secrets)
+          git -c user.name="$name" -c user.email="$email" commit --amend --no-edit -q
+          (cd "$scratch" && python3 -I "$guard" scan "$base" recheck "$tip") >/dev/null
+          save_progress "$(git rev-parse HEAD)"
+        )
+        host_review=''
+        event repair-result verified-defense
+        break
+      fi
       reply=$(mktemp "$scratch/review.XXXXXXXX")
       ask_codex "$reply" --output-schema "$scratch/review-schema.json" <<PROMPT || { event failure codex-call; die "Codex review failed. No custom merge applied."; }
 Perform a fresh static host-security and regression review of ./candidate.

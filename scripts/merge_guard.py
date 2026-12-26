@@ -1056,7 +1056,7 @@ def inspect_host() -> None:
     checkpoint = runpy.run_path(str(Path(__file__).resolve().with_name("merge_checkpoint.py")))
     opened = StringIO()
     with contextlib.redirect_stdout(opened):
-        checkpoint["load"](Path(os.environ["MERGE_CHECKPOINT"]), "load")
+        checkpoint["load"](Path(os.environ["MERGE_CHECKPOINT"]), "inspect")
     base, tip, head = opened.getvalue().split()
     if head in checkpoint["PINS_ONLY"]:
         raise ReviewStop("No saved candidate to inspect. Check ./merge.sh --status.")
@@ -1075,7 +1075,107 @@ def inspect_host() -> None:
     sys.stdin.readline()
 
 
-def scan(base: str, phase: str, tip: str = "", approval: str = "") -> None:
+def investigate_scanner(base: str, tip: str, head: str, tree: str, binding: str, count: int) -> None:
+    """One investigation per saved merge. The CLI can veto, never supply edits or clear findings."""
+    if (os.environ.get("MERGE_SCRATCH") != str(Path.cwd())
+            or Path("candidate").is_symlink() or Path("candidate/.git").is_symlink()
+            or not Path("candidate/.git").is_dir()
+            or git("show", "-s", "--format=%P", head).split() != [base.encode(), tip.encode()]):
+        raise ReviewStop("Scanner investigation needs a private two-parent candidate.")
+    checkpoint = runpy.run_path(str(Path(__file__).resolve().with_name("merge_checkpoint.py")))
+    state = Path(os.environ["MERGE_CHECKPOINT"])
+    checkpoint["load"](state, "investigate", base, tip, head)
+    findings = json.loads(Path("scanner.json").read_bytes(), object_pairs_hook=unique_fields)
+    rules = Counter((f["tool"], f["rule"], f["location"]) for f in findings)
+    if len({fingerprint(json.dumps([tool, rule, location.replace(str(Path.cwd()), ".")]))
+            for tool, rule, location in rules}) != count:
+        raise ReviewStop("Scanner inventory changed. Review the saved candidate.")
+    options = {}
+    for raw, number in rules.items():
+        tool, code, target = raw
+        # Only the exact scan root or a repository-relative target is allowed.
+        if tool == "trivy" and target in ("candidate/Dockerfile.runner", "/work/candidate/Dockerfile.runner"):
+            target = "Dockerfile.runner"
+        key = (tool, code, target)
+        if number == 1 and key in HOST["DEFENSES"] and HOST["defensive_delta"](git, base, tip, head, key):
+            if key in options:
+                raise ReviewStop("Duplicate scanner evidence. Inspect the saved candidate.")
+            options[key] = raw
+    if not options:
+        record("scanner-investigation", binding=binding, state="manual", outstanding=count, eligible=[])
+        raise ReviewStop("No exact scanner correction. Inspect outstanding findings in blockers.json.")
+    # Raw paths, rules, source, severity text and tool messages never enter the prompt.
+    if any(f["tool"] not in ("trivy", "compose", "shellcheck", "osv") for f in findings):
+        raise ReviewStop("Unsupported scanner group.")
+    facts = dict(tools=dict(Counter(f["tool"] for f in findings)), eligible=[
+        HOST["DEFENSES"][key][3] for key in options], outstanding=count)
+    identity = hashlib.sha256(json.dumps([binding, sorted(rules.items())]).encode()).hexdigest()
+    checkpoint["save"](state, base, tip, head, investigation=identity)
+    with state.open("rb") as saved:
+        marker = checkpoint["digest"](saved)
+    record("scanner-investigation", binding=binding, evidence=identity, state="pending", **facts)
+    prompt = b"""Read-only scanner investigation. Do not use tools, read files, approve, or return edits.
+Only exact regressions in otherwise byte-identical held inputs can be corrected.
+readonly-root means CP-007 on a dormant disconnected benchmark changed read_only true to false.
+runner-identity means DS-0002 on a runner image changed its final numeric non-root USER to root.
+Choose restore per listed defense only if unambiguous. Otherwise choose manual. Other findings stay open for human
+review. Never relax a hold or infer safety from scanner counts. Return unknown if uncertain
+or refuse to stop. Return structured JSON only. Redacted observations:
+""" + json.dumps(facts, sort_keys=True).encode("ascii")
+    worker = runpy.run_path(str(Path(__file__).resolve().with_name("merge_conflicts.py")))
+    choices = {key: ["restore", "manual"] for key in facts["eligible"]}
+    reply = worker["classify"](prompt, choices)
+    if reply and set(reply) == set(choices) and "manual" in reply.values():
+        record("scanner-investigation", binding=binding, evidence=identity, state="manual")
+        raise ReviewStop("Manual scanner review requested. Inspect the saved candidate.")
+    if reply != {key: "restore" for key in choices}:
+        record("scanner-investigation", binding=binding, evidence=identity, state="held")
+        raise ReviewStop("Scanner evidence unresolved or declined. Inspect the candidate before restarting.")
+    with state.open("rb") as saved:
+        if marker != checkpoint["digest"](saved) or state.stat().st_nlink != 1 or state.is_symlink():
+            raise ReviewStop("Scanner checkpoint changed. Review the interrupted candidate.")
+    deltas = [HOST["defensive_delta"](git, base, tip, head, key) for key in options]
+    if (not all(deltas) or git("rev-parse", "HEAD").strip() != head.encode()
+            or git("write-tree").strip() != tree.encode() or git("status", "--porcelain", "--untracked-files=all")
+            or host_binding(base, tip, head, tree) != binding
+            or json.loads(Path("scanner.json").read_bytes(), object_pairs_hook=unique_fields) != findings):
+        raise ReviewStop("Investigation inputs changed.")
+    expected = HOST["entries"](git, tree)
+    for name, _, verified in deltas:
+        expected[name.encode()] = git("ls-tree", base, "--", name).partition(b"\t")[0]
+        Path("candidate", name).write_bytes(verified)
+        git("--literal-pathspecs", "add", "--", name)
+    staged = git("write-tree").decode().strip()
+    if (staged == tree or HOST["entries"](git, staged) != expected or git("diff", "--name-only", "-z")
+            or any(Path("candidate", name).read_bytes() != verified for name, _, verified in deltas)):
+        raise ReviewStop("Scanner correction changed unrelated inputs.")
+    Path("before-scan.json").write_text(json.dumps(findings))
+    Path("defense.json").write_text(json.dumps(dict(before=head, tree=staged, targets=list(options.values()), count=count)))
+    record("scanner-investigation", binding=binding, evidence=identity, state="staged",
+           before=tree, after=staged, actions=facts["eligible"])
+    print("DEFENSE")
+
+
+def check_progress(head: str, tree: str, count: int) -> None:
+    """Demand a strict subset after the complete isolated rerun, with the target absent."""
+    proof = json.loads(Path("defense.json").read_bytes())
+    before = json.loads(Path("before-scan.json").read_bytes())
+    after = json.loads(Path("scanner.json").read_bytes())
+    if (head == proof["before"] or tree != proof["tree"] or count >= proof["count"]
+            or git("rev-parse", "HEAD").strip() != head.encode()
+            or git("write-tree").strip() != tree.encode() or git("status", "--porcelain", "--untracked-files=all")
+            or git("show", "-s", "--format=%P", head) != git("show", "-s", "--format=%P", proof["before"])
+            or any([f["tool"], f["rule"], f["location"]] in proof["targets"] for f in after)
+            or Counter(map(json_key, after)) - Counter(map(json_key, before))):
+        raise ReviewStop("Scanner correction made no verified progress. Previous checkpoint retained.")
+    record("scanner-progress", before=proof["before"], commit=head, tree=tree, remaining=count)
+
+
+def json_key(item: dict) -> str:
+    return json.dumps(item, sort_keys=True)
+
+
+def scan(base: str, phase: str, tip: str = "", approval: str = "", investigate: str = "") -> None:
     head = git("rev-parse", "HEAD").decode().strip()
     tree = git("rev-parse", "HEAD^{tree}").decode().strip()
     delta = git("diff", "--no-renames", "--name-only", "-z", base, head).split(b"\0")[:-1]
@@ -1108,10 +1208,17 @@ def scan(base: str, phase: str, tip: str = "", approval: str = "") -> None:
         changed = []
     if changed:
         details = review_details(base, head, changed)
+        inputs = [HOST["entries"](git, ref) for ref in (base, tip, head)] if tip else []
         fixed = [name for name in changed if HOST["fixed_control"](name)]
         for name, item in zip(changed, details, strict=True):
             item["action"] = "preserve-control" if name in fixed else "manual-diff"
             item["decision"] = "REQUIRE_REVIEW"
+            if inputs:
+                item["objects"] = [side[name].decode() if name in side else None for side in inputs]
+                item.update(HOST["consumer_evidence"](git, os.fsdecode(name), inputs, tip, head, fingerprint))
+                if name not in fixed and inputs[0].get(name) != inputs[2].get(name):
+                    item["provenance"] = ("exact-incoming" if inputs[1].get(name) == inputs[2].get(name)
+                                          else "independent-resolution")
             if name in (b"install.sh", b"update.sh") and tip and HOST["pinned"](git, base, tip):
                 if git("ls-tree", head, "--", name.decode()).split(b"\t")[0] == HOST["token_port"](git, name.decode())[0]:
                     item["reason"] = "exact-token-port-still-needs-custom-correction"
@@ -1138,10 +1245,16 @@ def scan(base: str, phase: str, tip: str = "", approval: str = "") -> None:
                   file=sys.stderr)
     record("static-regression", result="passed")
     count = scan_files(paths, phase)
+    if phase == "recheck":
+        check_progress(head, tree, count)
+        return
     if changed:
         print("Outstanding scanner findings", count, file=sys.stderr)
         if count:
             print("Resolve scanner findings before requesting host approval.", file=sys.stderr)
+            if phase == "review" and investigate == "once" and not approval:
+                investigate_scanner(base, tip, head, tree, binding, count)
+                return
         elif (approval and approval == binding and tip and phase in ("review", "final") and
               git("show", "-s", "--format=%P", head).split() == [base.encode(), tip.encode()]
               and not fixed):
@@ -1566,6 +1679,28 @@ def preflight(online=False):
     Path("review-schema.json").write_text(json.dumps(schema()))
 
 
+def scanner_action(item: dict) -> str:
+    """Use fixed human actions only. No tool messages or model replies in reports."""
+    if item["tool"] == "compose":
+        return {
+            "CP-001": "check named volume provenance and the exact read-only VM marker",
+            "CP-002": "remove engine exposure and trace inherited socket variables",
+            "CP-003": "compare each overlay with disconnected custom and check namespace inheritance",
+            "CP-004": "inspect added privileges, devices, hooks and build grants",
+            "CP-005": "compare panel identity against executor and worker and verify sandbox enforcement",
+            "CP-006": "audit added capabilities, ALL drops and no-new-privileges",
+            "CP-007": "trace writable root to the precise layer and inspect volume requirements",
+            "CP-008": "trace CPU, memory and task limits in service and deployment settings",
+            "CP-009": "reconcile unknown input or service with the held inventory",
+            "CP-010": "verify effective scale zero, mounts, image source, identity and startup holds",
+        }.get(item["rule"], "inspect every held render and the VM approval contract")
+    return {
+        "shellcheck": "inspect error location, parsing and quoting in a trusted diff, then repeat isolated ShellCheck",
+        "trivy": "inspect final-stage USER, inherited privileges and image pins, then repeat isolated misconfiguration checks",
+        "osv": "pair manifest and lock changes, trace vulnerable transitive consumers and verify corrected versions offline",
+    }.get(item["tool"], "inspect the private scanner evidence and rerun isolated checks")
+
+
 def review_queue(events: list[dict]) -> dict:
     """Summarize the last stop and separate predicted paths from actual gates."""
     result = {"stage": None, "reason": None, "incoming_paths": [], "protected_paths": [],
@@ -1592,6 +1727,8 @@ def review_queue(events: list[dict]) -> dict:
             result["host_binding"] = event.get("binding")
         elif kind == "host-confirmed":
             result.update(protected_paths=[], protected_review=[], reason=None)
+        elif kind in ("scanner-investigation", "scanner-progress"):
+            result.setdefault("investigations", []).append(event)
         elif kind == "scanners":
             result["scanner_findings"] = event["findings"]
         elif kind in ("held-overlay", "held-preserved", "reviewed-note", "release-preserved",
@@ -1626,6 +1763,19 @@ def review_queue(events: list[dict]) -> dict:
         result.update(stage=None, reason=None)
     elif not result["reason"]:
         result["reason"] = "stopped"
+    decisions = {}
+    for item in result.get("protected_review", []):
+        decisions.setdefault(item.get("group", "inspect-control"), []).append(item["location"])
+    result["decisions"] = [dict(action="resolve-scanner", finding=item["id"], rule=item["rule"],
+                                next_step=scanner_action(item)) for item in result.get("scanner_findings", [])]
+    if result["blocked_matches"]:
+        result["decisions"].insert(0, dict(action="review-redacted-credential-evidence"))
+    for name, locations in sorted(decisions.items()):
+        items = [item for item in result["protected_review"] if item["location"] in locations]
+        fixed = any(item.get("action") == "preserve-control" for item in items)
+        result["decisions"].append(dict(action="correct-custom" if fixed else "inspect-linked-diffs",
+                                        group=name, locations=locations,
+                                        evidence=sorted({item["reason"] for item in items})))
     return result
 
 
@@ -1635,7 +1785,8 @@ def export_reports(path):
     events = [json.loads(line) for line in Path(path).read_text().splitlines()]
     queue = review_queue(events)
     (directory / "blockers.json").write_text(json.dumps(queue, indent=2) + "\n")
-    groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review", "fixture-investigation"],
+    groups = {"findings": ["codex", "scanners", "gitleaks", "fixture-review", "fixture-investigation",
+                           "scanner-investigation", "scanner-progress"],
               "remediation": ["repair", "conflict", "conflict-path", "conflict-decision", "conflict-group", "checkpoint",
                               "resolution", "snapshot", "applied", "pushed", "repair-result"],
               "regression": ["static-regression", "check-failed", "snapshot", "host-review-required",
@@ -1649,6 +1800,13 @@ def export_reports(path):
     lines = ["# ARTEX merge review", "", "Result **" + events[-1]["result"] + "**", ""]
     if queue["reason"]:
         lines.append(f"- Stopped during {queue['stage'] or 'setup'} — {queue['reason']}")
+    if queue["decisions"]:
+        lines.append(f"- Pending actions in blockers.json — {len(queue['decisions'])}")
+        for decision in queue["decisions"]:
+            if "group" in decision:
+                lines.append(f"  - {decision['group']} — {decision['action']} ({len(decision['locations'])})")
+            elif "next_step" in decision:
+                lines.append(f"  - {decision['finding']} — {decision['next_step']}")
     if queue["incoming_paths"]:
         lines.append(f"- Incoming protected paths for review — {len(queue['incoming_paths'])} "
                      "(preliminary, see blockers.json)")
